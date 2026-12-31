@@ -72,7 +72,7 @@ ircx_test_target(ircx_interface_test
   LIBRARIES ircx_interface ircx_aux ircx_module ircx_data_manager ircx_utility idm spef)
 ircx_test_case(ircx_interface_test ircx_interface_test integration)
 foreach(scenario missing_database missing_lef missing_def retry_after_missing_database
-    spef_gzip spef_escaping spef_writer_sections spef_writer_names density_metal multicut touching_routes interior_via pin_via_contact
+    spef_gzip spef_escaping spef_writer_sections spef_writer_names spef_open_pin_only density_metal multicut touching_routes interior_via pin_via_contact
     signoff_capacitive_etch signoff_invalid_resistive_etch signoff_expanding_resistive_etch
     signoff_invalid_capacitive_width signoff_closed_capacitive_gap signoff_scaled_geometry
     signoff_invalid_taper signoff_partitioned_etch signoff_same_net_jog signoff_flush_jog signoff_facing_walls)

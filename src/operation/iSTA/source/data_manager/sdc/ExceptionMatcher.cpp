@@ -63,7 +63,7 @@ int endpointSelectorSpecificity(const Network& network, const ExceptionObjects& 
     concrete = concrete || objects.contains({ExceptionObjectType::kCell, pin->second.get_instance_name(network.strings())});
     const auto instance = network.instances().find(pin->second.get_instance_name(network.strings()));
     concrete
-        = concrete || (start && instance != network.instances().end() && objects.contains({ExceptionObjectType::kPin, instance->second.get_clock_pin_name()}));
+        = concrete || (start && instance != network.instances().end() && objects.contains({ExceptionObjectType::kPin, instance->second.clockPinForPin(pin_name)}));
   }
   if (concrete) {
     return concrete_score;
@@ -346,7 +346,7 @@ bool ExceptionMatcher::matchesEndpointObjects(const ExceptionObjects& objects, s
     return false;
   }
   return objects.contains({ExceptionObjectType::kCell, instance->first})
-         || (start && objects.contains({ExceptionObjectType::kPin, instance->second.get_clock_pin_name()}));
+         || (start && objects.contains({ExceptionObjectType::kPin, instance->second.clockPinForPin(pin_name)}));
 }
 
 }  // namespace ista

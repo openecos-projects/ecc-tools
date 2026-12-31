@@ -134,18 +134,19 @@ double StartpointInitializer::getStartPointArrival(std::string& start_point, Ana
     return 0.0;
   }
   Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
-  if (instance.get_is_sequential() && start_point == instance.get_clock_pin_name()) {
-    TransType clock_trans_type = getClockTransType(instance.get_clock_to_q_arc());
+  if (instance.get_is_sequential() && instance.isClockPin(start_point)) {
+    TransType clock_trans_type = instance.triggerTransForPin(start_point);
     return launchClockEdge(database, start_point, getClockName(start_point))
-           + _path_query.getClockArrival(instance.get_clock_pin_name(), analysis_type, clock_trans_type);
+           + _path_query.getClockArrival(start_point, analysis_type, clock_trans_type);
   }
-  if (instance.get_is_sequential() && start_point == instance.get_output_pin_name()) {
-    TransType clock_trans_type = getClockTransType(instance.get_clock_to_q_arc());
-    double clock_slew = _path_query.getClockSlew(instance.get_clock_pin_name(), analysis_type, clock_trans_type);
-    auto dc_result = _delay.cellDelay(start_point, instance.get_clock_to_q_arc(), analysis_type, clock_trans_type, trans_type, clock_slew);
+  if (instance.get_is_sequential() && instance.isOutputPin(start_point)) {
+    const std::string clk_pin = instance.clockPinForPin(start_point);
+    TransType clock_trans_type = instance.triggerTransForPin(start_point);
+    double clock_slew = _path_query.getClockSlew(clk_pin, analysis_type, clock_trans_type);
+    auto dc_result = _delay.cellDelay(start_point, instance.clockToQArcForPinMutable(start_point), analysis_type, clock_trans_type, trans_type, clock_slew);
     if (dc_result.has_value()) {
       return launchClockEdge(database, start_point, getClockName(start_point))
-             + _path_query.getClockArrival(instance.get_clock_pin_name(), analysis_type, clock_trans_type)
+             + _path_query.getClockArrival(clk_pin, analysis_type, clock_trans_type)
              + _path_query.deratedDelay(dc_result->get_delay(), analysis_type, false, trans_type, DerateDelay::kCell, start_point);
     }
   }
@@ -164,17 +165,18 @@ double StartpointInitializer::getStartPointArrival(std::string& start_point, std
     return getStartPointArrival(start_point, analysis_type, trans_type);
   }
   Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
-  if (!instance.get_is_sequential() || (start_point != instance.get_clock_pin_name() && start_point != instance.get_output_pin_name())) {
+  if (!instance.get_is_sequential() || (!instance.isClockPin(start_point) && !instance.isOutputPin(start_point))) {
     return getStartPointArrival(start_point, analysis_type, trans_type);
   }
-  const TransType clock_trans_type = getClockTransType(instance.get_clock_to_q_arc());
+  const std::string clk_pin = instance.clockPinForPin(start_point);
+  const TransType clock_trans_type = instance.triggerTransForPin(start_point);
   const double clock_arrival = getClockEdge(clock_name, source.value_or(clock_trans_type))
-                               + _path_query.getClockArrival(instance.get_clock_pin_name(), clock_name, analysis_type, clock_trans_type, source);
-  if (start_point == instance.get_clock_pin_name())
+                               + _path_query.getClockArrival(clk_pin, clock_name, analysis_type, clock_trans_type, source);
+  if (instance.isClockPin(start_point))
     return clock_arrival;
 
-  auto dc_result = _delay.cellDelay(start_point, instance.get_clock_to_q_arc(), analysis_type, clock_trans_type, trans_type,
-                                    _path_query.getClockSlew(instance.get_clock_pin_name(), clock_name, analysis_type, clock_trans_type, source));
+  auto dc_result = _delay.cellDelay(start_point, instance.clockToQArcForPinMutable(start_point), analysis_type, clock_trans_type, trans_type,
+                                    _path_query.getClockSlew(clk_pin, clock_name, analysis_type, clock_trans_type, source));
   return dc_result.has_value()
              ? clock_arrival + _path_query.deratedDelay(dc_result->get_delay(), analysis_type, false, trans_type, DerateDelay::kCell, start_point)
              : clock_arrival;
@@ -219,7 +221,25 @@ double StartpointInitializer::getInputDelayClockTime(const TimingIoDelay& delay,
   const auto clock = clocks.find(delay.get_clock_name());
   if (clock != clocks.end()) {
     if (!delay.get_source_latency_included()) {
-      clock_time += clock->second.get_source_latency(analysis_type, clockVariation(analysis_type), delay.get_clock_trans_type());
+      const TransType edge = delay.get_clock_trans_type();
+      if (clock->second.has_source_latency(analysis_type, clockVariation(analysis_type), edge)) {
+        clock_time += clock->second.get_source_latency(analysis_type, clockVariation(analysis_type), edge);
+      } else if (clock->second.get_is_generated() && clock->second.get_is_propagated()) {
+        std::optional<double> insertion;
+        for (const std::string& source_pin : clock->second.get_source_list()) {
+          const TimingPoint* point = clockPoint(_database, source_pin, delay.get_clock_name());
+          const ClockState* state = point != nullptr ? point->find_clock_state(delay.get_clock_name()) : nullptr;
+          const ClockWaveform* wave = state != nullptr ? state->waveform(edge) : nullptr;
+          const auto arrival = wave != nullptr ? wave->arrival(analysis_type, edge) : std::nullopt;
+          if (arrival.has_value() && std::isfinite(*arrival)
+              && (!insertion.has_value() || (analysis_type == AnalysisType::kMax ? *arrival > *insertion : *arrival < *insertion))) {
+            insertion = *arrival;
+          }
+        }
+        clock_time += insertion.value_or(0.0);
+      } else {
+        clock_time += clock->second.get_source_latency(analysis_type, clockVariation(analysis_type), edge);
+      }
     }
     if (!delay.get_network_latency_included() && !clock->second.get_is_propagated()) {
       clock_time += clock->second.get_network_latency(analysis_type, delay.get_clock_trans_type());
@@ -292,14 +312,15 @@ double StartpointInitializer::getStartPointSlew(std::string& start_point, Analys
     return 0.0;
   }
   Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
-  if (instance.get_is_sequential() && start_point == instance.get_clock_pin_name()) {
-    TransType clock_trans_type = getClockTransType(instance.get_clock_to_q_arc());
-    return _path_query.getClockSlew(instance.get_clock_pin_name(), analysis_type, clock_trans_type);
+  if (instance.get_is_sequential() && instance.isClockPin(start_point)) {
+    TransType clock_trans_type = instance.triggerTransForPin(start_point);
+    return _path_query.getClockSlew(start_point, analysis_type, clock_trans_type);
   }
-  if (instance.get_is_sequential() && start_point == instance.get_output_pin_name()) {
-    TransType clock_trans_type = getClockTransType(instance.get_clock_to_q_arc());
-    double clock_slew = _path_query.getClockSlew(instance.get_clock_pin_name(), analysis_type, clock_trans_type);
-    auto dc_result = _delay.cellDelay(start_point, instance.get_clock_to_q_arc(), analysis_type, clock_trans_type, trans_type, clock_slew);
+  if (instance.get_is_sequential() && instance.isOutputPin(start_point)) {
+    const std::string clk_pin = instance.clockPinForPin(start_point);
+    TransType clock_trans_type = instance.triggerTransForPin(start_point);
+    double clock_slew = _path_query.getClockSlew(clk_pin, analysis_type, clock_trans_type);
+    auto dc_result = _delay.cellDelay(start_point, instance.clockToQArcForPinMutable(start_point), analysis_type, clock_trans_type, trans_type, clock_slew);
     if (dc_result.has_value()) {
       return dc_result->get_slew();
     }
@@ -316,15 +337,16 @@ double StartpointInitializer::getStartPointSlew(std::string& start_point, std::s
     return getStartPointSlew(start_point, analysis_type, trans_type);
   }
   Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
-  if (!instance.get_is_sequential() || (start_point != instance.get_clock_pin_name() && start_point != instance.get_output_pin_name())) {
+  if (!instance.get_is_sequential() || (!instance.isClockPin(start_point) && !instance.isOutputPin(start_point))) {
     return getStartPointSlew(start_point, analysis_type, trans_type);
   }
-  const TransType clock_trans_type = getClockTransType(instance.get_clock_to_q_arc());
-  const double clock_slew = _path_query.getClockSlew(instance.get_clock_pin_name(), clock_name, analysis_type, clock_trans_type, source);
-  if (start_point == instance.get_clock_pin_name())
+  const std::string clk_pin = instance.clockPinForPin(start_point);
+  const TransType clock_trans_type = instance.triggerTransForPin(start_point);
+  const double clock_slew = _path_query.getClockSlew(clk_pin, clock_name, analysis_type, clock_trans_type, source);
+  if (instance.isClockPin(start_point))
     return clock_slew;
 
-  auto dc_result = _delay.cellDelay(start_point, instance.get_clock_to_q_arc(), analysis_type, clock_trans_type, trans_type, clock_slew);
+  auto dc_result = _delay.cellDelay(start_point, instance.clockToQArcForPinMutable(start_point), analysis_type, clock_trans_type, trans_type, clock_slew);
   return dc_result.has_value() ? dc_result->get_slew() : clock_slew;
 }
 
@@ -376,11 +398,12 @@ double StartpointInitializer::getStartPointLaunchTime(std::string& start_point, 
     return launchClockEdge(database, start_point, getClockName(start_point));
   }
   Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
-  if (!instance.get_is_sequential() || (start_point != instance.get_output_pin_name() && start_point != instance.get_clock_pin_name())) {
+  if (!instance.get_is_sequential() || (!instance.isOutputPin(start_point) && !instance.isClockPin(start_point))) {
     return 0.0;
   }
+  const std::string clk_pin = instance.clockPinForPin(start_point);
   return launchClockEdge(database, start_point, getClockName(start_point))
-         + _path_query.getClockArrival(instance.get_clock_pin_name(), analysis_type, getClockTransType(instance.get_clock_to_q_arc()));
+         + _path_query.getClockArrival(clk_pin, analysis_type, instance.triggerTransForPin(start_point));
 }
 
 double StartpointInitializer::getStartPointLaunchTime(std::string& start_point, std::string_view clock_name, AnalysisType analysis_type, TransType trans_type,
@@ -392,11 +415,12 @@ double StartpointInitializer::getStartPointLaunchTime(std::string& start_point, 
     return getClockEdge(clock_name, trans_type);
   }
   Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
-  if (!instance.get_is_sequential() || (start_point != instance.get_output_pin_name() && start_point != instance.get_clock_pin_name()))
+  if (!instance.get_is_sequential() || (!instance.isOutputPin(start_point) && !instance.isClockPin(start_point)))
     return 0.0;
-  const TransType clock_trans_type = getClockTransType(instance.get_clock_to_q_arc());
+  const std::string clk_pin = instance.clockPinForPin(start_point);
+  const TransType clock_trans_type = instance.triggerTransForPin(start_point);
   return getClockEdge(clock_name, source.value_or(clock_trans_type))
-         + _path_query.getClockArrival(instance.get_clock_pin_name(), clock_name, analysis_type, clock_trans_type, source);
+         + _path_query.getClockArrival(clk_pin, clock_name, analysis_type, clock_trans_type, source);
 }
 
 std::string StartpointInitializer::getStartPointCrprClockPin(std::string& start_point)
@@ -407,11 +431,10 @@ std::string StartpointInitializer::getStartPointCrprClockPin(std::string& start_
     return "";
   }
   Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
-  if (!instance.get_is_sequential() || (start_point != instance.get_output_pin_name() && start_point != instance.get_clock_pin_name())) {
+  if (!instance.get_is_sequential() || (!instance.isOutputPin(start_point) && !instance.isClockPin(start_point))) {
     return "";
   }
-  std::string clock_pin_name = instance.get_clock_pin_name();
-  return clock_pin_name;
+  return instance.clockPinForPin(start_point);
 }
 
 TransType StartpointInitializer::getStartPointCrprClockTransType(std::string& start_point)
@@ -422,10 +445,10 @@ TransType StartpointInitializer::getStartPointCrprClockTransType(std::string& st
     return TransType::kNone;
   }
   Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
-  if (!instance.get_is_sequential() || (start_point != instance.get_output_pin_name() && start_point != instance.get_clock_pin_name())) {
+  if (!instance.get_is_sequential() || (!instance.isOutputPin(start_point) && !instance.isClockPin(start_point))) {
     return TransType::kNone;
   }
-  return getClockTransType(instance.get_clock_to_q_arc());
+  return instance.triggerTransForPin(start_point);
 }
 
 TransType StartpointInitializer::getClockTransType(TimingCellArc& timing_cell_arc)
@@ -450,8 +473,9 @@ std::string_view StartpointInitializer::getClockName(std::string& pin_name)
   Pin& pin = database.network().pins()[pin_name];
   if (!pin.get_is_port() && database.network().instances().count(pin.get_instance_name(database.strings())) > 0) {
     Instance& instance = database.network().instances()[pin.get_instance_name(_database.strings())];
-    if (instance.get_is_sequential() && database.graph().points().count(instance.get_clock_pin_name()) > 0) {
-      const auto& propagated_clock_name = database.graph().points()[instance.get_clock_pin_name()].launchClock();
+    const std::string clk_pin = instance.clockPinForPin(pin_name);
+    if (instance.get_is_sequential() && !clk_pin.empty() && database.graph().points().count(clk_pin) > 0) {
+      const auto& propagated_clock_name = database.graph().points()[clk_pin].launchClock();
       if (!propagated_clock_name.empty()) {
         return propagated_clock_name;
       }
@@ -483,8 +507,9 @@ std::vector<std::string> StartpointInitializer::getStartPointClockNames(std::str
   Pin& pin = database.network().pins()[start_point];
   if (!pin.get_is_port() && database.network().instances().contains(pin.get_instance_name(database.strings()))) {
     Instance& instance = database.network().instances()[pin.get_instance_name(_database.strings())];
-    if (instance.get_is_sequential() && database.graph().points().contains(instance.get_clock_pin_name())) {
-      const auto& states = database.graph().points().at(instance.get_clock_pin_name()).get_clock_state_map();
+    const std::string clk_pin = instance.clockPinForPin(start_point);
+    if (instance.get_is_sequential() && !clk_pin.empty() && database.graph().points().contains(clk_pin)) {
+      const auto& states = database.graph().points().at(clk_pin).get_clock_state_map();
       for (const auto& [clock_name, state] : states)
         if (!state.is_source_path_only)
           names.insert(clock_name);
@@ -503,8 +528,9 @@ std::string StartpointInitializer::getPathStateStartPoint(std::string& start_poi
     return start_point;
   }
   Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
-  if (instance.get_is_sequential() && start_point == instance.get_clock_pin_name()) {
-    return instance.get_output_pin_name();
+  if (instance.get_is_sequential() && instance.isClockPin(start_point)) {
+    const std::string out_pin = instance.outputPinForClockPin(start_point);
+    return out_pin.empty() ? start_point : out_pin;
   }
   return start_point;
 }
@@ -562,8 +588,26 @@ void StartpointInitializer::seedInputPathState(std::string& start_point, Analysi
   for (auto source : origins) {
     const double launch = getInputDelayClockTime(delay, analysis_type, source);
     double source_latency = 0.;
-    if (!delay.get_source_latency_included() && clock != _database.sdc().get_clock_map().end())
-      source_latency = clockPinValues(_database, delay.get_reference_pin(), clock_name, analysis_type, local, AnalysisType::kNone, source).source_latency;
+    if (!delay.get_source_latency_included() && clock != _database.sdc().get_clock_map().end()) {
+      if (!delay.get_reference_pin().empty() || clock->second.has_source_latency(analysis_type, clockVariation(analysis_type), source)) {
+        source_latency = clockPinValues(_database, delay.get_reference_pin(), clock_name, analysis_type, local, AnalysisType::kNone, source).source_latency;
+      } else if (clock->second.get_is_generated() && clock->second.get_is_propagated()) {
+        std::optional<double> insertion;
+        for (const std::string& source_pin : clock->second.get_source_list()) {
+          const TimingPoint* point = clockPoint(_database, source_pin, clock_name);
+          const ClockState* state = point != nullptr ? point->find_clock_state(clock_name) : nullptr;
+          const ClockWaveform* wave = state != nullptr ? state->waveform(local) : nullptr;
+          const auto arrival = wave != nullptr ? wave->arrival(analysis_type, local) : std::nullopt;
+          if (arrival.has_value() && std::isfinite(*arrival)
+              && (!insertion.has_value() || (analysis_type == AnalysisType::kMax ? *arrival > *insertion : *arrival < *insertion))) {
+            insertion = *arrival;
+          }
+        }
+        source_latency = insertion.value_or(0.0);
+      } else {
+        source_latency = clockPinValues(_database, delay.get_reference_pin(), clock_name, analysis_type, local, AnalysisType::kNone, source).source_latency;
+      }
+    }
     const size_t first = source == TransType::kFall ? 1 : 0;
     const size_t count = clock == _database.sdc().get_clock_map().end() ? 2 : clock->second.edgeCount();
     for (size_t index = first; index < count; index += 2) {
@@ -690,8 +734,11 @@ bool StartpointInitializer::isRegisterStartPoint(std::string& start_point)
     return false;
   }
   Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
-  return instance.get_is_sequential() && (start_point == instance.get_output_pin_name() || start_point == instance.get_clock_pin_name())
-         && hasClockPoint(instance.get_clock_pin_name());
+  if (!instance.get_is_sequential() || (!instance.isOutputPin(start_point) && !instance.isClockPin(start_point))) {
+    return false;
+  }
+  std::string clk_pin = instance.clockPinForPin(start_point);
+  return !clk_pin.empty() && hasClockPoint(clk_pin);
 }
 
 bool StartpointInitializer::hasClockPoint(std::string& pin_name)

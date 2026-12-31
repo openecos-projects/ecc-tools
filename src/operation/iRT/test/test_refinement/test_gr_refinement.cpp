@@ -193,6 +193,15 @@ struct GlobalRouterTestAccess
     assert(router.unrouted_net_idx_list_.empty());
     capture(router.grid_graph_, router.net_list_);
   }
+
+  static bool runPreservedGuides(const std::unordered_map<std::string, GRTree>& preserved, double& out_overflow)
+  {
+    GlobalRouter router;
+    router.params_.enable_supply_trial = false;
+    const bool ok = router.routeWithPreservedGuides(preserved);
+    out_overflow = router.grid_graph_.getTotalOverflow();
+    return ok;
+  }
 };
 
 }  // namespace irt
@@ -1147,6 +1156,202 @@ void testParallelDependencies()
   assert(layers.unchanged(native_reads) && !layers.unchanged(balanced_reads));
 }
 
+void testCongestedRefinementEarlyStop()
+{
+  // 1. Unit check on GRRefinementTermination:
+  //    - Active relative overflow reduction (>= tolerance) and zeroing overflow keep running.
+  //    - Tiny sub-tolerance overflow drops and negligible AP slivers on high-overflow grids
+  //      must trigger relative_stagnation instead of resetting the stagnation counter forever.
+  {
+    GRRefinementTermination low_ovf(0.01);
+    assert(low_ovf.observe({1000.0, 10.0}, {999.0, 10.0}, 49.5, 1, 50.0).empty());
+    assert(low_ovf.observe({999.0, 10.0}, {998.0, 10.0}, 49.0, 1, 49.5).empty());
+    assert(low_ovf.observe({998.0, 10.0}, {997.0, 10.0}, 0.0, 1, 1.0).empty());
+
+    GRRefinementTermination active_clean(0.01);
+    assert(active_clean.observe({1000.0, 0.0}, {950.0, 0.0}, 0.0, 10, 0.0).empty());
+    assert(active_clean.observe({950.0, 0.0}, {920.0, 0.0}, 0.0, 10, 0.0).empty());
+
+    GRRefinementTermination stagnant_congested(0.01);
+    // Tiny overflow drop (6 / 148000 = 0.004%) + tiny negligible AP drop (50 -> 47 out of 1.8e6)
+    assert(stagnant_congested.observe({1840000.0, 50.0}, {1839000.0, 47.0}, 147994.0, 100, 148000.0).empty());
+    const auto stop = stagnant_congested.observe({1839000.0, 47.0}, {1838500.0, 44.0}, 147990.0, 50, 147994.0);
+    assert(stop == "relative_stagnation");
+  }
+
+  // 2. End-to-end refineGR on a structurally congested grid with minor trickle progress:
+  //    must terminate promptly in <= 3 Phase 1 sweeps while preserving connectivity and
+  //    1-vs-8 thread bit-exact parity.
+  {
+    Logger::initInst();
+    DataManager::initInst();
+    Flute::readLUT();
+    auto& db = RTDM.getDatabase();
+    constexpr int side = 20;
+    constexpr int dbu = 1000;
+    db.set_micron_dbu(dbu);
+    db.get_gcell_axis().set_x_grid_list({scales(0, dbu, side)});
+    db.get_gcell_axis().set_y_grid_list({scales(0, dbu, side)});
+    db.get_routing_layer_list().resize(2);
+    for (auto& layer : db.get_routing_layer_list()) {
+      layer.get_track_axis().set_x_grid_list({scales(0, 10, 10)});
+    }
+    auto& cells = db.get_gcell_map();
+    cells.init(side, side);
+    for (int x = 0; x < side; ++x) {
+      for (int y = 0; y < side; ++y) {
+        cells[x][y] = PlanarRect(dbu * x, dbu * y, dbu * (x + 1), dbu * (y + 1));
+      }
+    }
+
+    auto grid = openGrid(side);
+    for (int layer = 0; layer < 2; ++layer) {
+      const auto& map = grid.getEdgeMap(layer);
+      for (int x = 0; x < map.get_x_size(); ++x) {
+        for (int y = 0; y < map.get_y_size(); ++y) {
+          grid.setSupply({x, y, layer}, 2, 0);
+        }
+      }
+    }
+
+    const GRParams params;
+    constexpr size_t kFixedOverflowNets = 40;
+    std::vector<Net> origins(kFixedOverflowNets + 2);
+    std::vector<GRNet> nets(kFixedOverflowNets + 2);
+    for (size_t i = 0; i < origins.size(); ++i) {
+      const bool movable = i >= kFixedOverflowNets;
+      const LayerCoord first(1, movable ? 1 + int(i - kFixedOverflowNets) : 1, 0);
+      const LayerCoord last(15, movable ? 6 + int(i - kFixedOverflowNets) : 1, movable ? 1 : 0);
+      auto& origin = origins[i];
+      origin.set_net_idx(int32_t(i));
+      origin.set_net_name("congested_stop_" + std::to_string(i));
+      BoundingBox bbox;
+      bbox.set_grid_rect(PlanarRect(first, last));
+      bbox.set_real_rect(PlanarRect(cells[first.get_x()][first.get_y()].getMidPoint(), cells[last.get_x()][last.get_y()].getMidPoint()));
+      origin.set_bounding_box(bbox);
+      for (const auto& pin : {first, last}) {
+        auto& ap = origin.get_pin_list().emplace_back().get_access_point();
+        ap.set_grid_coord(pin);
+        ap.set_real_coord(cells[pin.get_x()][pin.get_y()].getMidPoint());
+        ap.set_layer_idx(pin.get_layer_idx());
+      }
+      db.get_net_steiner_length_map()[int32_t(i)] = last.get_x() - first.get_x() + last.get_y() - first.get_y();
+      auto& net = nets[i];
+      net.init(origin, grid);
+      GRTree tree = movable ? GRTree{{{first, {last.get_x(), first.get_y(), 0}}, {{last.get_x(), first.get_y(), 1}, last}},
+                                     {{{last.get_x(), first.get_y()}, 0, 1}}}
+                            : GRTree{{{first, last}}, {}};
+      net.commitUsage(grid, params, tree);
+      net.set_tree(std::move(tree));
+    }
+    const double initial_ovf = grid.getTotalOverflow();
+    assert(initial_ovf > 400.0);
+
+    GRMazeCostContext context;
+    context.init(cells, dbu, nets, db.get_net_steiner_length_map());
+    auto runOnce = [&](int threads, std::string& log_out) {
+      RTDM.getConfig().thread_number = threads;
+      auto live_grid = grid;
+      auto live_nets = nets;
+      GRMazeWorkspace maze;
+      maze.init(side, side);
+      std::ostringstream log;
+      auto* prev = std::cout.rdbuf(log.rdbuf());
+      refineGR(live_grid, live_nets, params, context, maze);
+      std::cout.rdbuf(prev);
+      log_out = log.str();
+      assert(live_grid.getTotalOverflow() <= initial_ovf + GRParams::kEpsilon);
+      for (const auto& net : live_nets) {
+        assert(grTreeConnected(net.get_pin_list(), net.get_tree()));
+      }
+      return live_grid.getTotalOverflow();
+    };
+    std::string log1, log4;
+    const double ovf1 = runOnce(1, log1);
+    const double ovf4 = runOnce(4, log4);
+    assert(ovf1 == ovf4);
+    const size_t pos = log1.find("GR refinement phase 1 (congestion): rounds=");
+    assert(pos != std::string::npos);
+    const int rounds = std::stoi(log1.substr(pos + std::string("GR refinement phase 1 (congestion): rounds=").size()));
+    assert(rounds <= 3);
+    Flute::deleteLUT();
+    DataManager::destroyInst();
+    Logger::destroyInst();
+  }
+
+  // 3. High-overflow warm-start handoff in routeWithPreservedGuides must NOT fall back to
+  //    a full GlobalRouter::route() when >50% of trees are reused and baseline overflow > 500.
+  {
+    Logger::initInst();
+    DataManager::initInst();
+    const int previous_threads = omp_get_max_threads();
+    omp_set_num_threads(1);
+    auto& config = RTDM.getConfig();
+    config.thread_number = 1;
+    config.bottom_routing_layer_idx = 0;
+    config.top_routing_layer_idx = 1;
+    auto& db = RTDM.getDatabase();
+    constexpr int cell_size = 1000;
+    constexpr int x_size = 12;
+    constexpr int y_size = 3;
+    db.set_micron_dbu(cell_size);
+    db.get_die().set_real_rect({0, 0, x_size * cell_size, y_size * cell_size});
+    db.get_gcell_axis().set_x_grid_list({scales(0, cell_size, x_size)});
+    db.get_gcell_axis().set_y_grid_list({scales(0, cell_size, y_size)});
+    auto& gcells = db.get_gcell_map();
+    gcells.init(x_size, y_size);
+    for (int x = 0; x < x_size; ++x) {
+      for (int y = 0; y < y_size; ++y) {
+        gcells[x][y] = {x * cell_size, y * cell_size, (x + 1) * cell_size, (y + 1) * cell_size};
+      }
+    }
+    auto& layers = db.get_routing_layer_list();
+    layers.resize(2);
+    layers[0].set_prefer_direction(Direction::kHorizontal);
+    layers[0].get_track_axis().set_y_grid_list({scales(500, cell_size, y_size - 1)});
+    layers[1].set_prefer_direction(Direction::kVertical);
+    layers[1].get_track_axis().set_x_grid_list({scales(500, cell_size, x_size - 1)});
+    for (auto& layer : layers) {
+      layer.set_min_width(40);
+    }
+
+    // 90 parallel horizontal nets across 7 non-exempt edges with supply 1 -> preserved overflow > 500.
+    std::unordered_map<std::string, GRTree> preserved;
+    for (int idx = 0; idx < 90; ++idx) {
+      auto& net = db.get_net_list().emplace_back();
+      net.set_net_idx(idx);
+      const std::string name = "preserved_ovf_" + std::to_string(idx);
+      net.set_net_name(name);
+      BoundingBox bbox;
+      bbox.set_grid_rect({1, 1, 10, 1});
+      bbox.set_real_rect({1500, 1500, 10500, 1500});
+      net.set_bounding_box(bbox);
+      for (int x : {1, 10}) {
+        auto& ap = net.get_pin_list().emplace_back().get_access_point();
+        ap.set_grid_coord(x, 1);
+        ap.set_real_coord(x * cell_size + cell_size / 2, 1500);
+        ap.set_layer_idx(0);
+      }
+      db.get_net_steiner_length_map().emplace(idx, 9.0);
+      if (idx < 89) {
+        preserved.emplace(name, GRTree{{{{1, 1, 0}, {10, 1, 0}}}, {}});
+      }
+    }
+
+    std::ostringstream log;
+    auto* prev = std::cout.rdbuf(log.rdbuf());
+    double final_ovf = 0.0;
+    const bool ok = GlobalRouterTestAccess::runPreservedGuides(preserved, final_ovf);
+    std::cout.rdbuf(prev);
+    assert(ok && final_ovf > 500.0);
+    assert(log.str().find("falling back to full GlobalRouter::route()") == std::string::npos);
+    omp_set_num_threads(previous_threads);
+    DataManager::destroyInst();
+    Logger::destroyInst();
+  }
+  std::cout << "PASS: Congested GR refinement early-stop and preserved-guide handoff\n";
+}
+
 }  // namespace
 
 int main()
@@ -1157,5 +1362,6 @@ int main()
   testUploadGRResult();
   testRefinementThreadParity();
   testParallelDependencies();
+  testCongestedRefinementEarlyStop();
   testBaseGR();
 }

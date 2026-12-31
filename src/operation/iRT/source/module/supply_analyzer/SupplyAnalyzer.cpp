@@ -284,9 +284,11 @@ void SupplyAnalyzer::updateSummary()
   routing_supply_map.clear();
   total_supply = 0;
 
+  int64_t total_supply_acc = 0;
+
   for (RoutingLayer& routing_layer : routing_layer_list) {
     int32_t layer_idx = routing_layer.get_layer_idx();
-    int32_t routing_supply = 0;
+    int64_t routing_supply = 0;
     for (GridMap<RoutingEdge>* routing_edge_map : {&routing_h_edge_map[layer_idx], &routing_v_edge_map[layer_idx]}) {
       for (int32_t x = 0; x < routing_edge_map->get_x_size(); x++) {
         for (int32_t y = 0; y < routing_edge_map->get_y_size(); y++) {
@@ -294,9 +296,10 @@ void SupplyAnalyzer::updateSummary()
         }
       }
     }
-    routing_supply_map[layer_idx] = routing_supply;
-    total_supply += routing_supply;
+    routing_supply_map[layer_idx] = static_cast<int32_t>(std::clamp<int64_t>(routing_supply, INT32_MIN, INT32_MAX));
+    total_supply_acc += routing_supply;
   }
+  total_supply = static_cast<int32_t>(std::clamp<int64_t>(total_supply_acc, INT32_MIN, INT32_MAX));
 }
 
 void SupplyAnalyzer::printSummary()

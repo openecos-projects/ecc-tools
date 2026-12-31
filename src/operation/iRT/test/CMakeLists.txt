@@ -55,4 +55,22 @@ if(BUILD_TESTING)
     target_link_libraries(irt_fixed_routing_test PRIVATE idb geometry_db)
     target_compile_options(irt_fixed_routing_test PRIVATE -UNDEBUG)
     add_test(NAME irt_fixed_routing_test COMMAND irt_fixed_routing_test)
+
+    add_executable(irt_geometry_overflow_test
+        ${IRT_TEST}/irt_geometry_overflow_test.cpp)
+    target_link_libraries(irt_geometry_overflow_test PRIVATE irt_utility irt_data_manager)
+    target_compile_options(irt_geometry_overflow_test PRIVATE -UNDEBUG)
+    add_test(NAME irt_geometry_overflow_test COMMAND irt_geometry_overflow_test)
+
+    add_executable(irt_macro_pin_blockage_test
+        ${IRT_TEST}/irt_macro_pin_blockage_test.cpp)
+    target_link_libraries(irt_macro_pin_blockage_test PRIVATE irt_interface idrc_interface idm)
+    target_compile_options(irt_macro_pin_blockage_test PRIVATE -UNDEBUG)
+    add_test(NAME irt_macro_pin_blockage_test COMMAND irt_macro_pin_blockage_test)
+
+    add_executable(irt_track_assigner_test
+        ${IRT_TEST}/irt_track_assigner_test.cpp)
+    target_link_libraries(irt_track_assigner_test PRIVATE irt_track_assigner irt_data_manager irt_utility irt_logger)
+    target_compile_options(irt_track_assigner_test PRIVATE -UNDEBUG)
+    add_test(NAME irt_track_assigner_test COMMAND irt_track_assigner_test)
 endif()

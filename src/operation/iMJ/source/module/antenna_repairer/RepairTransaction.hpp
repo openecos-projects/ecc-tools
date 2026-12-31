@@ -21,6 +21,7 @@
 
 #include "ARInternalTypes.hpp"
 #include "GeometryTypes.h"
+#include "IdbCellMaster.h"
 #include "IdbDesign.h"
 #include "IdbNet.h"
 #include "IdbRegularWire.h"
@@ -30,12 +31,15 @@
 
 namespace imj {
 
+std::vector<idb::IdbCellMaster*> discoverMetalCleanRefillSpacers(idb::IdbLayout* layout);
+
 class RepairTransaction
 {
  public:
   bool commit(idb::IdbDesign* design, idb::IdbNet* net, const DiodeCandidateMaster& dm, const SiteCandidate& cand,
               const CandidateDiodeGeometry& geom, const RoutePlan& plan, const PGSpecialNets& pg_nets,
-              RowSiteGrid& row_grid, LocalStubRouter& router);
+              RowSiteGrid& row_grid, LocalStubRouter& router,
+              const std::vector<idb::IdbCellMaster*>* refill_spacers = nullptr);
 
   void rollback();
 
@@ -44,6 +48,25 @@ class RepairTransaction
   int viasAdded() const { return _vias_added; }
 
  private:
+  struct EvictedFillerRecord
+  {
+    std::string name;
+    std::string master_name;
+    idb::IdbInstanceType type = idb::IdbInstanceType::kDist;
+    idb::IdbPlacementStatus status = idb::IdbPlacementStatus::kPlaced;
+    idb::IdbOrient orient = idb::IdbOrient::kN_R0;
+    int32_t x = 0;
+    int32_t y = 0;
+    idb::IdbRect bbox;
+    std::vector<FillerSiteSpan> spans;
+    LocalStubRouter::SavedInstanceGeometry saved_geom;
+  };
+  struct RefillFillerRecord
+  {
+    std::string name;
+    idb::IdbInstance* inst = nullptr;
+  };
+
   bool _committed = false;
   idb::IdbDesign* _design = nullptr;
   idb::IdbNet* _net = nullptr;
@@ -51,10 +74,13 @@ class RepairTransaction
   bool _created_wire = false;
   std::string _inst_name;
   SiteCandidate _site;
+  PGSpecialNets _pg_nets;
   RowSiteGrid* _row_grid = nullptr;
   LocalStubRouter* _router = nullptr;
   std::vector<idb::IdbRegularWireSegment*> _added_segments;
   std::vector<ecc::geometry::ShapeId> _added_shape_ids;
+  std::vector<EvictedFillerRecord> _evicted_fillers;
+  std::vector<RefillFillerRecord> _refill_fillers;
   int _wire_segments_added = 0;
   int _vias_added = 0;
 };

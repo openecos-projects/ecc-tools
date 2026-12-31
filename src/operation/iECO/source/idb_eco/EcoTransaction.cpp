@@ -118,6 +118,8 @@ void DesignView::commitTransaction(uint64_t tx_id) {
   impl_->tx_stack.pop_back();
   impl_->last_ended_tx_id = tx_id;
   impl_->last_ended_tx_committed = true;
+  ++impl_->committed_tx_count;
+  impl_->last_committed_tx_id = tx_id;
   if (!impl_->tx_stack.empty()) {
     auto& parent = impl_->tx_stack.back();
     const size_t needed = parent.cmds.size() + top.cmds.size();
@@ -180,6 +182,10 @@ void DesignView::rollbackTransaction(uint64_t tx_id) {
             if (pid < impl_->pins.size()) {
               impl_->pins[pid].alive = true;
               impl_->pins[pid].dir = dir;
+              const NetId pn = impl_->pins[pid].net_id;
+              if (pn != kInvalidId && pn < impl_->nets.size()) {
+                impl_->nets[pn].driver_cache_valid = false;
+              }
             }
           }
           for (const auto& spn : cmd.saved_pin_names) {
@@ -274,7 +280,8 @@ void DesignView::rollbackTransaction(uint64_t tx_id) {
         break;
       }
       case Impl::UndoKind::kDisconnectPin: {
-        impl_->rawConnectPin(cmd.id, cmd.aux_id, bus_, /*record_undo=*/false, cmd.aux_index);
+        impl_->rawConnectPin(cmd.id, cmd.aux_id, bus_, /*record_undo=*/false, cmd.aux_index,
+                             /*swap_restore=*/cmd.old_flag);
         break;
       }
       case Impl::UndoKind::kSetDontTouchInst: {
@@ -328,6 +335,13 @@ void DesignView::rollbackTransaction(uint64_t tx_id) {
         }
         if (valid_perm) {
           nr.pins = saved_pins;
+          for (size_t i = 0; i < nr.pins.size(); ++i) {
+            const PinId pid = nr.pins[i];
+            if (pid < impl_->pins.size()) {
+              impl_->pins[pid].net_pin_idx = static_cast<uint32_t>(i);
+            }
+          }
+          impl_->recomputeNetDriver(nid);
           impl_->markNetDirty(nid);
           impl_->recordTopoNet(nid);
           restored_nets.push_back(nid);
@@ -361,6 +375,24 @@ void DesignView::rollbackTransaction(uint64_t tx_id) {
   }
 
   impl_->in_rollback = prev_rollback;
+  ++impl_->rolled_back_tx_count;
+  impl_->last_rolled_back_tx_id = tx_id;
 }
+
+uint64_t DesignView::activeTransactionId() const {
+  return impl_->tx_stack.empty() ? 0 : impl_->tx_stack.back().tx_id;
+}
+
+size_t DesignView::activeTransactionCmdCount() const {
+  return impl_->tx_stack.empty() ? 0 : impl_->tx_stack.back().cmds.size();
+}
+
+uint64_t DesignView::committedTxCount() const { return impl_->committed_tx_count; }
+
+uint64_t DesignView::rolledBackTxCount() const { return impl_->rolled_back_tx_count; }
+
+uint64_t DesignView::lastCommittedTxId() const { return impl_->last_committed_tx_id; }
+
+uint64_t DesignView::lastRolledBackTxId() const { return impl_->last_rolled_back_tx_id; }
 
 }  // namespace ieco

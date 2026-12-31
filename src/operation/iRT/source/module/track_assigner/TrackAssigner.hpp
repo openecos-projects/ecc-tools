@@ -38,6 +38,7 @@ class TrackAssigner
   void assign();
 
  private:
+  friend struct TrackAssignerTestAccess;
   struct DetailedEnvironment;
 
   // self

@@ -1202,6 +1202,8 @@ struct FastStaContext
 
   std::unordered_map<FastStaNodeId, std::array<double, 2U>> endpoint_insertion_delay_ns;
   bool propagate_all_clocks = false;
+  FastStaCrprMode crpr_mode = FastStaCrprMode::kSamePin;
+  bool has_reconvergent_crpr_winners = false;
   // Original input objects retain their IDs; CTS-only objects occupy the suffix.
   std::size_t input_node_count = 0U;
   std::size_t input_net_count = 0U;

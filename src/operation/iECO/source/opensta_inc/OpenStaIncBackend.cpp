@@ -135,9 +135,13 @@ void OpenStaIncBackend::clearInternalState() {
   synced_net_pins_.clear();
   pin_to_sta_.clear();
   synced_pin_net_.clear();
+  synced_pin_net_pos_.clear();
+  cached_pin_late_slew_.clear();
   sta_pin_to_id_.clear();
+  dirty_pins_.clear();
   for (int c = 0; c < 2; ++c) {
     rc_trees_[c].clear();
+    pi_elmore_backups_[c].clear();
     has_rc_tree_[c].clear();
     rc_dirty_[c].clear();
   }
@@ -148,6 +152,7 @@ void OpenStaIncBackend::clearInternalState() {
   cap_viol_nets_.clear();
   fo_viol_nets_.clear();
   cached_is_clk_net_.clear();
+  synced_clk_net_version_ = 0;
   reconciled_topo_seq_ = 0;
   unique_sta_child_seq_ = 1;
   sdc_clock_or_annot_insts_.clear();
@@ -243,6 +248,7 @@ bool OpenStaIncBackend::isClockNetEffective(NetId nid) const {
 
 void OpenStaIncBackend::refreshClockNetCache() {
   ensureSlotCapacities();
+  const std::vector<uint8_t> prev_clk_bits = cached_is_clk_net_;
   std::fill(cached_is_clk_net_.begin(), cached_is_clk_net_.end(), 0);
   for (NetId nid = 0; nid < cached_is_clk_net_.size(); ++nid) {
     if (design_.isNetAlive(nid) && design_.isClockNet(nid)) {
@@ -250,16 +256,46 @@ void OpenStaIncBackend::refreshClockNetCache() {
     }
   }
   if (!sta_ || !late_scene_) return;
+  uint64_t ver_hash = 0;
   for (sta::Scene* scene : all_scene_seq_) {
     if (scene != late_scene_ && scene->mode() == late_scene_->mode()) continue;
     sta::Mode* mode = scene->mode();
     sta_->ensureClkNetwork(mode);
+    ver_hash = (ver_hash * 1315423911ULL) ^ (mode->clkNetwork()->version() + 0x9e3779b97f4a7c15ULL);
     for (NetId nid = 0; nid < net_to_sta_.size(); ++nid) {
       if (!design_.isNetAlive(nid)) continue;
       if (net_to_sta_[nid] && sta_->isClock(net_to_sta_[nid], mode)) {
         cached_is_clk_net_[nid] |= kStaClkNetBit;
       }
     }
+  }
+  synced_clk_net_version_ = ver_hash;
+  // Purge DRV violations from any net that transitioned into a clock net.
+  for (NetId nid = 0; nid < cached_is_clk_net_.size(); ++nid) {
+    const bool was_clk = (nid < prev_clk_bits.size()) && (prev_clk_bits[nid] != 0);
+    const bool now_clk = (cached_is_clk_net_[nid] != 0);
+    if (now_clk && !was_clk) {
+      cap_viol_nets_.erase(nid);
+      fo_viol_nets_.erase(nid);
+      if (design_.isNetAlive(nid)) {
+        for (PinId pid : design_.netPins(nid)) {
+          slew_viol_pins_.erase(pid);
+        }
+      }
+    }
+  }
+}
+
+void OpenStaIncBackend::syncClockNetCacheIfNeeded() {
+  if (!sta_ || !late_scene_) return;
+  uint64_t ver_hash = 0;
+  for (sta::Scene* scene : all_scene_seq_) {
+    if (scene != late_scene_ && scene->mode() == late_scene_->mode()) continue;
+    sta::Mode* mode = scene->mode();
+    ver_hash = (ver_hash * 1315423911ULL) ^ (mode->clkNetwork()->version() + 0x9e3779b97f4a7c15ULL);
+  }
+  if (ver_hash != synced_clk_net_version_) {
+    refreshClockNetCache();
   }
 }
 
@@ -568,11 +604,40 @@ bool OpenStaIncBackend::readSpef(std::string_view spef_path, CornerMode mode) {
                                  /*pin_cap_included=*/false,
                                  /*keep_coupling_caps=*/false,
                                  /*coupling_cap_factor=*/1.0f,
-                                 /*reduce=*/true);
+                                 /*reduce=*/false);
   if (ok) {
     had_spef_loaded_ = true;
     late_parasitics_ = late_scene_->parasitics(sta::MinMax::max());
     early_parasitics_ = early_scene_->parasitics(sta::MinMax::min());
+    const int cm_start = (mode == CornerMode::kEarly && split_corner_parasitics_) ? 1 : 0;
+    const int cm_end = (mode == CornerMode::kLate && !split_corner_parasitics_) ? 2 : (cm_start + 1);
+    sta::Parasitics* loaded_par = (mode == CornerMode::kLate) ? late_parasitics_ : early_parasitics_;
+    if (loaded_par) {
+      for (NetId nid = 0; nid < net_to_sta_.size(); ++nid) {
+        sta::Net* snet = net_to_sta_[nid];
+        if (!snet) continue;
+        bool has_spef_on_net = (loaded_par->findParasiticNetwork(snet) != nullptr);
+        if (!has_spef_on_net && concrete_net_) {
+          if (sta::PinSet* drvrs = concrete_net_->drivers(snet)) {
+            for (const sta::Pin* dpin : *drvrs) {
+              if (loaded_par->findPiElmore(dpin, sta::RiseFall::rise(), sta::MinMax::max()) ||
+                  loaded_par->findPiElmore(dpin, sta::RiseFall::rise(), sta::MinMax::min())) {
+                has_spef_on_net = true;
+                break;
+              }
+            }
+          }
+        }
+        if (has_spef_on_net) {
+          for (int c = cm_start; c < cm_end; ++c) {
+            rc_trees_[c][nid].reset();
+            pi_elmore_backups_[c][nid].reset();
+            has_rc_tree_[c][nid] = 0;
+            rc_dirty_[c][nid] = 0;
+          }
+        }
+      }
+    }
     sta_->delaysInvalid();
     if (has_generated_clocks_) {
       invalidateGenclksAndArrivals();
@@ -854,6 +919,7 @@ OpenStaIncBackend::SavedRcSnapshot OpenStaIncBackend::captureTrialRcSnapshot(Net
   if (nid >= rc_trees_[0].size()) return snap;
   for (int c = 0; c < 2; ++c) {
     snap.rc[c] = rc_trees_[c][nid];
+    snap.pi_elmore[c] = pi_elmore_backups_[c][nid];
     snap.has_rc[c] = (has_rc_tree_[c][nid] != 0);
     snap.was_dirty[c] = (rc_dirty_[c][nid] != 0);
   }
@@ -1572,10 +1638,27 @@ void OpenStaIncBackend::ensureTimingUpdated(bool need_requireds) const {
   }
 }
 
-void OpenStaIncBackend::refreshPinSlewViol(PinId pid) {
+void OpenStaIncBackend::savePinSlewForTrial(TrialFrame& frame, PinId pid) {
+  if (frame.saved_slew_viol.find(pid) != frame.saved_slew_viol.end()) return;
+  SavedPinSlewState st;
+  st.viol = (slew_viol_pins_.count(pid) > 0);
+  if (pid < cached_pin_late_slew_.size()) {
+    st.late_slew = cached_pin_late_slew_[pid];
+  }
+  frame.saved_slew_viol.emplace(pid, st);
+}
+
+bool OpenStaIncBackend::refreshPinSlewViol(PinId pid) {
+  constexpr float kSlewDeltaEps = 1e-13f;
+  if (pid >= cached_pin_late_slew_.size()) {
+    cached_pin_late_slew_.resize(std::max<size_t>(design_.numPinSlots(), static_cast<size_t>(pid) + 1),
+                                 {kNegInf, kNegInf});
+  }
+  const auto prev_slew = cached_pin_late_slew_[pid];
   if (!design_.isPinAlive(pid) || pid >= pin_to_sta_.size() || !pin_to_sta_[pid]) {
     slew_viol_pins_.erase(pid);
-    return;
+    cached_pin_late_slew_[pid] = {kNegInf, kNegInf};
+    return false;
   }
   const NetId nid = design_.pinNet(pid);
   if (nid != kInvalidId && nid < cached_is_clk_net_.size()) {
@@ -1585,22 +1668,41 @@ void OpenStaIncBackend::refreshPinSlewViol(PinId pid) {
       cached_is_clk_net_[nid] &= static_cast<uint8_t>(~kDvClkNetBit);
     }
   }
-  if (nid != kInvalidId && isClockNetEffective(nid)) {
+  const bool is_clk = (nid != kInvalidId && isClockNetEffective(nid));
+  if (is_clk && !propagated_clock_) {
     slew_viol_pins_.erase(pid);
-    return;
+    cached_pin_late_slew_[pid] = {kNegInf, kNegInf};
+    return false;
+  }
+  const float sr = (late_scene_seq_.size() == 1)
+                       ? readPinSlewDirect(pid, CornerMode::kLate, RiseFall::kRise)
+                       : pinSlew(pid, CornerMode::kLate, RiseFall::kRise);
+  const float sf = (late_scene_seq_.size() == 1)
+                       ? readPinSlewDirect(pid, CornerMode::kLate, RiseFall::kFall)
+                       : pinSlew(pid, CornerMode::kLate, RiseFall::kFall);
+  cached_pin_late_slew_[pid] = {sr, sf};
+  const bool slew_changed =
+      (std::isfinite(sr) != std::isfinite(prev_slew[0])) ||
+      (std::isfinite(sf) != std::isfinite(prev_slew[1])) ||
+      (std::isfinite(sr) && std::abs(sr - prev_slew[0]) > kSlewDeltaEps) ||
+      (std::isfinite(sf) && std::abs(sf - prev_slew[1]) > kSlewDeltaEps);
+
+  if (is_clk) {
+    slew_viol_pins_.erase(pid);
+    return slew_changed;
   }
   const float lim = pinMaxSlewLimit(pid);
   if (!std::isfinite(lim) || lim <= 0.0f) {
     slew_viol_pins_.erase(pid);
-    return;
+    return slew_changed;
   }
-  const float s = std::max(pinSlew(pid, CornerMode::kLate, RiseFall::kRise),
-                           pinSlew(pid, CornerMode::kLate, RiseFall::kFall));
+  const float s = std::max(sr, sf);
   if (std::isfinite(s) && s > lim) {
     slew_viol_pins_.insert(pid);
   } else {
     slew_viol_pins_.erase(pid);
   }
+  return slew_changed;
 }
 
 void OpenStaIncBackend::refreshNetDrvViol(NetId nid) {
@@ -1651,6 +1753,7 @@ void OpenStaIncBackend::rebuildDrvViolSets() {
   cap_viol_nets_.clear();
   fo_viol_nets_.clear();
   const uint32_t n_pins = design_.numPinSlots();
+  cached_pin_late_slew_.assign(n_pins, {kNegInf, kNegInf});
   for (PinId pid = 0; pid < n_pins; ++pid) {
     if (design_.isPinAlive(pid)) refreshPinSlewViol(pid);
   }
@@ -1658,7 +1761,104 @@ void OpenStaIncBackend::rebuildDrvViolSets() {
   for (NetId nid = 0; nid < n_nets; ++nid) {
     if (design_.isNetAlive(nid)) refreshNetDrvViol(nid);
   }
+  dirty_pins_.clear();
   drv_sets_dirty_ = false;
+}
+
+void OpenStaIncBackend::refreshDrvSetsIncremental(
+    const std::unordered_set<NetId>& seed_nets,
+    const std::unordered_set<InstId>& touched_insts,
+    TrialFrame* record_frame) {
+  if (!attached_ || !sta_) return;
+  const size_t n_pins = design_.numPinSlots();
+  if (cached_pin_late_slew_.size() < n_pins) {
+    cached_pin_late_slew_.resize(n_pins, {kNegInf, kNegInf});
+  }
+
+  std::unordered_set<NetId> visited_nets;
+  visited_nets.reserve(seed_nets.size() * 4 + 16);
+  std::vector<NetId> queue;
+  queue.reserve(seed_nets.size() * 4 + 16);
+
+  auto enqueueNet = [&](NetId nid) {
+    if (nid != kInvalidId && visited_nets.insert(nid).second) {
+      queue.push_back(nid);
+    }
+  };
+
+  for (NetId nid : seed_nets) enqueueNet(nid);
+
+  // Refresh all pins of touched instances directly (e.g. max_transition limit change on an
+  // input pin whose net cap did not change) and seed all their output/inout nets.
+  for (InstId iid : touched_insts) {
+    if (!design_.isInstAlive(iid)) continue;
+    for (PinId pid : design_.instPins(iid)) {
+      const NetId nid = design_.pinNet(pid);
+      if (design_.pinDir(pid) != PinDir::kInput) {
+        if (nid != kInvalidId) {
+          enqueueNet(nid);
+        } else {
+          if (record_frame) savePinSlewForTrial(*record_frame, pid);
+          refreshPinSlewViol(pid);
+        }
+      } else if (nid == kInvalidId || seed_nets.count(nid) == 0) {
+        if (record_frame) savePinSlewForTrial(*record_frame, pid);
+        refreshPinSlewViol(pid);
+      }
+    }
+  }
+
+  if (!record_frame && !dirty_pins_.empty()) {
+    for (PinId pid : dirty_pins_) {
+      refreshPinSlewViol(pid);
+    }
+    dirty_pins_.clear();
+  }
+
+  sta::Graph* graph = sta_->graph();
+  for (size_t head = 0; head < queue.size(); ++head) {
+    const NetId nid = queue[head];
+    const bool is_clk = isClockNetEffective(nid);
+    if (!is_clk) {
+      if (record_frame) {
+        if (record_frame->saved_cap_viol.find(nid) == record_frame->saved_cap_viol.end()) {
+          record_frame->saved_cap_viol[nid] = (cap_viol_nets_.count(nid) > 0);
+        }
+        if (record_frame->saved_fo_viol.find(nid) == record_frame->saved_fo_viol.end()) {
+          record_frame->saved_fo_viol[nid] = (fo_viol_nets_.count(nid) > 0);
+        }
+      }
+      refreshNetDrvViol(nid);
+    }
+    if (!design_.isNetAlive(nid)) continue;
+    if (is_clk && !propagated_clock_) continue;
+
+    for (PinId pid : design_.netPins(nid)) {
+      if (record_frame) savePinSlewForTrial(*record_frame, pid);
+      const bool slew_changed = refreshPinSlewViol(pid);
+      if (!design_.isPinAlive(pid) || design_.pinIsIoPort(pid)) continue;
+      const InstId iid = design_.pinInst(pid);
+      const bool inst_touched = (iid != kInvalidId && touched_insts.count(iid) > 0);
+      if (!slew_changed && !inst_touched) continue;
+      if (!graph || pid >= pin_to_sta_.size() || !pin_to_sta_[pid]) continue;
+      sta::Vertex* v = graph->pinLoadVertex(pin_to_sta_[pid]);
+      if (!v) continue;
+      sta::VertexOutEdgeIterator edge_iter(v, graph);
+      while (edge_iter.hasNext()) {
+        sta::Edge* edge = edge_iter.next();
+        if (!edge || !edge->role() || edge->role()->isTimingCheck()) continue;
+        sta::Vertex* to_v = edge->to(graph);
+        if (!to_v) continue;
+        const PinId out_pid = lookupPinId(to_v->pin());
+        if (out_pid == kInvalidId || !design_.isPinAlive(out_pid)) continue;
+        const NetId out_nid = design_.pinNet(out_pid);
+        if (out_nid != kInvalidId && design_.isNetAlive(out_nid) &&
+            (!isClockNetEffective(out_nid) || propagated_clock_)) {
+          enqueueNet(out_nid);
+        }
+      }
+    }
+  }
 }
 
 MeasuredEndpointPins OpenStaIncBackend::measuredEndpointPins() const {
@@ -2470,6 +2670,7 @@ void OpenStaIncBackend::runIncrementalUpdateImpl(bool need_requireds) {
   sta_->updateTiming(/*full=*/false);
   rebuildGenclkProtectionCache();
   prev_paths_cleared_ = false;
+  syncClockNetCacheIfNeeded();
   if (need_requireds) {
     sta_->findRequireds();
     requireds_dirty_ = false;
@@ -2477,70 +2678,9 @@ void OpenStaIncBackend::runIncrementalUpdateImpl(bool need_requireds) {
   metrics_dirty_ = false;
 
   if (!drv_sets_dirty_) {
-    // Expand touched nets 1-hop downstream (bounded to fanout <= 32) so slew-induced
-    // downstream violations update accurately without blowing up on high-fanout nets.
-    // Record whether any coverage bound skipped a net/pin so globalMetricsDetailed()
-    // never certifies complete_drv when DRV coverage was truncated.
-    bool drv_coverage_truncated = false;
-    std::unordered_set<NetId> drv_nets = touched_nets;
-    std::unordered_set<NetId> drvr_touched_nets;
-    for (InstId iid : touched_insts) {
-      if (!design_.isInstAlive(iid)) continue;
-      for (PinId pid : design_.instPins(iid)) {
-        const NetId nid = design_.pinNet(pid);
-        if (nid != kInvalidId && (!isClockNetEffective(nid) || design_.pinDir(pid) == PinDir::kOutput)) {
-          drv_nets.insert(nid);
-          if (design_.pinDir(pid) == PinDir::kOutput) {
-            drvr_touched_nets.insert(nid);
-          }
-        }
-      }
-    }
-    std::unordered_set<NetId> expanded = drv_nets;
-    for (NetId nid : drv_nets) {
-      if (!design_.isNetAlive(nid) || isClockNetEffective(nid)) continue;
-      const auto npins = design_.netPins(nid);
-      if (npins.size() > 33) {
-        drv_coverage_truncated = true;
-        continue;
-      }
-      for (PinId pid : npins) {
-        if (!design_.isPinAlive(pid) || design_.pinIsIoPort(pid)) continue;
-        const InstId iid = design_.pinInst(pid);
-        if (iid == kInvalidId || !design_.isInstAlive(iid)) continue;
-        for (PinId op : design_.instPins(iid)) {
-          if (design_.pinDir(op) == PinDir::kOutput) {
-            const NetId onid = design_.pinNet(op);
-            if (onid != kInvalidId && !isClockNetEffective(onid)) expanded.insert(onid);
-          }
-        }
-      }
-    }
-    for (NetId nid : expanded) {
-      refreshNetDrvViol(nid);
-      if (design_.isNetAlive(nid) && !isClockNetEffective(nid)) {
-        const auto npins = design_.netPins(nid);
-        const bool huge_unowned =
-            (npins.size() > 128) && (drvr_touched_nets.count(nid) == 0) &&
-            (rc_mutated_nets.count(nid) == 0);
-        if (huge_unowned) {
-          drv_coverage_truncated = true;
-          const PinId drv = design_.netDriverPin(nid);
-          if (drv != kInvalidId) refreshPinSlewViol(drv);
-          for (InstId iid : touched_insts) {
-            if (!design_.isInstAlive(iid)) continue;
-            for (PinId pid : design_.instPins(iid)) {
-              if (design_.pinNet(pid) == nid) refreshPinSlewViol(pid);
-            }
-          }
-        } else {
-          for (PinId pid : npins) refreshPinSlewViol(pid);
-        }
-      }
-    }
-    if (drv_coverage_truncated) {
-      drv_sets_dirty_ = true;
-    }
+    // Exact slew-change-driven incremental DRV refresh in O(|actually affected nets/pins|):
+    // handles high-fanout nets (>= 34 pins) without ever triggering a full-chip rebuildDrvViolSets().
+    refreshDrvSetsIncremental(touched_nets, touched_insts, /*record_frame=*/nullptr);
   }
 
   recomputeGlobalMetrics();
@@ -4147,12 +4287,18 @@ uint64_t OpenStaIncBackend::beginTrialScope(std::span<const InstId> seed_insts) 
   frame.orig_inst_slots = design_.numInstSlots();
   frame.orig_net_slots = design_.numNetSlots();
   frame.orig_pin_slots = design_.numPinSlots();
+  frame.start_tx_id = design_.activeTransactionId();
+  frame.start_tx_cmd_count = design_.activeTransactionCmdCount();
+  frame.start_commit_count = design_.committedTxCount();
+  frame.start_rollback_count = design_.rolledBackTxCount();
   frame.saved_metrics = cached_metrics_;
   for (InstId iid : seed_insts) {
     frame.touched_insts.insert(iid);
     if (design_.isInstAlive(iid)) {
       frame.seed_poses.push_back(
           SeedPose{iid, design_.instLocation(iid), design_.instOrient(iid), true});
+      frame.start_inst_geom.emplace(
+          iid, InstGeomSnap{design_.instLocation(iid), design_.instOrient(iid)});
       for (PinId pid : design_.instPins(iid)) {
         const NetId nid = design_.pinNet(pid);
         if (nid != kInvalidId &&
@@ -4231,9 +4377,66 @@ TrialTimingResult OpenStaIncBackend::evaluateTrialScopeDetailed(uint64_t scope_i
     }
   }
 
+  // Detect whether DesignView itself was mutated before syncing into OpenSTA (covers move-only,
+  // master swaps, and paused-callback edits) and capture trial-time coordinates so endTrialScope
+  // can distinguish rolled-back move-only / RC-only trials from genuine commits.
+  if (frame.start_tx_id != 0 && design_.activeTransactionId() == frame.start_tx_id &&
+      design_.activeTransactionCmdCount() > frame.start_tx_cmd_count) {
+    frame.had_design_diff_at_eval = true;
+  }
+  if (!frame.had_design_diff_at_eval) {
+    if (design_.numInstSlots() != frame.orig_inst_slots ||
+        design_.numNetSlots() != frame.orig_net_slots ||
+        design_.numPinSlots() != frame.orig_pin_slots) {
+      frame.had_design_diff_at_eval = true;
+    }
+  }
+  auto checkInstDiffAndSnap = [&](InstId iid) {
+    if (iid == kInvalidId) return;
+    if (iid >= inst_to_sta_.size()) {
+      if (design_.isInstAlive(iid)) frame.had_design_diff_at_eval = true;
+      return;
+    }
+    const bool dv_alive = design_.isInstAlive(iid);
+    const bool sta_alive =
+        (inst_to_sta_[iid] != nullptr) && (frame.soft_deleted_insts.count(iid) == 0);
+    if (dv_alive != sta_alive || (dv_alive && design_.instMaster(iid) != synced_inst_master_[iid])) {
+      frame.had_design_diff_at_eval = true;
+    }
+    if (dv_alive) {
+      const InstGeomSnap cur_g{design_.instLocation(iid), design_.instOrient(iid)};
+      frame.trial_inst_geom[iid] = cur_g;
+      auto sit = frame.start_inst_geom.find(iid);
+      if (sit != frame.start_inst_geom.end() &&
+          (sit->second.loc != cur_g.loc || sit->second.orient != cur_g.orient)) {
+        frame.had_design_diff_at_eval = true;
+      }
+    }
+  };
+  for (InstId iid : frame.seed_insts) checkInstDiffAndSnap(iid);
+  for (InstId iid : frame.touched_insts) checkInstDiffAndSnap(iid);
+  for (InstId iid : dirty_insts_) checkInstDiffAndSnap(iid);
+  for (const auto& [nid, snap] : frame.saved_rc) {
+    if (!design_.isNetAlive(nid)) {
+      frame.had_design_diff_at_eval = true;
+      continue;
+    }
+    const auto npins = design_.netPins(nid);
+    if (npins.size() <= 64) {
+      for (PinId pid : npins) {
+        if (design_.isPinAlive(pid) && !design_.pinIsIoPort(pid)) {
+          checkInstDiffAndSnap(design_.pinInst(pid));
+        }
+      }
+    }
+  }
+
   // Sync only local trial edits (including paused-EventBus edits!) into OpenSTA
   std::unordered_set<InstId> seed_set(frame.seed_insts.begin(), frame.seed_insts.end());
   syncDesignDeltaToSta(seed_set, frame.touched_nets, /*record_in_trial=*/true);
+  if (frame.had_structural_mutation || !frame.fast_equiv_swaps.empty()) {
+    frame.had_design_diff_at_eval = true;
+  }
   dirty_insts_.clear();
   dirty_nets_.clear();
 
@@ -4248,96 +4451,19 @@ TrialTimingResult OpenStaIncBackend::evaluateTrialScopeDetailed(uint64_t scope_i
     frame.used_local_eval = false;
   }
 
-  // Pre-update slew frontier snapshot for authoritative kFullIncremental DRV coverage.
-  bool full_drv_frontier_incomplete = false;
+  // Seed set for authoritative kFullIncremental DRV coverage.
   std::unordered_set<NetId> full_seed_nets;
-  std::unordered_set<NetId> full_hop1_nets;
-  std::unordered_map<NetId, std::vector<NetId>> full_hop1_to_hop2;
-  std::unordered_map<NetId, float> pre_drvr_max_slew;
-  auto readDrvrMaxSlew = [&](NetId nid) -> float {
-    if (!design_.isNetAlive(nid)) return kNegInf;
-    const PinId drv = design_.netDriverPin(nid);
-    if (drv == kInvalidId || !design_.isPinAlive(drv)) return kNegInf;
-    const float sr = readPinSlewDirect(drv, CornerMode::kLate, RiseFall::kRise);
-    const float sf = readPinSlewDirect(drv, CornerMode::kLate, RiseFall::kFall);
-    if (!std::isfinite(sr) && !std::isfinite(sf)) return kNegInf;
-    return std::max(std::isfinite(sr) ? sr : kNegInf, std::isfinite(sf) ? sf : kNegInf);
-  };
   if (!frame.used_local_eval && force_full && !drv_sets_dirty_) {
-    constexpr size_t kMaxFrontierNets = 256;
-    constexpr size_t kMaxExpandFanout = 256;
     for (NetId nid : frame.touched_nets) {
-      if (!isClockNetEffective(nid)) full_seed_nets.insert(nid);
+      if (!isClockNetEffective(nid) || propagated_clock_) full_seed_nets.insert(nid);
     }
-    for (InstId iid : frame.touched_insts) {
-      if (!design_.isInstAlive(iid)) continue;
-      for (PinId pid : design_.instPins(iid)) {
-        const NetId nid = design_.pinNet(pid);
-        if (nid != kInvalidId && !isClockNetEffective(nid)) full_seed_nets.insert(nid);
-      }
+    for (const auto& [nid, snap] : frame.saved_rc) {
+      if (!isClockNetEffective(nid) || propagated_clock_) full_seed_nets.insert(nid);
     }
     for (size_t nid = frame.orig_net_slots; nid < design_.numNetSlots(); ++nid) {
       const NetId cnid = static_cast<NetId>(nid);
-      if (design_.isNetAlive(cnid) && !isClockNetEffective(cnid)) full_seed_nets.insert(cnid);
-    }
-    auto collectDownstream = [&](NetId src_net, std::vector<NetId>& out_next) -> bool {
-      if (!design_.isNetAlive(src_net) || isClockNetEffective(src_net)) return true;
-      const auto npins = design_.netPins(src_net);
-      if (npins.size() > kMaxExpandFanout) return false;
-      for (PinId pid : npins) {
-        if (!design_.isPinAlive(pid) || design_.pinIsIoPort(pid)) continue;
-        const InstId iid = design_.pinInst(pid);
-        if (iid == kInvalidId || !design_.isInstAlive(iid)) continue;
-        for (PinId op : design_.instPins(iid)) {
-          if (design_.pinDir(op) == PinDir::kOutput) {
-            const NetId onid = design_.pinNet(op);
-            if (onid != kInvalidId && !isClockNetEffective(onid)) out_next.push_back(onid);
-          }
-        }
-      }
-      return true;
-    };
-    std::vector<NetId> tmp_next;
-    for (NetId nid : full_seed_nets) {
-      tmp_next.clear();
-      if (!collectDownstream(nid, tmp_next)) {
-        full_drv_frontier_incomplete = true;
-        break;
-      }
-      for (NetId h1 : tmp_next) {
-        if (full_seed_nets.count(h1) == 0) {
-          full_hop1_nets.insert(h1);
-          if (full_seed_nets.size() + full_hop1_nets.size() > kMaxFrontierNets) {
-            full_drv_frontier_incomplete = true;
-            break;
-          }
-        }
-      }
-      if (full_drv_frontier_incomplete) break;
-    }
-    if (!full_drv_frontier_incomplete) {
-      for (NetId h1 : full_hop1_nets) {
-        pre_drvr_max_slew[h1] = readDrvrMaxSlew(h1);
-        tmp_next.clear();
-        if (!collectDownstream(h1, tmp_next)) {
-          full_drv_frontier_incomplete = true;
-          break;
-        }
-        std::sort(tmp_next.begin(), tmp_next.end());
-        tmp_next.erase(std::unique(tmp_next.begin(), tmp_next.end()), tmp_next.end());
-        for (NetId h2 : tmp_next) {
-          if (full_seed_nets.count(h2) == 0 && full_hop1_nets.count(h2) == 0) {
-            if (pre_drvr_max_slew.find(h2) == pre_drvr_max_slew.end()) {
-              pre_drvr_max_slew[h2] = readDrvrMaxSlew(h2);
-            }
-            if (pre_drvr_max_slew.size() + full_seed_nets.size() > kMaxFrontierNets * 2) {
-              full_drv_frontier_incomplete = true;
-              break;
-            }
-          }
-        }
-        if (full_drv_frontier_incomplete) break;
-        full_hop1_to_hop2[h1] = std::move(tmp_next);
+      if (design_.isNetAlive(cnid) && (!isClockNetEffective(cnid) || propagated_clock_)) {
+        full_seed_nets.insert(cnid);
       }
     }
   }
@@ -4392,11 +4518,12 @@ TrialTimingResult OpenStaIncBackend::evaluateTrialScopeDetailed(uint64_t scope_i
     sta_->updateTiming(/*full=*/false);
     rebuildGenclkProtectionCache();
     prev_paths_cleared_ = false;
+    syncClockNetCacheIfNeeded();
     metrics_dirty_ = false;
     if (force_full) {
       sta_->findRequireds();
       requireds_dirty_ = false;
-      if (drv_sets_dirty_ || full_drv_frontier_incomplete) {
+      if (drv_sets_dirty_) {
         rebuildDrvViolSets();
         rebuilt_drv_this_eval = true;
         frame.used_full_drv = true;
@@ -4406,66 +4533,12 @@ TrialTimingResult OpenStaIncBackend::evaluateTrialScopeDetailed(uint64_t scope_i
     }
   }
 
-  // Incremental O(|touched|) DRV count refresh (skipped only when rebuildDrvViolSets just ran
+  // Incremental O(|affected|) DRV count refresh (skipped only when rebuildDrvViolSets just ran
   // during this evaluation; frame.used_full_drv remains sticky only for rollback invalidation).
   bool drv_coverage_complete = rebuilt_drv_this_eval;
   if (!frame.used_local_eval && !rebuilt_drv_this_eval && !drv_sets_dirty_) {
     if (force_full) {
-      auto refreshNetAndAllPins = [&](NetId nid) {
-        if (isClockNetEffective(nid)) return;
-        if (frame.saved_cap_viol.find(nid) == frame.saved_cap_viol.end()) {
-          frame.saved_cap_viol[nid] = (cap_viol_nets_.count(nid) > 0);
-        }
-        if (frame.saved_fo_viol.find(nid) == frame.saved_fo_viol.end()) {
-          frame.saved_fo_viol[nid] = (fo_viol_nets_.count(nid) > 0);
-        }
-        refreshNetDrvViol(nid);
-        if (design_.isNetAlive(nid)) {
-          for (PinId pid : design_.netPins(nid)) {
-            if (frame.saved_slew_viol.find(pid) == frame.saved_slew_viol.end()) {
-              frame.saved_slew_viol[pid] = (slew_viol_pins_.count(pid) > 0);
-            }
-            refreshPinSlewViol(pid);
-          }
-        }
-      };
-      for (NetId nid : full_seed_nets) refreshNetAndAllPins(nid);
-      std::unordered_set<NetId> active_hop2;
-      constexpr float kSlewDeltaEps = 1e-13f;
-      for (NetId h1 : full_hop1_nets) {
-        refreshNetAndAllPins(h1);
-        const float after_s = readDrvrMaxSlew(h1);
-        const auto pit = pre_drvr_max_slew.find(h1);
-        const bool changed = (pit == pre_drvr_max_slew.end()) ||
-                             !std::isfinite(pit->second) || !std::isfinite(after_s) ||
-                             (std::abs(after_s - pit->second) > kSlewDeltaEps);
-        if (changed) {
-          auto it2 = full_hop1_to_hop2.find(h1);
-          if (it2 != full_hop1_to_hop2.end()) {
-            for (NetId h2 : it2->second) {
-              if (full_seed_nets.count(h2) == 0 && full_hop1_nets.count(h2) == 0) {
-                active_hop2.insert(h2);
-              }
-            }
-          }
-        }
-      }
-      bool hop2_slew_propagated = false;
-      for (NetId h2 : active_hop2) {
-        refreshNetAndAllPins(h2);
-        const float after_s = readDrvrMaxSlew(h2);
-        const auto pit = pre_drvr_max_slew.find(h2);
-        if (pit == pre_drvr_max_slew.end() || !std::isfinite(pit->second) ||
-            !std::isfinite(after_s) || std::abs(after_s - pit->second) > kSlewDeltaEps) {
-          hop2_slew_propagated = true;
-        }
-      }
-      if (hop2_slew_propagated) {
-        // Slew delta propagated beyond 2 hops; fall back to full authoritative DRV rebuild.
-        rebuildDrvViolSets();
-        rebuilt_drv_this_eval = true;
-        frame.used_full_drv = true;
-      }
+      refreshDrvSetsIncremental(full_seed_nets, frame.touched_insts, &frame);
       drv_coverage_complete = !drv_sets_dirty_;
     } else {
       std::unordered_set<NetId> check_nets = frame.touched_nets;
@@ -4504,9 +4577,7 @@ TrialTimingResult OpenStaIncBackend::evaluateTrialScopeDetailed(uint64_t scope_i
               (npins.size() > 128) && (frame.saved_rc.count(nid) == 0);
           if (!skip_huge_scan) {
             for (PinId pid : npins) {
-              if (frame.saved_slew_viol.find(pid) == frame.saved_slew_viol.end()) {
-                frame.saved_slew_viol[pid] = (slew_viol_pins_.count(pid) > 0);
-              }
+              savePinSlewForTrial(frame, pid);
               refreshPinSlewViol(pid);
             }
           }
@@ -4535,9 +4606,7 @@ TrialTimingResult OpenStaIncBackend::evaluateTrialScopeDetailed(uint64_t scope_i
             (npins.size() > 128) && (frame.saved_rc.count(nid) == 0);
         if (!skip_huge_scan) {
           for (PinId pid : npins) {
-            if (frame.saved_slew_viol.find(pid) == frame.saved_slew_viol.end()) {
-              frame.saved_slew_viol[pid] = (slew_viol_pins_.count(pid) > 0);
-            }
+            savePinSlewForTrial(frame, pid);
             refreshPinSlewViol(pid);
           }
         }
@@ -4578,6 +4647,15 @@ TrialTimingResult OpenStaIncBackend::evaluateTrialScopeDetailed(uint64_t scope_i
   return out;
 }
 
+void OpenStaIncBackend::commitTrialScope(uint64_t scope_id) {
+  for (auto it = trial_stack_.rbegin(); it != trial_stack_.rend(); ++it) {
+    if (it->scope_id == scope_id) {
+      it->explicitly_committed = true;
+      return;
+    }
+  }
+}
+
 void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
   if (!attached_ || trial_stack_.empty() || trial_stack_.back().scope_id != scope_id) {
     return;
@@ -4585,7 +4663,8 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
   TrialFrame frame = std::move(trial_stack_.back());
   trial_stack_.pop_back();
 
-  // Detect whether DesignView rolled back (differs from OpenSTA's trial state) or committed.
+  // Detect whether DesignView rolled back (differs from OpenSTA's trial state, including
+  // placement geometry, or enclosing/inner EcoTransaction rolled back) vs committed.
   bool any_design_diff_from_sta = false;
   for (InstId iid : frame.touched_insts) {
     if (iid >= inst_to_sta_.size()) {
@@ -4598,6 +4677,15 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
     if (dv_alive != sta_alive || (dv_alive && design_.instMaster(iid) != synced_inst_master_[iid])) {
       any_design_diff_from_sta = true;
       break;
+    }
+  }
+  if (!any_design_diff_from_sta) {
+    for (const auto& [iid, trial_g] : frame.trial_inst_geom) {
+      if (!design_.isInstAlive(iid) || design_.instLocation(iid) != trial_g.loc ||
+          design_.instOrient(iid) != trial_g.orient) {
+        any_design_diff_from_sta = true;
+        break;
+      }
     }
   }
   if (!any_design_diff_from_sta) {
@@ -4652,22 +4740,37 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
     }
   }
 
-  const bool tx_committed =
-      (frame.orig_tx_id != 0)
-          ? (design_.lastEndedTransactionId() == frame.orig_tx_id &&
-             design_.lastEndedTransactionCommitted())
-          : (design_.lastEndedTransactionId() > frame.orig_last_ended_tx_id &&
-             design_.lastEndedTransactionCommitted());
-  const bool committed_rc_only = !frame.saved_rc.empty() && tx_committed;
+  const uint64_t cur_tx_id = design_.activeTransactionId();
+  const bool enclosing_tx_rolled_back =
+      (frame.start_tx_id != 0 && cur_tx_id != frame.start_tx_id &&
+       design_.lastRolledBackTxId() == frame.start_tx_id);
+  const bool enclosing_tx_committed =
+      (frame.start_tx_id != 0 && cur_tx_id != frame.start_tx_id &&
+       design_.lastCommittedTxId() == frame.start_tx_id);
+  const bool any_tx_committed =
+      enclosing_tx_committed || (design_.committedTxCount() > frame.start_commit_count);
+  const bool any_tx_rolled_back =
+      enclosing_tx_rolled_back ||
+      (frame.start_tx_id == 0 && design_.rolledBackTxCount() > frame.start_rollback_count);
+  const bool committed_rc_only = !frame.saved_rc.empty() && (any_tx_committed || frame.explicitly_committed);
+  const bool pure_rc_uncommitted =
+      !frame.had_design_diff_at_eval && !frame.explicitly_committed && !any_tx_committed &&
+      !any_loc_changed_from_baseline;
+  const bool is_rollback =
+      !frame.explicitly_committed &&
+      (any_design_diff_from_sta || any_tx_rolled_back || pure_rc_uncommitted ||
+       (!committed_rc_only && !frame.sta_mutated_in_trial && !any_tx_committed));
 
   // Fast no-op path: candidate was pruned before evaluateTrialScope() (e.g. Abacus disp reject)
-  // and DesignView rolled back without ever mutating OpenSTA!
+  // and rolled back without ever mutating OpenSTA!
   if (!frame.sta_mutated_in_trial && !frame.genclk_invalidated && !any_design_diff_from_sta &&
-      !any_loc_changed_from_baseline && !committed_rc_only) {
+      !any_loc_changed_from_baseline && !committed_rc_only && is_rollback) {
     for (const auto& [nid, snap] : frame.saved_rc) {
       if (nid < rc_trees_[0].size()) {
         rc_trees_[0][nid] = snap.rc[0];
         rc_trees_[1][nid] = snap.rc[1];
+        pi_elmore_backups_[0][nid] = snap.pi_elmore[0];
+        pi_elmore_backups_[1][nid] = snap.pi_elmore[1];
         has_rc_tree_[0][nid] = snap.has_rc[0] ? 1 : 0;
         has_rc_tree_[1][nid] = snap.has_rc[1] ? 1 : 0;
         rc_dirty_[0][nid] = snap.was_dirty[0] ? 1 : 0;
@@ -4680,11 +4783,6 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
     return;
   }
 
-  const bool is_rollback =
-      any_design_diff_from_sta ||
-      (!committed_rc_only &&
-       (!frame.sta_mutated_in_trial || !frame.any_design_mutated_in_trial ||
-        (!frame.had_topology_or_master_mutation && !any_loc_changed_from_baseline)));
   if (is_rollback) {
     // ULTRA-FAST NON-POLLUTING ROLLBACK PATH:
     // For non-structural trials (including trials with RC updates and endpoint check updates!),
@@ -4745,6 +4843,8 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
         for (const auto& [nid, snap] : frame.saved_rc) {
           rc_trees_[0][nid] = snap.rc[0];
           rc_trees_[1][nid] = snap.rc[1];
+          pi_elmore_backups_[0][nid] = snap.pi_elmore[0];
+          pi_elmore_backups_[1][nid] = snap.pi_elmore[1];
           has_rc_tree_[0][nid] = snap.has_rc[0] ? 1 : 0;
           has_rc_tree_[1][nid] = snap.has_rc[1] ? 1 : 0;
           applyNetRcTreeToParasitics(nid, 0, late_parasitics_);
@@ -4793,9 +4893,10 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
         }
         dirty_insts_.clear();
         dirty_nets_.clear();
-        for (const auto& [pid, was_viol] : frame.saved_slew_viol) {
-          if (was_viol) slew_viol_pins_.insert(pid);
+        for (const auto& [pid, saved_st] : frame.saved_slew_viol) {
+          if (saved_st.viol) slew_viol_pins_.insert(pid);
           else slew_viol_pins_.erase(pid);
+          if (pid < cached_pin_late_slew_.size()) cached_pin_late_slew_[pid] = saved_st.late_slew;
         }
         for (const auto& [nid, was_viol] : frame.saved_cap_viol) {
           if (was_viol) cap_viol_nets_.insert(nid);
@@ -4829,12 +4930,22 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
               }
               if (old_nid < synced_net_pins_.size()) {
                 auto& vec = synced_net_pins_[old_nid];
-                auto it = std::find(vec.begin(), vec.end(), pid);
-                if (it != vec.end()) {
-                  *it = vec.back();
+                uint32_t idx = (pid < synced_pin_net_pos_.size()) ? synced_pin_net_pos_[pid] : kInvalidId;
+                if (idx >= vec.size() || vec[idx] != pid) {
+                  auto it = std::find(vec.begin(), vec.end(), pid);
+                  idx = (it != vec.end()) ? static_cast<uint32_t>(std::distance(vec.begin(), it)) : kInvalidId;
+                }
+                if (idx != kInvalidId) {
+                  const uint32_t last = static_cast<uint32_t>(vec.size() - 1);
+                  if (idx != last) {
+                    const PinId moved = vec[last];
+                    vec[idx] = moved;
+                    if (moved < synced_pin_net_pos_.size()) synced_pin_net_pos_[moved] = idx;
+                  }
                   vec.pop_back();
                 }
               }
+              if (pid < synced_pin_net_pos_.size()) synced_pin_net_pos_[pid] = kInvalidId;
               synced_pin_net_[pid] = kInvalidId;
             }
           }
@@ -4859,6 +4970,8 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
       if (nid < net_to_sta_.size()) {
         rc_trees_[0][nid] = snap.rc[0];
         rc_trees_[1][nid] = snap.rc[1];
+        pi_elmore_backups_[0][nid] = snap.pi_elmore[0];
+        pi_elmore_backups_[1][nid] = snap.pi_elmore[1];
         has_rc_tree_[0][nid] = snap.has_rc[0] ? 1 : 0;
         has_rc_tree_[1][nid] = snap.has_rc[1] ? 1 : 0;
         const bool has_spef0 =
@@ -5029,9 +5142,10 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
       drv_sets_dirty_ = true;
     } else {
       // Restore DRV violation sets in O(|touched|)
-      for (const auto& [pid, was_viol] : frame.saved_slew_viol) {
-        if (was_viol) slew_viol_pins_.insert(pid);
+      for (const auto& [pid, saved_st] : frame.saved_slew_viol) {
+        if (saved_st.viol) slew_viol_pins_.insert(pid);
         else slew_viol_pins_.erase(pid);
+        if (pid < cached_pin_late_slew_.size()) cached_pin_late_slew_[pid] = saved_st.late_slew;
       }
       for (const auto& [nid, was_viol] : frame.saved_cap_viol) {
         if (was_viol) cap_viol_nets_.insert(nid);
@@ -6376,6 +6490,9 @@ void OpenStaIncBackend::setNetRcTree(const NetRcTree& tree) {
   ensureSlotCapacities();
   if (tree.net >= net_to_sta_.size()) return;
 
+  if (!trial_stack_.empty()) {
+    materializeSpefNetIfNeeded(tree.net);
+  }
   for (auto& frame : trial_stack_) {
     if (tree.net < frame.orig_net_slots && frame.saved_rc.find(tree.net) == frame.saved_rc.end()) {
       frame.saved_rc.emplace(tree.net, captureTrialRcSnapshot(tree.net));
@@ -6387,6 +6504,8 @@ void OpenStaIncBackend::setNetRcTree(const NetRcTree& tree) {
   auto sp = valid ? std::make_shared<const NetRcTree>(tree) : std::shared_ptr<const NetRcTree>{};
   rc_trees_[0][tree.net] = sp;
   rc_trees_[1][tree.net] = std::move(sp);
+  pi_elmore_backups_[0][tree.net].reset();
+  pi_elmore_backups_[1][tree.net].reset();
   has_rc_tree_[0][tree.net] = valid ? 1 : 0;
   has_rc_tree_[1][tree.net] = valid ? 1 : 0;
   rc_dirty_[0][tree.net] = 1;
@@ -6404,6 +6523,9 @@ void OpenStaIncBackend::setNetRcTreeForCorner(CornerMode mode, const NetRcTree& 
 
   ensureSeparateEarlyParasitics();
 
+  if (!trial_stack_.empty()) {
+    materializeSpefNetIfNeeded(tree.net);
+  }
   for (auto& frame : trial_stack_) {
     if (tree.net < frame.orig_net_slots && frame.saved_rc.find(tree.net) == frame.saved_rc.end()) {
       frame.saved_rc.emplace(tree.net, captureTrialRcSnapshot(tree.net));
@@ -6415,6 +6537,7 @@ void OpenStaIncBackend::setNetRcTreeForCorner(CornerMode mode, const NetRcTree& 
   const bool valid = !tree.segments.empty() || !tree.node_cap_f.empty();
   rc_trees_[cm][tree.net] =
       valid ? std::make_shared<const NetRcTree>(tree) : std::shared_ptr<const NetRcTree>{};
+  pi_elmore_backups_[cm][tree.net].reset();
   has_rc_tree_[cm][tree.net] = valid ? 1 : 0;
   rc_dirty_[cm][tree.net] = 1;
   dirty_nets_.insert(tree.net);
@@ -6425,6 +6548,9 @@ void OpenStaIncBackend::setNetRcTreeForCorner(CornerMode mode, const NetRcTree& 
 
 void OpenStaIncBackend::clearNetParasitics(NetId net) {
   if (!attached_ || net >= net_to_sta_.size()) return;
+  if (!trial_stack_.empty()) {
+    materializeSpefNetIfNeeded(net);
+  }
   for (auto& frame : trial_stack_) {
     if (net < frame.orig_net_slots && frame.saved_rc.find(net) == frame.saved_rc.end()) {
       frame.saved_rc.emplace(net, captureTrialRcSnapshot(net));
@@ -6433,6 +6559,8 @@ void OpenStaIncBackend::clearNetParasitics(NetId net) {
   }
   rc_trees_[0][net].reset();
   rc_trees_[1][net].reset();
+  pi_elmore_backups_[0][net].reset();
+  pi_elmore_backups_[1][net].reset();
   has_rc_tree_[0][net] = 0;
   has_rc_tree_[1][net] = 0;
   rc_dirty_[0][net] = 1;
@@ -6445,7 +6573,10 @@ void OpenStaIncBackend::clearNetParasitics(NetId net) {
 
 bool OpenStaIncBackend::hasNetRcTree(NetId net) const {
   if (!attached_ || net >= net_to_sta_.size()) return false;
-  if (has_rc_tree_[0][net] || has_rc_tree_[1][net]) return true;
+  if (has_rc_tree_[0][net] || has_rc_tree_[1][net] || pi_elmore_backups_[0][net] ||
+      pi_elmore_backups_[1][net]) {
+    return true;
+  }
   if (had_spef_loaded_ && late_parasitics_ && net_to_sta_[net]) {
     if (late_parasitics_->findParasiticNetwork(net_to_sta_[net]) != nullptr) return true;
     const PinId drv = design_.netDriverPin(net);

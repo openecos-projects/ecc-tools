@@ -34,6 +34,7 @@ class MetalInserter
   static void destroyInst();
   // function
   void insert(std::map<std::string, std::any> config_map);
+  double getUnionArea(const std::vector<MIRect>& rect_list);
 
  private:
   // self
@@ -70,7 +71,6 @@ class MetalInserter
   void buildDensityWindowList(MIModel& mi_model, ecc::geometry::GeometryStore& geometry_store, MILayer& mi_layer);
   double getMetalArea(ecc::geometry::GeometryStore& geometry_store, int32_t geometry_layer_idx, const MIRect& rect);
   bool isMetalShape(ecc::geometry::OwnerType owner_type);
-  double getUnionArea(const std::vector<MIRect>& rect_list);
   void buildLayerFill(MIModel& mi_model, ecc::geometry::GeometryStore& geometry_store, MILayer& mi_layer);
   std::vector<int32_t> getTrackCoordList(MILayer& mi_layer, const MIRect& rect);
   int32_t getTrackStep(MILayer& mi_layer);

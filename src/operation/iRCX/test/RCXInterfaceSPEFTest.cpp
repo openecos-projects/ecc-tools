@@ -736,4 +736,167 @@ void checkSpefWriter(bool check_names)
   RCXI.destroyRCX();
 }
 
+void checkSpefOpenAndPinOnlyNets()
+{
+  InterfaceFixture fixture;
+  fixture.prepare();
+  std::ofstream(fixture.directory() / "typical.captab")
+      << "P M1 SUBSTRATE - .2\n-1 -1 1 0 0\n-1 .2 1 0 0\n.2 -1 1 0 0\n.2 .2 1 0 0\n";
+  fixture.init();
+  auto& database = RCXDM.getDatabase();
+  auto& layout = database.get_layout_data();
+  auto& nets = layout.get_net_list();
+  const int32_t m1_layer = nets.front().get_segment_list().front().get_layer_idx();
+
+  auto makePin = [](const std::string& name, Direction dir, int32_t layer_idx, std::optional<GTLRectInt> shape) {
+    Pin pin;
+    pin.set_pin_name(name);
+    pin.set_direction(dir);
+    if (shape.has_value()) {
+      pin.get_layer_shape_list().emplace_back(layer_idx, *shape);
+    }
+    return pin;
+  };
+  auto appendNet = [&](const std::string& name) -> Net& {
+    const int32_t idx = static_cast<int32_t>(nets.size());
+    auto& net = nets.emplace_back();
+    net.set_net_idx(idx);
+    net.set_net_name(name);
+    return net;
+  };
+
+  // 1. Open / unrouted net with routing-layer pin shapes (disjoint pins).
+  {
+    auto& net = appendNet("open_pin_metal_net");
+    net.get_pin_list().push_back(makePin("u_drv_open:Y", Direction::kOutput, m1_layer, GTLRectInt(0, 2000, 400, 2200)));
+    net.get_pin_list().push_back(makePin("u_ld_open:A", Direction::kInput, m1_layer, GTLRectInt(1600, 2000, 2000, 2200)));
+  }
+
+  // 2. Open / unrouted net with geometry-free / abstract pins (no routing shapes at all).
+  {
+    auto& net = appendNet("open_abstract_net");
+    net.get_pin_list().push_back(makePin("u_abs_drv:Y", Direction::kOutput, -1, std::nullopt));
+    net.get_pin_list().push_back(makePin("u_abs_ld:A", Direction::kInput, -1, std::nullopt));
+  }
+
+  // 3. Partially-routed multi-fanout net: drv + ld1 connected by M1 wire, ld2 unrouted.
+  {
+    auto& net = appendNet("partial_net");
+    net.get_pin_list().push_back(makePin("u_part_drv:Y", Direction::kOutput, m1_layer, GTLRectInt(0, 2600, 200, 2800)));
+    net.get_pin_list().push_back(makePin("u_part_ld1:A", Direction::kInput, m1_layer, GTLRectInt(1000, 2600, 1200, 2800)));
+    net.get_pin_list().push_back(makePin("u_part_ld2:A", Direction::kInput, m1_layer, GTLRectInt(2400, 2600, 2800, 2800)));
+    Segment seg;
+    seg.set_layer_idx(m1_layer);
+    seg.set_start_point(GTLPointInt(100, 2700));
+    seg.set_end_point(GTLPointInt(1100, 2700));
+    seg.set_shape(GTLRectInt(100, 2600, 1100, 2800));
+    net.get_segment_list().push_back(seg);
+  }
+
+  // 4. Pin-only abutting/overlapping 2-pin net (no route segments, pins physically overlap on M1).
+  {
+    auto& net = appendNet("abut_pin_only_net");
+    net.get_pin_list().push_back(makePin("u_abut_drv:Y", Direction::kOutput, m1_layer, GTLRectInt(0, 3200, 500, 3400)));
+    net.get_pin_list().push_back(makePin("u_abut_ld:A", Direction::kInput, m1_layer, GTLRectInt(500, 3200, 1000, 3400)));
+  }
+
+  // 5. Routed net where two pins cover the exact same endpoint coordinate.
+  {
+    auto& net = appendNet("shared_endpoint_net");
+    net.get_pin_list().push_back(makePin("u_sh_drv:Y", Direction::kOutput, m1_layer, GTLRectInt(0, 3600, 200, 3800)));
+    net.get_pin_list().push_back(makePin("u_sh_ld1:A", Direction::kInput, m1_layer, GTLRectInt(900, 3600, 1200, 3800)));
+    net.get_pin_list().push_back(makePin("u_sh_ld2:A", Direction::kInput, m1_layer, GTLRectInt(950, 3600, 1250, 3800)));
+    Segment seg;
+    seg.set_layer_idx(m1_layer);
+    seg.set_start_point(GTLPointInt(100, 3700));
+    seg.set_end_point(GTLPointInt(1050, 3700));
+    seg.set_shape(GTLRectInt(100, 3600, 1050, 3800));
+    net.get_segment_list().push_back(seg);
+  }
+
+  RCXI.runRCX();
+
+  const auto spef_path = fixture.directory() / "output/spef_writer/interface_test_TYPICAL_25C.spef";
+  spef::SpefReader reader;
+  require(reader.read(spef_path.string()), "SpefReader failed to parse SPEF with open/partial/pin-only nets");
+  reader.expandName();
+  const auto* exchange = reader.getSpefFile();
+  require(exchange != nullptr, "empty SPEF exchange");
+
+  std::map<std::string, const spef::Net*> by_name;
+  for (const auto& parsed_net : exchange->nets) {
+    by_name.emplace(parsed_net.name, &parsed_net);
+  }
+
+  // 100% net conservation across all 6 nets (n0 + 5 test nets).
+  const std::vector<std::string> expected_nets
+      = {"n0", "open_pin_metal_net", "open_abstract_net", "partial_net", "abut_pin_only_net", "shared_endpoint_net"};
+  require(by_name.size() == expected_nets.size(), "SPEF net count mismatch: got " + std::to_string(by_name.size()));
+  for (const auto& name : expected_nets) {
+    require(by_name.contains(name), "SPEF dropped *D_NET for " + name);
+  }
+
+  auto connPins = [](const spef::Net* parsed_net) {
+    std::set<std::string> result;
+    for (const auto& conn : parsed_net->conns) {
+      if ((conn.conn_type == spef::ConnectionType::kInternal || conn.conn_type == spef::ConnectionType::kExternal)
+          && conn.conn_direction != spef::ConnectionDirection::kInternal) {
+        result.insert(conn.pin_port_name);
+      }
+    }
+    return result;
+  };
+  auto pinsConnected = [](const spef::Net* parsed_net, const std::string& a, const std::string& b) {
+    std::map<std::string, std::vector<std::string>> adj;
+    for (const auto& res : parsed_net->ress) {
+      adj[res.node1].push_back(res.node2);
+      adj[res.node2].push_back(res.node1);
+    }
+    std::set<std::string> visited{a};
+    std::vector<std::string> stack{a};
+    while (!stack.empty()) {
+      const std::string cur = stack.back();
+      stack.pop_back();
+      if (cur == b) {
+        return true;
+      }
+      for (const auto& nxt : adj[cur]) {
+        if (visited.insert(nxt).second) {
+          stack.push_back(nxt);
+        }
+      }
+    }
+    return false;
+  };
+
+  // 100% pin conservation across every net.
+  require(connPins(by_name.at("open_pin_metal_net")) == (std::set<std::string>{"u_drv_open:Y", "u_ld_open:A"}),
+          "open_pin_metal_net dropped a pin");
+  require(connPins(by_name.at("open_abstract_net")) == (std::set<std::string>{"u_abs_drv:Y", "u_abs_ld:A"}),
+          "open_abstract_net dropped an abstract pin");
+  require(connPins(by_name.at("partial_net"))
+              == (std::set<std::string>{"u_part_drv:Y", "u_part_ld1:A", "u_part_ld2:A"}),
+          "partial_net dropped an unrouted fanout pin");
+  require(connPins(by_name.at("abut_pin_only_net")) == (std::set<std::string>{"u_abut_drv:Y", "u_abut_ld:A"}),
+          "abut_pin_only_net dropped an abutting pin");
+  require(connPins(by_name.at("shared_endpoint_net"))
+              == (std::set<std::string>{"u_sh_drv:Y", "u_sh_ld1:A", "u_sh_ld2:A"}),
+          "shared_endpoint_net dropped a co-located pin");
+
+  // Physically connected nets must have valid *RES connectivity between all pins.
+  require(pinsConnected(by_name.at("abut_pin_only_net"), "u_abut_drv:Y", "u_abut_ld:A"),
+          "abut_pin_only_net lost electrical continuity between abutting pins");
+  require(pinsConnected(by_name.at("shared_endpoint_net"), "u_sh_drv:Y", "u_sh_ld1:A")
+              && pinsConnected(by_name.at("shared_endpoint_net"), "u_sh_drv:Y", "u_sh_ld2:A"),
+          "shared_endpoint_net lost electrical continuity to co-located load pin");
+  require(pinsConnected(by_name.at("partial_net"), "u_part_drv:Y", "u_part_ld1:A"),
+          "partial_net lost connectivity on its routed branch");
+
+  // Pin metal on open & partially-routed nets must retain positive extracted capacitance.
+  require(by_name.at("open_pin_metal_net")->lcap > 0.0, "open_pin_metal_net lost pin-metal capacitance");
+  require(by_name.at("partial_net")->lcap > 0.0, "partial_net lost capacitance");
+
+  RCXI.destroyRCX();
+}
+
 }  // namespace ircx::test

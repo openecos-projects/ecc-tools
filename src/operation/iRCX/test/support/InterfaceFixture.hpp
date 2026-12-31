@@ -222,5 +222,6 @@ void checkPartitionedCapacitance();
 void checkSpefEscaping();
 void checkGzipSpef();
 void checkSpefWriter(bool check_names);
+void checkSpefOpenAndPinOnlyNets();
 
 }  // namespace ircx::test

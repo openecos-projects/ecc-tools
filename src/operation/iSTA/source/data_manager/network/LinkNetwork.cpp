@@ -15,6 +15,7 @@ void LinkNetwork::link()
   linkInstancePins();
   linkNets();
   linkInstances();
+  _network.markChanged();
 }
 
 void LinkNetwork::linkInstancePins()
@@ -52,6 +53,7 @@ void LinkNetwork::linkInstance(Instance& instance)
   instance.set_is_clock_gating(timing_cell.get_is_clock_gating());
   instance.set_has_clear_arc(timing_cell.get_has_clear_arc());
   instance.set_has_preset_arc(timing_cell.get_has_preset_arc());
+  instance.clearSequentialPorts();
   TimingCellArc* clock_to_q_arc = findClockToQArc(instance, timing_cell);
   if (clock_to_q_arc != nullptr) {
     instance.set_output_pin_name(instancePinName(instance, clock_to_q_arc->get_sink_port()));
@@ -79,6 +81,84 @@ void LinkNetwork::linkInstance(Instance& instance)
   if (representative_check_arc != nullptr) {
     instance.set_clock_pin_name(instancePinName(instance, representative_check_arc->get_clock_port()));
     instance.set_data_pin_name(instancePinName(instance, representative_check_arc->get_data_port()));
+  }
+
+  if (timing_cell.get_is_sequential() || timing_cell.get_is_clock_gating()) {
+    std::vector<std::string> clock_port_names;
+    for (auto& [port_name, timing_cell_port] : timing_cell.get_port_map()) {
+      if (timing_cell_port.get_is_clock()) {
+        appendUnique(clock_port_names, port_name);
+      }
+    }
+    for (TimingCheckArc& timing_check_arc : timing_cell.get_check_arc_list()) {
+      if (!timing_check_arc.get_clock_port().empty()) {
+        appendUnique(clock_port_names, timing_check_arc.get_clock_port());
+      }
+    }
+    for (TimingCellArc& timing_cell_arc : timing_cell.get_cell_arc_list()) {
+      if (timing_cell_arc.get_is_clock_arc() && !timing_cell_arc.get_source_port().empty()) {
+        appendUnique(clock_port_names, timing_cell_arc.get_source_port());
+      }
+    }
+
+    for (std::string& clock_port_name : clock_port_names) {
+      SequentialClockPort seq_port;
+      seq_port.clock_pin = instancePinName(instance, clock_port_name);
+
+      TimingCellArc* first_port_arc = nullptr;
+      TimingCellArc* connected_port_arc = nullptr;
+      for (TimingCellArc& timing_cell_arc : timing_cell.get_cell_arc_list()) {
+        if (!timing_cell_arc.get_is_clock_arc() || timing_cell_arc.get_source_port() != clock_port_name) {
+          continue;
+        }
+        const std::string sink_pin = instancePinName(instance, timing_cell_arc.get_sink_port());
+        instance.addSequentialOutputPin(sink_pin, seq_port.clock_pin);
+        if (first_port_arc == nullptr) {
+          first_port_arc = &timing_cell_arc;
+        }
+        if (connected_port_arc == nullptr) {
+          const auto pin = _network.pins().find(sink_pin);
+          if (pin != _network.pins().end() && !pin->second.get_net_name(_network.strings()).empty()) {
+            connected_port_arc = &timing_cell_arc;
+          }
+        }
+      }
+      TimingCellArc* selected_arc = connected_port_arc != nullptr ? connected_port_arc : first_port_arc;
+      if (selected_arc != nullptr) {
+        seq_port.output_pin = instancePinName(instance, selected_arc->get_sink_port());
+        if (!selected_arc->get_timing_arc_list().empty()
+            && selected_arc->get_timing_arc_list().front().get_trigger_trans_type() != TransType::kNone) {
+          seq_port.trigger_trans = selected_arc->get_timing_arc_list().front().get_trigger_trans_type();
+        }
+        if (_copy_timing_tables) {
+          seq_port.clock_to_q_arc = *selected_arc;
+        }
+      }
+
+      TimingCheckArc* port_check = nullptr;
+      for (TimingCheckArc& timing_check_arc : timing_cell.get_check_arc_list()) {
+        if (timing_check_arc.get_clock_port() != clock_port_name) {
+          continue;
+        }
+        if (port_check == nullptr || timing_check_arc.get_check_type() == TimingCheckType::kSetup) {
+          port_check = &timing_check_arc;
+        }
+        if (timing_check_arc.get_check_type() == TimingCheckType::kSetup) {
+          break;
+        }
+      }
+      if (port_check != nullptr) {
+        seq_port.data_pin = instancePinName(instance, port_check->get_data_port());
+        if (selected_arc == nullptr && port_check->get_clock_trans_type() != TransType::kNone) {
+          seq_port.trigger_trans = port_check->get_clock_trans_type();
+        }
+      }
+      instance.addSequentialClockPort(std::move(seq_port));
+    }
+
+    if (instance.get_clock_pin_name().empty() && !instance.get_clock_ports().empty()) {
+      instance.set_clock_pin_name(instance.get_clock_ports().front().clock_pin);
+    }
   }
 }
 

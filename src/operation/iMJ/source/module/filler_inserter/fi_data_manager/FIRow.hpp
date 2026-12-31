@@ -37,6 +37,7 @@ class FIRow
   int32_t get_end_x() const { return _origin_x + _site_count * _site_width; }
   int32_t get_end_y() const { return _origin_y + _row_height; }
   idb::IdbOrient get_orient() const { return _orient; }
+  const std::string& get_site_name() const { return _site_name; }
   std::vector<bool>& get_site_available_list() { return _site_available_list; }
   std::vector<FISegment>& get_available_segment_list() { return _available_segment_list; }
   // setter
@@ -47,6 +48,7 @@ class FIRow
   void set_row_height(const int32_t row_height) { _row_height = row_height; }
   void set_site_count(const int32_t site_count) { _site_count = site_count; }
   void set_orient(const idb::IdbOrient orient) { _orient = orient; }
+  void set_site_name(std::string site_name) { _site_name = std::move(site_name); }
   void set_site_available_list(const std::vector<bool>& site_available_list) { _site_available_list = site_available_list; }
   void set_available_segment_list(const std::vector<FISegment>& available_segment_list) { _available_segment_list = available_segment_list; }
   // function
@@ -101,6 +103,7 @@ class FIRow
   int32_t _row_height = -1;
   int32_t _site_count = -1;
   idb::IdbOrient _orient = idb::IdbOrient::kNone;
+  std::string _site_name;
   std::vector<bool> _site_available_list;
   std::vector<FISegment> _available_segment_list;
 };

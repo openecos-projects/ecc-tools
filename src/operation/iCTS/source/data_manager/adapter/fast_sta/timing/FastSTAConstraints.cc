@@ -1181,6 +1181,82 @@ auto resolveClockDomains(FastStaContext& context, const FastStaContext* complete
   return resolveGeneratedClocks(context, declared_clock, clock_edges);
 }
 }  // namespace
+auto FastStaConstraints::derate(const FastStaContext& context, bool early, bool clock_path, FastStaTransition transition, SdcDerateDelayKind kind,
+                                std::string_view instance, std::string_view lib_cell, std::string_view net) -> double
+{
+  const auto& entries = context.constraints.timing_derates;
+  if (entries.empty()) {
+    if (clock_path) {
+      const auto analysis_idx = early ? 0U : 1U;
+      const auto edge_idx = transition == FastStaTransition::kRise ? 0U : 1U;
+      return context.constraints.clock_path_derate.at(analysis_idx).at(edge_idx);
+    }
+    return 1.0;
+  }
+  const auto resolve = [&](bool increment) -> double {
+    const auto find_exact = [&](SdcDerateObjectKind scope, std::string_view name) -> std::optional<double> {
+      std::optional<double> both_match;
+      std::optional<double> exact_match;
+      for (const auto& entry : entries) {
+        if (entry.early != early || entry.clock_path != clock_path || entry.delay_kind != kind || entry.increment != increment
+            || entry.object_kind != scope || !transitionMatches(entry.transition, transition)) {
+          continue;
+        }
+        if (scope != SdcDerateObjectKind::kDesign && entry.object_name != name) {
+          continue;
+        }
+        if (entry.transition == SdcTransition::kBoth) {
+          both_match = entry.factor;
+        } else {
+          exact_match = entry.factor;
+        }
+      }
+      return exact_match.has_value() ? exact_match : both_match;
+    };
+    if (kind == SdcDerateDelayKind::kNet) {
+      if (!net.empty()) {
+        if (auto value = find_exact(SdcDerateObjectKind::kNet, net)) {
+          return *value;
+        }
+      }
+    } else {
+      if (!instance.empty()) {
+        if (auto value = find_exact(SdcDerateObjectKind::kCell, instance)) {
+          return *value;
+        }
+      }
+      if (!lib_cell.empty()) {
+        if (auto value = find_exact(SdcDerateObjectKind::kLibCell, lib_cell)) {
+          return *value;
+        }
+      }
+    }
+    auto enclosed = kind == SdcDerateDelayKind::kNet ? net : instance;
+    for (auto slash = enclosed.rfind('/'); slash != std::string_view::npos; slash = enclosed.rfind('/')) {
+      enclosed = enclosed.substr(0U, slash);
+      if (auto value = find_exact(SdcDerateObjectKind::kHierarchy, enclosed)) {
+        return *value;
+      }
+    }
+    return find_exact(SdcDerateObjectKind::kDesign, {}).value_or(increment ? 0.0 : 1.0);
+  };
+  return resolve(false) + resolve(true);
+}
+auto FastStaConstraints::applyDerate(double nominal, const FastStaContext& context, bool early, bool clock_path, FastStaTransition transition,
+                                     SdcDerateDelayKind kind, std::string_view instance, std::string_view lib_cell, std::string_view net) -> double
+{
+  if (context.constraints.timing_derates.empty()) {
+    if (clock_path) {
+      const auto analysis_idx = early ? 0U : 1U;
+      const auto edge_idx = transition == FastStaTransition::kRise ? 0U : 1U;
+      const double factor = context.constraints.clock_path_derate.at(analysis_idx).at(edge_idx);
+      return factor == 1.0 ? nominal : nominal + (factor - 1.0) * std::abs(nominal);
+    }
+    return nominal;
+  }
+  const double scale = derate(context, early, clock_path, transition, kind, instance, lib_cell, net);
+  return scale == 1.0 ? nominal : nominal * scale;
+}
 auto FastStaConstraints::prepare(FastStaContext& context, const FastStaContext* complete_source, const std::function<void(FastStaNodeId)>& record)
     -> std::optional<std::string>
 {

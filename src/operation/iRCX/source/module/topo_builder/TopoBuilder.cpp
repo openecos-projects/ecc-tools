@@ -36,6 +36,7 @@ struct NetTopo
 {
   std::vector<TopoNode> nodes;
   std::vector<TopoEdge> edges;
+  bool has_disconnected_pins = false;
 };
 
 GTLRectInt getSegmentEndpointShape(Segment& segment, const GTLPointInt& point)
@@ -183,7 +184,15 @@ NetTopo buildNetTopo(Net& net)
   auto contact_endpoints = is_pin_only_net ? std::set<EndpointPair>{} : mergeParallelRoutes(net_topo.edges, net_topo.nodes);
   appendMixedRouteContacts(net.get_net_idx(), mixed_contacts, nodes, net_topo.edges, contact_endpoints);
   appendBridgeConnections(net, nodes, net_topo.nodes, net_topo.edges, contact_endpoints);
-  appendViaEdges(net.get_net_idx(), is_pin_only_net ? pin_vias : net.get_via_list(), nodes, net_topo.edges);
+  ensureAllPinsRepresented(RCXDM.getDatabase(), net, nodes, net_topo.nodes, net_topo.edges, pin_vias, contact_endpoints);
+  if (!is_pin_only_net) {
+    appendViaEdges(net.get_net_idx(), net.get_via_list(), nodes, net_topo.edges);
+  }
+  if (!pin_vias.empty()) {
+    appendViaEdges(net.get_net_idx(), pin_vias, nodes, net_topo.edges);
+  }
+  net_topo.has_disconnected_pins
+      = connectTouchingAndCheckOpenPins(RCXDM.getDatabase(), net, net_topo.nodes, net_topo.edges, contact_endpoints);
   return net_topo;
 }
 
@@ -203,9 +212,26 @@ void buildRegularNetTopoList(TopoPool& topo_pool)
 
   int32_t node_num = 0;
   int32_t edge_num = 0;
-  for (const NetTopo& net_topo : net_topo_list) {
+  int32_t disconnected_net_count = 0;
+  std::string sample_disconnected_nets;
+  for (int32_t net_idx = 0; net_idx < net_num; ++net_idx) {
+    const NetTopo& net_topo = net_topo_list[net_idx];
     node_num += static_cast<int32_t>(net_topo.nodes.size());
     edge_num += static_cast<int32_t>(net_topo.edges.size());
+    if (net_topo.has_disconnected_pins) {
+      if (disconnected_net_count < 5) {
+        if (!sample_disconnected_nets.empty()) {
+          sample_disconnected_nets += ", ";
+        }
+        sample_disconnected_nets += net_list[net_idx].get_net_name();
+      }
+      ++disconnected_net_count;
+    }
+  }
+  if (disconnected_net_count > 0) {
+    RCXLOG.warn(Loc::current(), "Detected ", disconnected_net_count,
+                " open/partially-routed net(s) with disconnected pin components (samples: ", sample_disconnected_nets,
+                "); preserving all logical pins in *CONN.");
   }
 
   topo_pool.reserve(net_num, node_num, edge_num);

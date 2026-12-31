@@ -2583,6 +2583,140 @@ bool testPowerGroupSizingAndDistribution(const std::string& directory)
   return passed;
 }
 
+bool testDieUtilIOPinPerimeterBound(const std::string& directory)
+{
+  bool passed = true;
+  (void) directory;
+  idb::IdbLefService lef;
+  auto* previous_lef = dmInst->get_idb_lef_service();
+  dmInst->set_idb_lef_service(&lef);
+  auto& layout = *lef.get_layout();
+
+  auto run_case = [&](double cell_area_um2, double util, double aspect, int32_t signal_pins, int32_t special_pins, int32_t h_pitch,
+                      int32_t v_pitch, IOPlacerMode io_mode, PlacementMode pin_mode, bool run_place_and_rebuild) {
+    auto& db = FPDM.getDatabase();
+    db = Database();
+    db.set_micron_dbu(1000);
+    db.set_manufacture_grid(5);
+    db.set_cell_area(cell_area_um2);
+    auto& site = db.get_site_map()["SITE"];
+    site.set_width(200);
+    site.set_height(1800);
+
+    auto& config = FPDM.getConfig();
+    config = Config();
+    config.die_mode = DieMode::kDieUtil;
+    config.die_site_name = "SITE";
+    config.die_aspect_ratio = aspect;
+    config.die_utilization = util;
+    config.die_margin_left_micron = 2.0;
+    config.die_margin_right_micron = 2.0;
+    config.die_margin_top_micron = 2.0;
+    config.die_margin_bottom_micron = 2.0;
+    config.io_placer_mode = io_mode;
+    config.io_pin_placement_mode = pin_mode;
+    config.io_pin_layer_name_list = {"H", "V"};
+
+    for (const auto& [name, dir, pitch] :
+         std::array<std::tuple<const char*, Direction, int32_t>, 2>{{{"H", Direction::kHorizontal, h_pitch}, {"V", Direction::kVertical, v_pitch}}}) {
+      auto* idb_layer = dynamic_cast<idb::IdbLayerRouting*>(layout.get_layers()->set_layer(name, "ROUTING"));
+      auto table = std::make_shared<idb::IdbLayerSpacingTable>();
+      auto parallel = std::make_shared<idb::IdbParallelSpacingTable>(1, 1);
+      parallel->set_width(0, 0);
+      parallel->set_parallel_length(0, 0);
+      parallel->set_spacing(0, 0, pitch / 2);
+      table->set_parallel(parallel);
+      idb_layer->set_spacing_table(table);
+
+      db.get_routing_layer_name_to_idx_map()[name] = static_cast<int32_t>(db.get_routing_layer_list().size());
+      auto& layer = db.get_routing_layer_list().emplace_back();
+      layer.set_name(name);
+      layer.set_prefer_direction(dir);
+      layer.set_prefer_track_pitch(pitch);
+      layer.set_min_width(pitch / 2);
+      layer.set_min_area(static_cast<int32_t>(pitch) * pitch);
+      layer.set_spacing(pitch / 2);
+    }
+
+    for (int32_t i = 0; i < signal_pins; ++i) {
+      const std::string name = "sig_" + std::to_string(i);
+      db.get_io_pin_name_to_idx_map()[name] = static_cast<int32_t>(db.get_io_pin_list().size());
+      auto& pin = db.get_io_pin_list().emplace_back();
+      pin.set_name(name);
+    }
+    for (int32_t i = 0; i < special_pins; ++i) {
+      const std::string name = "pg_" + std::to_string(i);
+      db.get_io_pin_name_to_idx_map()[name] = static_cast<int32_t>(db.get_io_pin_list().size());
+      auto& pin = db.get_io_pin_list().emplace_back();
+      pin.set_name(name);
+      pin.set_special_net(true);
+    }
+
+    DieBuilder::initInst();
+    FPDB.build();
+    const auto pre_core = db.get_core();
+    const auto pre_die = db.get_die();
+    if (run_place_and_rebuild) {
+      IOPlacer::initInst();
+      FPIP.placeAuto();
+      // Simulate post_floorplan rebuild: DieBuilder::build() + IOPlacer::place() must keep identical dimensions.
+      FPDB.build();
+      passed = check(db.get_core().get_width() == pre_core.get_width() && db.get_core().get_height() == pre_core.get_height()
+                         && db.get_die().get_width() == pre_die.get_width() && db.get_die().get_height() == pre_die.get_height(),
+                     "post_floorplan die_util rebuild must keep identical core/die dimensions for pin-bound designs")
+               && passed;
+      FPIP.place();
+      int32_t placed_signals = 0;
+      for (const auto& pin : db.get_io_pin_list()) {
+        if (!pin.get_special_net() && pin.get_placed()) {
+          ++placed_signals;
+        }
+      }
+      passed = check(placed_signals == signal_pins, "All signal IO pins must be legally placed after perimeter expansion") && passed;
+      IOPlacer::destroyInst();
+    }
+    DieBuilder::destroyInst();
+    return std::pair{pre_core.get_width(), pre_core.get_height()};
+  };
+
+  // 1. Pin-perimeter-bound square design: naive core is 40x41.4 um (~814 slots @ 0.2 um pitch),
+  //    demand is 1200 signal pins -> must expand cleanly, pass autoPlacePins, and match on post_floorplan rebuild.
+  {
+    const auto [base_w, base_h] = run_case(640.0, 0.4, 1.0, 0, 0, 200, 200, IOPlacerMode::kIOPin, PlacementMode::kAuto, false);
+    const auto [exp_w, exp_h] = run_case(640.0, 0.4, 1.0, 1200, 0, 200, 200, IOPlacerMode::kIOPin, PlacementMode::kAuto, true);
+    passed = check(exp_w > base_w && exp_h > base_h, "Pin-bound die_util core must expand to fit all signal IO pins") && passed;
+    // Overshoot must stay tight (< 5% linear above ideal perimeter).
+    passed = check(exp_w <= 65000 && exp_h <= 66000, "Pin-bound expansion must stay tight without excessive area bloat") && passed;
+  }
+
+  // 2. Rectangular aspect ratio (2:1) with asymmetric H/V pitches (200 vs 400 DBU).
+  {
+    const auto [base_w, base_h] = run_case(1000.0, 0.5, 2.0, 0, 0, 200, 400, IOPlacerMode::kIOPin, PlacementMode::kAuto, false);
+    const auto [exp_w, exp_h] = run_case(1000.0, 0.5, 2.0, 1000, 0, 200, 400, IOPlacerMode::kIOPin, PlacementMode::kAuto, true);
+    passed = check(exp_w > base_w && exp_h > base_h, "Asymmetric-pitch rectangular pin-bound design must expand and place cleanly") && passed;
+    const double base_ar = static_cast<double>(base_w) / static_cast<double>(base_h);
+    const double exp_ar = static_cast<double>(exp_w) / static_cast<double>(exp_h);
+    passed = check(std::abs(exp_ar - base_ar) / base_ar < 0.05, "Pin-bound expansion must preserve aspect ratio") && passed;
+  }
+
+  // 3. Zero-change fast path: fitting signal pins, special-net PG pins, kFile mode, and kIOCell mode
+  //    must leave naive die_util core dimensions 100% bit-identical.
+  {
+    const auto [base_w, base_h] = run_case(640.0, 0.4, 1.0, 0, 0, 200, 200, IOPlacerMode::kIOPin, PlacementMode::kAuto, false);
+    const auto [fit_w, fit_h] = run_case(640.0, 0.4, 1.0, 400, 2000, 200, 200, IOPlacerMode::kIOPin, PlacementMode::kAuto, true);
+    const auto [file_w, file_h] = run_case(640.0, 0.4, 1.0, 1200, 0, 200, 200, IOPlacerMode::kIOPin, PlacementMode::kFile, false);
+    const auto [cell_w, cell_h] = run_case(640.0, 0.4, 1.0, 1200, 0, 200, 200, IOPlacerMode::kIOCell, PlacementMode::kAuto, false);
+    passed = check(fit_w == base_w && fit_h == base_h,
+                   "Core that already fits all signal IO pins (ignoring special-net pins) must remain bit-identical")
+             && passed;
+    passed = check(file_w == base_w && file_h == base_h, "File-mode IO pins must not trigger auto die_util expansion") && passed;
+    passed = check(cell_w == base_w && cell_h == base_h, "IOCell mode must not trigger signal IO pin die_util expansion") && passed;
+  }
+
+  dmInst->set_idb_lef_service(previous_lef);
+  return passed;
+}
+
 }  // namespace
 }  // namespace ifp
 
@@ -2613,6 +2747,7 @@ int main(int argc, char* argv[])
   passed = ifp::testBondPadPlacement(directory) && passed;
   passed = ifp::testUnevenNetlistPowerPads(directory) && passed;
   passed = ifp::testPowerGroupSizingAndDistribution(directory) && passed;
+  passed = ifp::testDieUtilIOPinPerimeterBound(directory) && passed;
   ifp::FPInterface::destroyInst();
   ifp::DataManager::destroyInst();
   ifp::Utility::destroyInst();

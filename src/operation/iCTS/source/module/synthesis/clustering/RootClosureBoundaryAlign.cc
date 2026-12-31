@@ -28,9 +28,11 @@ auto BoundarySourceHopLegal(const ClusterSynthInput& input, const ClockLoad& loa
   if (std::max(physical_cap_pf, timing_cap_pf) * branch_count > planning_limit) {
     return false;
   }
+  const auto* cell = source.liberty ? &*source.liberty : nullptr;
   const auto check = [&](const EdgeValues& slew, FastStaAnalysisKind analysis) {
-    const auto driver = StageTimingModel::evaluateDriver(*source.liberty, slew, timing_cap_pf * branch_count, analysis);
-    return driver && BoundaryDriverLegal(&*source.liberty, *driver, input.max_slew_ns, source.electrical.slew_ns)
+    const auto driver = cell != nullptr ? StageTimingModel::evaluateDriver(*cell, slew, timing_cap_pf * branch_count, analysis)
+                                        : std::optional<DriverTiming>{{.slew_ns = slew}};
+    return driver && BoundaryDriverLegal(cell, *driver, input.max_slew_ns, source.electrical.slew_ns)
            && load.acceptsSlew(StageTimingModel::evaluateChild(*driver, elmore_ns, load.receiver_cell).worst_slew_ns);
   };
   return check(source.slew_ns, FastStaAnalysisKind::kLate)

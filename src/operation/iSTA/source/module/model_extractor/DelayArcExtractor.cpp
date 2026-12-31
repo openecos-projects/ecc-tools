@@ -156,14 +156,7 @@ TransType DelayArcExtractor::getRegisterClockTransType(TimingPath& timing_path)
   Database& database = _database;
   Pin& pin = database.network().pins()[timing_path.get_start_point()];
   Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
-  if (instance.get_clock_to_q_arc().get_timing_arc_list().empty()) {
-    return TransType::kRise;
-  }
-  TimingArc& timing_arc = instance.get_clock_to_q_arc().get_timing_arc_list().front();
-  if (timing_arc.get_trigger_trans_type() == TransType::kFall) {
-    return TransType::kFall;
-  }
-  return TransType::kRise;
+  return instance.triggerTransForPin(timing_path.get_start_point());
 }
 
 std::string DelayArcExtractor::getDelayArcTimingSense(TimingPath& timing_path)

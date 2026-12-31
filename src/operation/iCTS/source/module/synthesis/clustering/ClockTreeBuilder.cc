@@ -683,18 +683,20 @@ static const auto buildForNetImpl
         const bool oversized_tree = driver_arc != nullptr && driver_arc->output_pin == driver
                                     && (driver_arc->kind == ClockPropagationKind::kBuffer || driver_arc->kind == ClockPropagationKind::kInverter)
                                     && upstream->get_loads().size() + upstream->get_ignore_loads().size() > config.get_max_fanout();
+        const bool scheduled_region = request.pending_region_nets != nullptr && request.pending_region_nets->contains(upstream);
         // A boundary's input is priced before its upstream region is built.
         // Only use the CTS delivery budget on a net that CTS will drive.
         if (upstream != nullptr && input_owner.containsNet(upstream)
-            && (built_upstream || boundary_driver || oversized_tree || upstream == input_owner.get_clock_source_net())
+            && (built_upstream || boundary_driver || oversized_tree || scheduled_region || upstream == input_owner.get_clock_source_net())
             && !input_owner.isExternalPadBoundaryNet(*upstream) && !request.design->dont_touch_nets().contains(upstream->get_name())
             && !request.wrapper->isPreexistingRoutedNet(upstream->get_name())) {
+          const auto configured_slew = slew_pin.is_io() ? std::nullopt : UsableElectricalLimit(config.get_max_buf_tran());
           const auto budget = request.wrapper->queryPinSlewLimit(
               {.pin = &slew_pin, .configured_max_sink_tran_ns = config.get_max_buf_tran(), .sdc_max_transition_ns = sdc_max_tran});
           const auto& master = slew_pin.get_inst()->get_cell_master();
           const auto limits = self._limits.clockPin({Design::getPinFullName(&slew_pin), master, slew_pin.get_name(), slew_pin.is_io()},
                                                     request.wrapper->queryLibertyElectricalPin(master, slew_pin.get_name()), input_owner.get_clock_name(),
-                                                    budget, std::nullopt, sdc_max_tran);
+                                                    configured_slew, std::nullopt, sdc_max_tran);
           for (std::size_t edge = 0U; edge < early_slew.size(); ++edge) {
             double limit = budget.value_or(std::numeric_limits<double>::infinity());
             limit = std::min(limit, limits.slew_ns[edge].value_or(limit));

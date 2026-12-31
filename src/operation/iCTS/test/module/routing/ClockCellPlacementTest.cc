@@ -25,6 +25,7 @@
 #include "IdbCellMaster.h"
 #include "IdbDesign.h"
 #include "IdbEnum.h"
+#include "IdbHalo.h"
 #include "IdbInstance.h"
 #include "IdbLayer.h"
 #include "IdbLayout.h"
@@ -579,6 +580,54 @@ TEST_F(ClockCellPlacementFixtureInterface, MasterFootprintGrowthCannotOverlapAnO
   EXPECT_EQ(status.failure_reason, "cell_placement_no_available_compatible_site:new");
   EXPECT_EQ(inst->get_location(), (icts::Point<int>(0, 0)));
   EXPECT_EQ(inst->get_cell_master(), "BIG");
+}
+
+TEST_F(ClockCellPlacementFixtureInterface, ClockBuffersAndResizedCellsAvoidHardMacroHalos)
+{
+  auto* macro_master = _layout.get_cell_master_list()->set_cell_master("SRAM_MACRO");
+  macro_master->set_type(idb::CellMasterType::kBlock);
+  macro_master->set_width(20);
+  macro_master->set_height(10);
+
+  auto* macro = addOriginal("u_macro", 40, 0, "SRAM_MACRO");
+  auto* halo = macro->set_halo();
+  ASSERT_NE(halo, nullptr);
+  halo->set_soft(false);
+  halo->set_extend_lef(20);
+  halo->set_extend_bottom(0);
+  halo->set_extend_right(20);
+  halo->set_extend_top(10);
+  const icts::Rect<int> halo_keepout(20, 0, 80, 20);
+
+  // Desired output falls directly inside the left halo band [20, 40) x [0, 10).
+  auto* buf = addGenerated("clk_buf_halo", {38, 7});
+  const auto plan = icts::PlanClockCellPlacements(_design, _wrapper, {{"clk_buf_halo"}});
+  ASSERT_TRUE(plan.success) << plan.failure_reason;
+  ASSERT_TRUE(icts::ApplyClockCellPlacementPlan(_design, plan).valid);
+  const auto origin = buf->get_location();
+  const icts::Rect<int> placed_box(origin.get_x(), origin.get_y(), origin.get_x() + 20, origin.get_y() + 10);
+  const bool overlaps_halo = placed_box.get_min_x() < halo_keepout.get_max_x() && halo_keepout.get_min_x() < placed_box.get_max_x()
+                             && placed_box.get_min_y() < halo_keepout.get_max_y() && halo_keepout.get_min_y() < placed_box.get_max_y();
+  EXPECT_FALSE(overlaps_halo) << "Buffer landed inside macro + HALO keepout at (" << origin.get_x() << ", " << origin.get_y() << ")";
+  EXPECT_TRUE(icts::ValidateClockCellPlacements(_design, _wrapper, {"clk_buf_halo"}).valid);
+
+  // A resized cell growing into the hard macro halo must be rejected at its fixed pose.
+  addMaster("BIG", 40);
+  auto* resized = addGenerated("resized_into_halo", {0, 0});
+  makeCanonical(*resized);
+  resized->set_cell_master("BIG");
+  _design.findPin("resized_into_halo/Y")->set_location({38, 7});
+  const auto validation = icts::ValidateClockCellPlacements(_design, _wrapper, {"resized_into_halo"});
+  EXPECT_FALSE(validation.valid);
+  EXPECT_EQ(validation.failure_reason, "cell_placement_no_available_compatible_site:resized_into_halo");
+
+  // Switching the macro halo to SOFT permits buffer placement inside the right halo band [60, 80) x [0, 10).
+  halo->set_soft(true);
+  auto* soft_buf = addGenerated("clk_buf_soft_halo", {78, 7});
+  const auto soft_plan = icts::PlanClockCellPlacements(_design, _wrapper, {{"clk_buf_soft_halo"}});
+  ASSERT_TRUE(soft_plan.success) << soft_plan.failure_reason;
+  ASSERT_TRUE(icts::ApplyClockCellPlacementPlan(_design, soft_plan).valid);
+  EXPECT_EQ(soft_buf->get_location(), (icts::Point<int>(60, 0)));
 }
 
 TEST(ClockCellPlacementEmptyTest, EmptyScopeDoesNotInventAPhysicalContextRequirement)

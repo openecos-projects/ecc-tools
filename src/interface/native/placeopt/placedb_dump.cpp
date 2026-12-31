@@ -160,6 +160,9 @@ nlohmann::json sparse_json(const python_interface::SparseTimingExport& view)
                      {"clock_reached_pins", view.clock_reached_pins},
                      {"clock_reached_sequential_pins", view.clock_reached_sequential_pins},
                      {"clock_pin_sample", view.clock_pin_sample}};
+  if (view.excluded_unconnected_checks > 0) {
+    out["metadata"]["excluded_unconnected_checks"] = view.excluded_unconnected_checks;
+  }
   return out;
 }
 

@@ -614,7 +614,7 @@ void PWInterface::wrapTimingLibraryInfo(const std::vector<idb::LibLibrary*>& lib
   }
   TimingLibrary& timing_library = database.get_timing_library();
   timing_library.set_leakage_power_unit(reference_lib->get_leakage_power_unit());
-  timing_library.set_nom_voltage(reference_lib->get_nom_voltage());
+  timing_library.set_nom_voltage(reference_lib->get_nom_voltage() * reference_lib->get_voltage_unit_v_scale());
   timing_library.set_slew_lower_threshold_pct_rise(reference_lib->get_slew_lower_threshold_pct_rise());
   timing_library.set_slew_upper_threshold_pct_rise(reference_lib->get_slew_upper_threshold_pct_rise());
   timing_library.set_slew_lower_threshold_pct_fall(reference_lib->get_slew_lower_threshold_pct_fall());
@@ -671,7 +671,7 @@ void PWInterface::wrapTimingCell(idb::LibCell* lib_cell)
   TimingCell timing_cell;
   timing_cell.set_library_name(lib_library->get_lib_name());
   timing_cell.set_area(lib_cell->get_cell_area());
-  timing_cell.set_nom_voltage(lib_library->get_nom_voltage());
+  timing_cell.set_nom_voltage(lib_library->get_nom_voltage() * lib_library->get_voltage_unit_v_scale());
   wrapLibertySupplies(timing_cell, *lib_cell);
   timing_cell.set_cell_leakage_power(lib_cell->get_cell_leakage_power() * 1E-3);
   // Timing uses check arcs to establish register clock/data pins. Importing

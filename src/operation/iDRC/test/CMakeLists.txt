@@ -51,3 +51,7 @@ add_test(NAME idrc_summary_test COMMAND idrc_summary_test)
 add_executable(idrc_except_pgnet_test drc_except_pgnet_test.cpp)
 target_link_libraries(idrc_except_pgnet_test PRIVATE idrc_interface idrc_data_manager idrc_rule_validator idm)
 add_test(NAME idrc_except_pgnet_test COMMAND idrc_except_pgnet_test)
+
+add_executable(idrc_honesty_test drc_honesty_test.cpp)
+target_link_libraries(idrc_honesty_test PRIVATE idrc_interface idrc_data_manager idrc_rule_validator idm)
+add_test(NAME idrc_honesty_test COMMAND idrc_honesty_test)

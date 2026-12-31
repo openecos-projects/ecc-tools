@@ -207,7 +207,7 @@ auto appendPlacementInstance(idb::IdbInstance* inst, bool footprints_only, CellP
   }
   const bool hard_obstacle = status != idb::IdbPlacementStatus::kPlaced || !inst->get_cell_master()->is_core();
   auto* halo = inst->get_halo();
-  if (halo != nullptr && !halo->is_soft()) {
+  if (halo != nullptr) {
     const auto left = std::max<int64_t>(0, halo->get_extend_lef());
     const auto bottom = std::max<int64_t>(0, halo->get_extend_bottom());
     const auto right = std::max<int64_t>(0, halo->get_extend_right());
@@ -222,7 +222,7 @@ auto appendPlacementInstance(idb::IdbInstance* inst, bool footprints_only, CellP
         return false;
       }
       result.blockages.push_back({.bounds = Rect<int>(static_cast<int>(min_x), static_cast<int>(min_y), static_cast<int>(max_x), static_cast<int>(max_y)),
-                                  .soft = false,
+                                  .soft = halo->is_soft(),
                                   .max_density = std::nullopt});
     }
   }

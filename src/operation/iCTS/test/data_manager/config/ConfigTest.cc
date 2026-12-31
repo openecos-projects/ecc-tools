@@ -192,5 +192,26 @@ TEST(ConfigTest, MissingSinkLatencyFileFails)
   EXPECT_NE(config.get_last_error().find("failed to open sink_latency_file"), std::string::npos);
 }
 
+TEST(ConfigTest, EnableClockGateResizeDefaultsOffAndParsesBoolean)
+{
+  const auto defaults_path = writeConfigFile("cg_defaults.json", "{}");
+  icts::Config config;
+  ASSERT_TRUE(config.init(defaults_path.string())) << config.get_last_error();
+  EXPECT_FALSE(config.get_enable_clock_gate_resize());
+  EXPECT_TRUE(config.get_warnings().empty());
+
+  for (const auto& [json_val, expected] : std::vector<std::pair<std::string, bool>>{
+           {"true", true}, {"false", false}, {"\"true\"", true}, {"\"false\"", false}, {"1", true}, {"0", false}}) {
+    const auto path = writeConfigFile("cg_opt.json", "{\"enable_clock_gate_resize\": " + json_val + "}\n");
+    ASSERT_TRUE(config.init(path.string())) << config.get_last_error();
+    EXPECT_EQ(config.get_enable_clock_gate_resize(), expected);
+    EXPECT_TRUE(config.get_warnings().empty());
+  }
+
+  const auto bad_path = writeConfigFile("cg_bad.json", "{\"enable_clock_gate_resize\": \"maybe\"}\n");
+  EXPECT_FALSE(config.init(bad_path.string()));
+  EXPECT_NE(config.get_last_error().find("invalid boolean value for key \"enable_clock_gate_resize\""), std::string::npos);
+}
+
 }  // namespace
 }  // namespace icts_test

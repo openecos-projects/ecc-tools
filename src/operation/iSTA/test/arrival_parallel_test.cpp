@@ -296,17 +296,124 @@ void regression()
   require(detail::ArrivalLevelPlan(inout).workers(4) > 1, "inout fixture missed parallel execution");
   DataArrivalPropagator(inout, 4).propagate();
   compare(inout_serial, inout);
-  auto latch = inout_serial;
+  auto latch = inout;
   auto& latch_arc = latch.graph().arcs().back();
   latch_arc.set_owner_name(latch.strings(), "latch");
   latch_arc.setLibertyArcId(latch.strings(), LibertyArcId{"LATCH", 0});
   TimingCellArc latch_data;
   latch_data.set_is_latch_data_arc(true);
   latch.liberty().get_cell_map()["LATCH"].get_cell_arc_list().push_back(latch_data);
-  latch.network().instances()["latch"].set_clock_pin_name("v0");
-  latch.graph().points().at("v0").get_clock_state("clk0").is_source_path_only = false;
-  latch.sdc().get_clock_map()["clk0"].set_clock_name("clk0");
-  require(detail::ArrivalLevelPlan(latch).workers(4) == 1, "dynamic latch did not retain serial launch-state dependencies");
+  auto& latch_inst = latch.network().instances()["latch"];
+  latch_inst.set_instance_name("latch");
+  latch_inst.set_cell_name("LATCH");
+  latch_inst.set_is_sequential(true);
+  latch_inst.set_clock_pin_name("v0");
+  auto& latch_clk_state = latch.graph().points().at("v0").get_clock_state("clk0");
+  latch_clk_state.is_source_path_only = false;
+  latch_clk_state.arrival_map[AnalysisType::kMax][TransType::kRise] = 0.05;
+  latch_clk_state.arrival_map[AnalysisType::kMax][TransType::kFall] = 5.05;
+  latch_clk_state.arrival_map[AnalysisType::kMin][TransType::kRise] = 0.04;
+  latch_clk_state.arrival_map[AnalysisType::kMin][TransType::kFall] = 5.04;
+  auto& latch_clock = latch.sdc().get_clock_map()["clk0"];
+  latch_clock.set_clock_name("clk0");
+  latch_clock.set_period(10.0);
+  latch_clock.set_fall_edge(5.0);
+  // Case 1: enable precedes source in vertexOrder (order_pos[enable] < order_pos[source]).
+  require(detail::ArrivalLevelPlan(latch).workers(4) > 1, "dynamic latch disabled parallel arrival globally");
+  {
+    auto latch_serial = latch;
+    auto latch_parallel = latch;
+    DataArrivalPropagator(latch_serial, 1).propagate();
+    DataArrivalPropagator(latch_parallel, 4).propagate();
+    compare(latch_serial, latch_parallel);
+  }
+  // Case 2: enable appears between source and sink in vertexOrder, with a
+  // seeded register launch state and an enabled clock-to-Q arc G -> Q.
+  {
+    auto latch_mid = latch;
+    auto& g = latch_mid.graph();
+    const int enable_v = static_cast<int>(g.vertices().size());
+    const std::string enable_name = "latch:G";
+    auto& epin = latch_mid.network().pins()[enable_name];
+    epin.set_full_name(latch_mid.strings(), enable_name);
+    epin.set_pin_name(latch_mid.strings(), "G");
+    epin.set_instance_name(latch_mid.strings(), "latch");
+    epin.set_direction(PinDirection::kInput);
+    auto& epoint = g.points()[enable_name];
+    auto& evertex = g.vertices().emplace_back();
+    evertex.set_pin_name(latch_mid.strings(), enable_name);
+    evertex.set_timing_point(&epoint);
+    latch_mid.network().instances().at("latch").set_clock_pin_name(enable_name);
+    auto& cs = epoint.get_clock_state("clk0");
+    cs.is_source_path_only = false;
+    cs.arrival_map[AnalysisType::kMax][TransType::kRise] = 0.08;
+    cs.arrival_map[AnalysisType::kMax][TransType::kFall] = 5.08;
+    TimingPathState seeded;
+    seeded.set_clock_name(latch_mid.strings(), "clk0");
+    seeded.set_start_point(latch_mid.strings(), enable_name);
+    seeded.set_arrival(0.08);
+    seeded.set_slew(0.1);
+    seeded.set_launch_clock_trans_type(TransType::kRise);
+    seeded.set_trans_type(TransType::kRise);
+    seeded.set_launch_clock_edge_index(0);
+    const auto tag = ExceptionMatcher(latch_mid.sdc(), latch_mid.network())
+                         .makePathStateTag("clk0", TransType::kRise, {}, false, seeded.crprPathTag(), 0);
+    seeded.set_path_state_tag(latch_mid.strings(), tag);
+    epoint.get_path_state_map()[AnalysisType::kMax][PathSourceType::kRegister][TransType::kRise][tag] = seeded;
+    Arc clk_to_q;
+    clk_to_q.set_type(ArcType::kCell);
+    clk_to_q.set_owner_name(latch_mid.strings(), "latch");
+    clk_to_q.set_source_pin(latch_mid.strings(), enable_name);
+    clk_to_q.set_sink_pin(latch_mid.strings(), name);
+    clk_to_q.set_source_vertex_idx(enable_v);
+    clk_to_q.set_sink_vertex_idx(driver);
+    clk_to_q.set_is_clock_arc(true);
+    clk_to_q.set_delay(0.02);
+    clk_to_q.get_input_output_delay_map()[AnalysisType::kMax][TransType::kRise][TransType::kRise] = 0.02;
+    const auto clk_arc_idx = g.arcs().size();
+    g.vertices()[enable_v].get_outgoing_arc_list().push_back(clk_arc_idx);
+    g.vertices()[driver].get_incoming_arc_list().push_back(clk_arc_idx);
+    g.outgoingArcs()[enable_name].push_back(clk_arc_idx);
+    g.arcs().push_back(std::move(clk_to_q));
+    // Place enable_v strictly between receiver (source) and driver (sink).
+    const auto drv_pos = std::find(g.vertexOrder().begin(), g.vertexOrder().end(), driver);
+    g.vertexOrder().insert(drv_pos, enable_v);
+    require(detail::ArrivalLevelPlan(latch_mid).workers(4) > 1, "mid-order dynamic latch disabled parallel arrival");
+    auto s = latch_mid;
+    auto p = latch_mid;
+    DataArrivalPropagator(s, 1).propagate();
+    DataArrivalPropagator(p, 4).propagate();
+    compare(s, p);
+  }
+  // Case 3: enable appears after sink in vertexOrder (order_pos[sink] < order_pos[enable])
+  // with zero incoming arcs on enable.
+  {
+    auto latch_late = latch;
+    auto& g = latch_late.graph();
+    const int enable_v = static_cast<int>(g.vertices().size());
+    const std::string enable_name = "latch:G_late";
+    auto& epin = latch_late.network().pins()[enable_name];
+    epin.set_full_name(latch_late.strings(), enable_name);
+    epin.set_pin_name(latch_late.strings(), "G_late");
+    epin.set_instance_name(latch_late.strings(), "latch");
+    epin.set_direction(PinDirection::kInput);
+    auto& epoint = g.points()[enable_name];
+    auto& evertex = g.vertices().emplace_back();
+    evertex.set_pin_name(latch_late.strings(), enable_name);
+    evertex.set_timing_point(&epoint);
+    latch_late.network().instances().at("latch").set_clock_pin_name(enable_name);
+    auto& cs = epoint.get_clock_state("clk0");
+    cs.is_source_path_only = false;
+    cs.arrival_map[AnalysisType::kMax][TransType::kRise] = 0.08;
+    cs.arrival_map[AnalysisType::kMax][TransType::kFall] = 5.08;
+    g.vertexOrder().push_back(enable_v);
+    require(detail::ArrivalLevelPlan(latch_late).workers(4) > 1, "late-order dynamic latch disabled parallel arrival");
+    auto s = latch_late;
+    auto p = latch_late;
+    DataArrivalPropagator(s, 1).propagate();
+    DataArrivalPropagator(p, 4).propagate();
+    compare(s, p);
+  }
   Database full;
   auto& clock = full.sdc().get_clock_map()["virtual"];
   clock.set_clock_name("virtual");

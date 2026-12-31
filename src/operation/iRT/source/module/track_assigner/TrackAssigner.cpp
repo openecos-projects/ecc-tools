@@ -422,8 +422,12 @@ void TrackAssigner::initTATaskList(TAModel& ta_model, TAPanel& ta_panel)
 
   std::vector<TANet>& ta_net_list = ta_model.get_ta_net_list();
   std::vector<TATask*>& ta_task_list = ta_panel.get_ta_task_list();
+  RegionRoute& region_route = RTDM.getDatabase().get_region_route();
 
   for (auto& [net_idx, segment_set] : RTDM.getNetGlobalResultMap(ta_panel.get_panel_rect())) {
+    if (!region_route.isActiveNet(net_idx)) {
+      continue;
+    }
     TANet& ta_net = ta_net_list[net_idx];
     for (Segment<LayerCoord>& segment_value : segment_set) {
       Segment<LayerCoord>* segment = &segment_value;
@@ -638,13 +642,23 @@ std::vector<TATask*> TrackAssigner::initTaskSchedule(TAPanel& ta_panel)
 void TrackAssigner::routeTATask(TAPanel& ta_panel, TATask* ta_task)
 {
   initSingleTask(ta_panel, ta_task);
+  bool routed = true;
   while (!isConnectedAllEnd(ta_panel)) {
     routeSinglePath(ta_panel);
+    if (ta_panel.get_path_head_node() == nullptr || ta_panel.get_end_node_list_idx() < 0) {
+      RTLOG.warn(Loc::current(), "TrackAssigner open queue exhausted for net ", ta_task->get_net_idx(), " task ", ta_task->get_task_idx(),
+                 "; skipping incomplete path.");
+      resetSinglePath(ta_panel);
+      routed = false;
+      break;
+    }
     updatePathResult(ta_panel);
     resetStartAndEnd(ta_panel);
     resetSinglePath(ta_panel);
   }
-  updateTaskResult(ta_panel);
+  if (routed) {
+    updateTaskResult(ta_panel);
+  }
   resetSingleTask(ta_panel);
 }
 
@@ -772,6 +786,9 @@ void TrackAssigner::resetPathHead(TAPanel& ta_panel)
 
 void TrackAssigner::updatePathResult(TAPanel& ta_panel)
 {
+  if (ta_panel.get_path_head_node() == nullptr) {
+    return;
+  }
   for (Segment<LayerCoord>& routing_segment : getRoutingSegmentListByNode(ta_panel.get_path_head_node())) {
     ta_panel.get_routing_segment_list().push_back(routing_segment);
   }
@@ -780,6 +797,9 @@ void TrackAssigner::updatePathResult(TAPanel& ta_panel)
 std::vector<Segment<LayerCoord>> TrackAssigner::getRoutingSegmentListByNode(TANode* node)
 {
   std::vector<Segment<LayerCoord>> routing_segment_list;
+  if (node == nullptr) {
+    return routing_segment_list;
+  }
 
   TANode* curr_node = node;
   TANode* pre_node = curr_node->get_parent_node();
@@ -810,6 +830,9 @@ void TrackAssigner::resetStartAndEnd(TAPanel& ta_panel)
   std::vector<TANode*>& path_node_list = ta_panel.get_path_node_list();
   TANode* path_head_node = ta_panel.get_path_head_node();
   int32_t end_node_list_idx = ta_panel.get_end_node_list_idx();
+  if (path_head_node == nullptr || end_node_list_idx < 0 || end_node_list_idx >= static_cast<int32_t>(end_node_list_list.size())) {
+    return;
+  }
 
   // 对于抵达的终点pin,只保留到达的node
   end_node_list_list[end_node_list_idx].clear();
@@ -1206,7 +1229,11 @@ void TrackAssigner::updateTaskSchedule(TAPanel& ta_panel, std::vector<TATask*>& 
 
 void TrackAssigner::updateTAPanel(TAPanel& ta_panel)
 {
+  RegionRoute& region_route = RTDM.getDatabase().get_region_route();
   for (auto& [net_idx, task_detailed_result_map] : ta_panel.get_net_task_detailed_result_map()) {
+    if (!region_route.isActiveNet(net_idx)) {
+      continue;
+    }
     for (auto& [task_idx, segment_list] : task_detailed_result_map) {
       for (Segment<LayerCoord>& segment : segment_list) {
         for (NetShape& net_shape : RTDM.getNetDetailedShapeList(net_idx, segment)) {
@@ -1276,8 +1303,26 @@ void TrackAssigner::updateTAModel(TAModel& ta_model)
 
 void TrackAssigner::uploadTAModel(TAModel& ta_model)
 {
-  RTDM.getDatabase().get_net_detailed_result_map() = std::move(ta_model.get_net_detailed_result_map());
-  RTDM.getDatabase().get_net_detailed_patch_map() = std::move(ta_model.get_net_detailed_patch_map());
+  RegionRoute& region_route = RTDM.getDatabase().get_region_route();
+  if (!region_route.get_enable()) {
+    RTDM.getDatabase().get_net_detailed_result_map() = std::move(ta_model.get_net_detailed_result_map());
+    RTDM.getDatabase().get_net_detailed_patch_map() = std::move(ta_model.get_net_detailed_patch_map());
+    return;
+  }
+  auto& dst_result_map = RTDM.getDatabase().get_net_detailed_result_map();
+  std::erase_if(dst_result_map, [&](const auto& entry) { return region_route.isActiveNet(entry.first); });
+  for (auto& [net_idx, segment_list] : ta_model.get_net_detailed_result_map()) {
+    if (region_route.isActiveNet(net_idx) && !segment_list.empty()) {
+      dst_result_map[net_idx] = std::move(segment_list);
+    }
+  }
+  auto& dst_patch_map = RTDM.getDatabase().get_net_detailed_patch_map();
+  std::erase_if(dst_patch_map, [&](const auto& entry) { return region_route.isActiveNet(entry.first); });
+  for (auto& [net_idx, patch_list] : ta_model.get_net_detailed_patch_map()) {
+    if (region_route.isActiveNet(net_idx) && !patch_list.empty()) {
+      dst_patch_map[net_idx] = std::move(patch_list);
+    }
+  }
 }
 
 int32_t TrackAssigner::getViolationNum(TAModel& ta_model)

@@ -26,6 +26,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "design/Clock.hh"
@@ -113,6 +114,7 @@ struct ClockBuildRequest
   std::string name_prefix;
   bool concise = false;
   bool defer_connections = false;
+  const std::unordered_set<const Net*>* pending_region_nets = nullptr;
 };
 
 }  // namespace icts

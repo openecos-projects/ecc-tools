@@ -629,28 +629,32 @@ void IdbNet::mergeWireSegments()
         continue;
       }
 
+      auto segment_bounds = [&](IdbRegularWireSegment* seg) {
+        auto c1 = b_horizontal ? seg->get_point_start()->get_x() : seg->get_point_start()->get_y();
+        auto c2 = b_horizontal ? seg->get_point_second()->get_x() : seg->get_point_second()->get_y();
+        return c1 <= c2 ? std::make_pair(c1, c2) : std::make_pair(c2, c1);
+      };
+
       std::sort(segments.begin(), segments.end(), [&](IdbRegularWireSegment* a, IdbRegularWireSegment* b) {
-        return b_horizontal ? a->get_point_start()->get_x() < b->get_point_start()->get_x()
-                            : a->get_point_start()->get_y() < b->get_point_start()->get_y();
+        return segment_bounds(a) < segment_bounds(b);
       });
 
       auto it_1 = segments.begin();
       auto it_2 = segments.begin() + 1;
       for (; it_2 != segments.end(); it_2++) {
-        auto coord_1_begin = b_horizontal ? (*it_1)->get_point_start()->get_x() : (*it_1)->get_point_start()->get_y();
-        auto coord_1_end = b_horizontal ? (*it_1)->get_point_second()->get_x() : (*it_1)->get_point_second()->get_y();
-        auto coord_2_begin = b_horizontal ? (*it_2)->get_point_start()->get_x() : (*it_2)->get_point_start()->get_y();
-        auto coord_2_end = b_horizontal ? (*it_2)->get_point_second()->get_x() : (*it_2)->get_point_second()->get_y();
-        if (coord_1_begin > coord_1_end) {
-          std::swap(coord_1_begin, coord_1_end);
-        }
-        if (coord_2_begin > coord_2_end) {
-          std::swap(coord_2_begin, coord_2_end);
-        }
+        auto [coord_1_begin, coord_1_end] = segment_bounds(*it_1);
+        auto [coord_2_begin, coord_2_end] = segment_bounds(*it_2);
 
         if (coord_1_end >= coord_2_begin) {
+          auto begin_coord = std::min(coord_1_begin, coord_2_begin);
           auto end_coord = std::max(coord_1_end, coord_2_end);
-          b_horizontal ? (*it_1)->get_point_second()->set_x(end_coord) : (*it_1)->get_point_second()->set_y(end_coord);
+          if (b_horizontal) {
+            (*it_1)->get_point_start()->set_x(begin_coord);
+            (*it_1)->get_point_second()->set_x(end_coord);
+          } else {
+            (*it_1)->get_point_start()->set_y(begin_coord);
+            (*it_1)->get_point_second()->set_y(end_coord);
+          }
 
           if ((*it_1)->is_via()) {
             IdbRegularWireSegment* via_seg = split_segment((*it_1), false);
@@ -718,7 +722,7 @@ void IdbNet::mergeWireSegments()
 
       if (point_start->get_y() == point_second->get_y()) {
         layer_data.horizontal_map[point_start->get_y()].emplace_back(segment);
-      } else {
+      } else if (point_start->get_x() == point_second->get_x()) {
         layer_data.vertical_map[point_start->get_x()].emplace_back(segment);
       }
     }

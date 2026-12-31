@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <exception>
@@ -50,9 +51,9 @@ namespace {
 
 // The externally configurable surface: the values a design owner decides.
 // Unrecognized keys are reported as warnings and ignored.
-constexpr std::array<std::string_view, 15> kSupportedConfigKeys = {
+constexpr std::array<std::string_view, 16> kSupportedConfigKeys = {
     "skew_bound", "max_buf_tran",      "root_input_slew", "max_sink_tran", "max_cap",        "max_fanout", "routing_layer",    "buffer_type",
-    "wire_width", "sink_latency_file", "captab_file",     "itf_file",      "layer_map_file", "rc_corner",  "rc_temperature_c",
+    "wire_width", "sink_latency_file", "enable_clock_gate_resize", "captab_file",     "itf_file",      "layer_map_file", "rc_corner",  "rc_temperature_c",
 };
 
 template <std::size_t N>
@@ -159,6 +160,31 @@ auto parse_unsigned(const nlohmann::json& value) -> std::optional<unsigned>
   return std::nullopt;
 }
 
+auto parse_bool(const nlohmann::json& value) -> std::optional<bool>
+{
+  if (value.is_boolean()) {
+    return value.get<bool>();
+  }
+  if (value.is_number_integer()) {
+    const auto parsed = value.get<long long>();
+    if (parsed == 0 || parsed == 1) {
+      return parsed != 0;
+    }
+    return std::nullopt;
+  }
+  if (value.is_string()) {
+    auto str = trim_copy(value.get<std::string>());
+    std::ranges::transform(str, str.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    if (str == "true" || str == "1" || str == "yes" || str == "on") {
+      return true;
+    }
+    if (str == "false" || str == "0" || str == "no" || str == "off") {
+      return false;
+    }
+  }
+  return std::nullopt;
+}
+
 auto parse_string(const nlohmann::json& value, const std::string& default_value) -> std::string
 {
   if (value.is_string()) {
@@ -229,6 +255,18 @@ auto ApplyUnsignedIfPresent(const nlohmann::json& json, const char* key, Config&
     const auto parsed = parse_unsigned(json.at(key));
     if (!parsed.has_value()) {
       return setConfigParseError(config, json_file, key, json.at(key), "unsigned integer");
+    }
+    (config.*setter)(*parsed);
+  }
+  return true;
+}
+
+auto ApplyBoolIfPresent(const nlohmann::json& json, const char* key, Config& config, void (Config::*setter)(bool), const std::string& json_file) -> bool
+{
+  if (json.contains(key)) {
+    const auto parsed = parse_bool(json.at(key));
+    if (!parsed.has_value()) {
+      return setConfigParseError(config, json_file, key, json.at(key), "boolean");
     }
     (config.*setter)(*parsed);
   }
@@ -371,7 +409,9 @@ auto Config::parse(const std::string& json_file) -> bool
   }
   if (!ParseRcModelConfig(json, *this, json_file))
     return false;
-
+  if (!ApplyBoolIfPresent(json, "enable_clock_gate_resize", *this, &Config::set_enable_clock_gate_resize, json_file)) {
+    return false;
+  }
   if (json.contains("sink_latency_file")) {
     const std::string latency_file = parse_string(json.at("sink_latency_file"), "");
     if (!latency_file.empty()) {

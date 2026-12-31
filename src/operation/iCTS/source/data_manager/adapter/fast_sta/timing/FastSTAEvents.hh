@@ -63,7 +63,12 @@ class FastStaEvents
     double required_ns;
     double slack_ns;
     double adverse_clock_skew_ns;
+    double crpr_ns = 0.0;
   };
+  static auto hasClockCrprDivergence(const FastStaContext& context) -> bool;
+  static auto crpr(const FastStaContext& context, FastStaNodeId launch_clock_node_id, const std::string& launch_clock_name,
+                   FastStaTransition launch_source_edge, std::optional<FastStaTransition> launch_pin_edge, FastStaNodeId capture_clock_node_id,
+                   const std::string& capture_clock_name, FastStaTransition capture_source_edge, FastStaTransition capture_pin_edge, bool setup) -> double;
   static auto measure(const FastStaContext& context, const FastStaTimingCheck& check, const FastStaTimingPoint& data, const FastStaTimingPoint& capture,
                       double requirement_ns, double cycle_adjustment_ns, const std::unordered_map<FastStaNodeId, double>& clock_deltas,
                       std::optional<double> budget = {}) -> RelationTiming;

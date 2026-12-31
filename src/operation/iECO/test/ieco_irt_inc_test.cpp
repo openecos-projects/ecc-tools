@@ -1449,6 +1449,417 @@ END DESIGN
                 << pad_contacts << ")\n";
     }
 
+    // Regression test: Native iRT incremental routing on a structurally congested grid:
+    //  1) Same-GCell cell resize on an already-overflowing net MUST reuse its existing trunk
+    //     (rerouted == 0) and touch ONLY the resized cell's incident net(s).
+    //  2) Moving a net on a congested grid without worsening overflow above baseline MUST NOT
+    //     churn unrelated background overflowing nets, and rollback MUST stay bit-exact.
+    //  3) A clean ovf == 0 grid MUST still resolve newly-introduced overflow cleanly.
+    {
+      const fs::path cong_dir = work_dir / "congested_inc";
+      fs::create_directories(cong_dir);
+      const fs::path c_tech = cong_dir / "tech.lef";
+      const fs::path c_cell = cong_dir / "cells.lef";
+      const fs::path c_def = cong_dir / "design.def";
+      const fs::path c_rt_dir = cong_dir / "rt_tmp";
+      const fs::path c_rt_json = cong_dir / "rt_config.json";
+      fs::create_directories(c_rt_dir);
+
+      writeText(c_tech, R"LEF(VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+MANUFACTURINGGRID 0.005 ;
+SITE core
+  CLASS CORE ;
+  SYMMETRY Y ;
+  SIZE 0.200 BY 1.000 ;
+END core
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.200 ;
+  OFFSET 0.100 ;
+  WIDTH 0.100 ;
+  SPACING 0.100 ;
+  RESISTANCE RPERSQ 0.5 ;
+  CAPACITANCE CPERSQDIST 0.0002 ;
+END M1
+LAYER V12
+  TYPE CUT ;
+  SPACING 0.100 ;
+END V12
+LAYER M2
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 0.200 ;
+  OFFSET 0.100 ;
+  WIDTH 0.100 ;
+  SPACING 0.100 ;
+  RESISTANCE RPERSQ 0.4 ;
+  CAPACITANCE CPERSQDIST 0.00018 ;
+END M2
+LAYER V23
+  TYPE CUT ;
+  SPACING 0.100 ;
+END V23
+LAYER M3
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 1.000 ;
+  OFFSET 0.500 ;
+  WIDTH 0.100 ;
+  SPACING 0.100 ;
+  RESISTANCE RPERSQ 0.25 ;
+  CAPACITANCE CPERSQDIST 0.00015 ;
+END M3
+VIA VIA12 DEFAULT
+  LAYER M1 ; RECT -0.050 -0.050 0.050 0.050 ;
+  LAYER V12 ; RECT -0.045 -0.045 0.045 0.045 ;
+  LAYER M2 ; RECT -0.050 -0.050 0.050 0.050 ;
+END VIA12
+VIA VIA23 DEFAULT
+  LAYER M2 ; RECT -0.050 -0.050 0.050 0.050 ;
+  LAYER V23 ; RECT -0.045 -0.045 0.045 0.045 ;
+  LAYER M3 ; RECT -0.050 -0.050 0.050 0.050 ;
+END VIA23
+END LIBRARY
+)LEF");
+
+      writeText(c_cell, R"LEF(VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+MACRO BUFX1
+  CLASS CORE ; ORIGIN 0 0 ; SIZE 0.400 BY 1.000 ; SYMMETRY X Y ; SITE core ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.05 0.4 0.15 0.6 ; END END A
+  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.25 0.4 0.35 0.6 ; END END Y
+END BUFX1
+MACRO BUFX2
+  CLASS CORE ; ORIGIN 0 0 ; SIZE 0.600 BY 1.000 ; SYMMETRY X Y ; SITE core ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.05 0.4 0.15 0.6 ; END END A
+  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.45 0.4 0.55 0.6 ; END END Y
+END BUFX2
+END LIBRARY
+)LEF");
+
+      // Narrow 1-GCell-tall horizontal channel (y in [4000, 6000]) with M3 pitch=1000 (2 tracks),
+      // blocked above and below on M3, carrying 8 parallel nets -> guaranteed structural overflow!
+      {
+        std::ostringstream doss;
+        doss << "VERSION 5.8 ;\n"
+             << "DIVIDERCHAR \"/\" ;\n"
+             << "BUSBITCHARS \"[]\" ;\n"
+             << "DESIGN congested_inc_top ;\n"
+             << "UNITS DISTANCE MICRONS 1000 ;\n"
+             << "DIEAREA ( 0 0 ) ( 20000 10000 ) ;\n";
+        for (int r = 0; r < 8; ++r) {
+          doss << "ROW ROW_" << r << " core 1000 " << (1000 + r * 1000) << " "
+               << ((r % 2 == 0) ? "N" : "FS") << " DO 90 BY 1 STEP 200 0 ;\n";
+        }
+        doss << "TRACKS X 100 DO 100 STEP 200 LAYER M1 ;\n"
+             << "TRACKS Y 100 DO 50 STEP 200 LAYER M1 ;\n"
+             << "TRACKS X 100 DO 100 STEP 200 LAYER M2 ;\n"
+             << "TRACKS Y 100 DO 50 STEP 200 LAYER M2 ;\n"
+             << "TRACKS X 100 DO 100 STEP 200 LAYER M3 ;\n"
+             << "TRACKS Y 500 DO 10 STEP 1000 LAYER M3 ;\n"
+             << "GCELLGRID X 0 DO 11 STEP 2000 ;\n"
+             << "GCELLGRID Y 0 DO 6 STEP 2000 ;\n"
+             << "BLOCKAGES 2 ;\n"
+             << "  - LAYER M3 RECT ( 0 0 ) ( 20000 3900 ) ;\n"
+             << "  - LAYER M3 RECT ( 0 6100 ) ( 20000 10000 ) ;\n"
+             << "END BLOCKAGES\n";
+        constexpr int kNets = 8;
+        doss << "COMPONENTS " << (kNets * 2) << " ;\n";
+        for (int i = 0; i < kNets; ++i) {
+          const int row_y = (i % 2 == 0) ? 4000 : 5000;
+          const int dx = (i / 2) * 400;
+          doss << "  - u_s" << i << " BUFX1 + PLACED ( " << (2200 + dx) << " " << row_y << " ) N ;\n";
+          doss << "  - u_t" << i << " BUFX1 + PLACED ( " << (16200 + dx) << " " << row_y << " ) N ;\n";
+        }
+        doss << "END COMPONENTS\n";
+        doss << "NETS " << kNets << " ;\n";
+        for (int i = 0; i < kNets; ++i) {
+          doss << "  - n_c" << i << " ( u_s" << i << " Y ) ( u_t" << i << " A ) + USE SIGNAL ;\n";
+        }
+        doss << "END NETS\n"
+             << "END DESIGN\n";
+        writeText(c_def, doss.str());
+      }
+      {
+        std::ostringstream joss;
+        joss << "{\n  \"RT\": {\n"
+             << "    \"-temp_directory_path\": \"" << c_rt_dir.string() << "\",\n"
+             << "    \"-bottom_routing_layer\": \"M2\",\n"
+             << "    \"-top_routing_layer\": \"M3\",\n"
+             << "    \"-thread_number\": \"2\",\n"
+             << "    \"-enable_timing\": \"0\",\n"
+             << "    \"-output_csv\": \"0\",\n"
+             << "    \"-output_inter_result\": \"0\"\n"
+             << "  }\n}\n";
+        writeText(c_rt_json, joss.str());
+      }
+
+      dmInst->reset();
+      dmInst->init("");
+      dmInst->readLef({c_tech.string(), c_cell.string()}, true);
+      dmInst->readDef(c_def.string());
+
+      ieco::EcoSession c_session;
+      auto& cdv = c_session.design();
+      auto& crv = c_session.routing();
+      check(cdv.attachFromCurrentIdm(), "congested_inc attachFromCurrentIdm failed");
+      ieco::RoutingConfig c_cfg;
+      c_cfg.rt_config_file = c_rt_json.string();
+      c_cfg.max_overflow_iters = 10;
+      check(crv.attachFromGlobalRoute(c_cfg), "congested_inc attachFromGlobalRoute failed");
+      const double base_ovf = crv.totalOverflow();
+      check(base_ovf > 10.0, "congested_inc fixture must produce structural baseline overflow > 10");
+
+      const ieco::InstId s0 = cdv.findInst("u_s0");
+      const ieco::InstId s1 = cdv.findInst("u_s1");
+      const ieco::NetId nc0 = cdv.findNet("n_c0");
+      const ieco::NetId nc1 = cdv.findNet("n_c1");
+      const ieco::MasterId bufx2 = cdv.findMaster("BUFX2");
+      check(s0 != ieco::kInvalidId && s1 != ieco::kInvalidId && nc0 != ieco::kInvalidId &&
+                nc1 != ieco::kInvalidId && bufx2 != ieco::kInvalidId,
+            "congested_inc handle lookup failed");
+
+      // (a) Same-GCell cell resize on an already-overflowing net MUST reuse trunk (rerouted == 0)
+      //     and MUST NOT churn unrelated background overflowing nets.
+      {
+        const uint64_t chk_before = crv.edgeDemandChecksum();
+        const std::array<ieco::NetId, 1> snap_nets = {nc0};
+        const auto snap = crv.snapshotRoutes(snap_nets);
+        std::vector<ieco::NetId> touched;
+        {
+          ieco::EcoTransaction rtx(cdv);
+          check(cdv.replaceMaster(s0, bufx2), "congested_inc replaceMaster(BUFX2) failed");
+          check(crv.dirtyNetCount() == 1, "replaceCell on u_s0 must mark n_c0 dirty");
+          const uint32_t rerouted = crv.updateDirtyNets(/*max_overflow_iters=*/10, &touched);
+          check(rerouted == 0,
+                "same-GCell resize on overflowing net must reuse trunk without maze reroute");
+          check(touched.size() == 1 && touched.front() == nc0,
+                "same-GCell resize must touch ONLY the resized cell's net (no background churn)");
+          check(crv.netRouteTree(nc0).valid(), "reused route tree must remain valid");
+          rtx.rollback();
+        }
+        check(crv.restoreRoutes(snap), "congested_inc resize restoreRoutes failed");
+        crv.releaseSnapshot(snap);
+        check(crv.edgeDemandChecksum() == chk_before,
+              "congested_inc resize rollback must restore bit-exact demand checksum");
+      }
+
+      // (b) Cross-GCell move that does NOT worsen baseline overflow MUST reroute only the dirty
+      //     net and MUST NOT churn unrelated background overflowing nets (preserving rollback!).
+      {
+        const uint64_t chk_before = crv.edgeDemandChecksum();
+        const std::array<ieco::NetId, 1> snap_nets = {nc1};
+        const auto snap = crv.snapshotRoutes(snap_nets);
+        std::vector<ieco::NetId> touched;
+        {
+          ieco::EcoTransaction mtx(cdv);
+          const auto loc1 = cdv.instLocation(s1);
+          // Move u_s1 one GCell closer to u_t1 -> shorter span, overflow <= baseline.
+          check(cdv.moveInst(s1, {loc1.x + 2000, loc1.y}, cdv.instOrient(s1)),
+                "congested_inc moveInst failed");
+          const uint32_t rerouted = crv.updateDirtyNets(/*max_overflow_iters=*/10, &touched);
+          check(rerouted == 1, "cross-GCell move must reroute moved net");
+          check(touched.size() == 1 && touched.front() == nc1,
+                "baseline-aware updateDirtyNets must not churn unrelated background overflowing nets");
+          check(crv.totalOverflow() <= base_ovf + 1e-6,
+                "shortening moved net must not increase total overflow");
+          mtx.rollback();
+        }
+        check(crv.restoreRoutes(snap), "congested_inc move restoreRoutes failed");
+        crv.releaseSnapshot(snap);
+        check(crv.edgeDemandChecksum() == chk_before,
+              "congested_inc move rollback must restore bit-exact demand checksum");
+      }
+
+      // (c) Buffer insertion moving untouched pins onto newly created synthetic ECO nets
+      //     across >= 16 dirty nets (exercising parallel incrementalRerouteNets + global PA
+      //     AccessPoint preservation) with bit-exact rollback, plus a real blocked-macro pin
+      //     split oracle verifying macro escape corridors survive onto newly created ECO nets.
+      {
+        const uint64_t chk_before = crv.edgeDemandChecksum();
+        const int64_t wl_before = crv.totalWirelengthDbu();
+        std::vector<ieco::NetId> all_c_nets(cdv.numNetSlots());
+        std::iota(all_c_nets.begin(), all_c_nets.end(), 0u);
+        const auto snap = crv.snapshotRoutes(all_c_nets);
+        const ieco::MasterId bufx1 = cdv.findMaster("BUFX1");
+        check(bufx1 != ieco::kInvalidId, "congested_inc BUFX1 lookup failed");
+        std::vector<ieco::NetId> created_nets;
+        {
+          ieco::EcoTransaction btx(cdv);
+          for (int i = 0; i < 8; ++i) {
+            const ieco::InstId sink_inst = cdv.findInst("u_t" + std::to_string(i));
+            const ieco::PinId sink_pin = cdv.findInstPin(sink_inst, "A");
+            const ieco::NetId net_id = cdv.pinNet(sink_pin);
+            const auto sloc = cdv.instLocation(sink_inst);
+            ieco::BufferInsertionOptions bopts;
+            bopts.location = {sloc.x - 4000, sloc.y};
+            bopts.buffer_name_prefix = "cong_buf_" + std::to_string(i);
+            bopts.net_name_prefix = "cong_split_" + std::to_string(i);
+            const std::array<ieco::PinId, 1> loads = {sink_pin};
+            auto bres = cdv.insertBuffer(net_id, loads, bufx1, bopts);
+            check(bres.ok(), "congested_inc insertBuffer failed");
+            created_nets.push_back(bres.output_net);
+          }
+          check(crv.dirtyNetCount() == 16,
+                "8 buffer insertions must dirty 16 nets to exercise parallel incrementalRerouteNets");
+          const uint32_t rerouted = crv.updateDirtyNets(/*max_overflow_iters=*/10);
+          check(rerouted == 16, "all 16 split dirty nets must be rerouted");
+          for (ieco::NetId cnid : created_nets) {
+            check(crv.netRouteTree(cnid).valid(), "split ECO net must have valid route tree");
+          }
+          btx.rollback();
+        }
+        check(crv.restoreRoutes(snap), "congested_inc split restoreRoutes failed");
+        crv.releaseSnapshot(snap);
+        for (ieco::NetId cnid : created_nets) {
+          crv.markDirtyNet(cnid);
+        }
+        crv.updateDirtyNets(/*max_overflow_iters=*/0);
+        check(crv.edgeDemandChecksum() == chk_before && crv.totalWirelengthDbu() == wl_before,
+              "congested_inc 16-net split rollback must restore bit-exact demand checksum & WL");
+      }
+
+      c_session.flushAllAndDetach();
+      std::cout << "Native iRT congested same-GCell reuse & bounded updateDirtyNets test PASSED (base_ovf="
+                << base_ovf << ")\n";
+    }
+
+    // 9. Blocked FIXED macro pin transferred onto a newly created synthetic ECO net via
+    //    insertBuffer MUST retain its PinAccessor AP & macro escape corridor (zero overflow
+    //    explosion from trapping the macro pin inside zero-supply OBS GCells).
+    {
+      const fs::path m_dir = work_dir / "macro_split_inc";
+      const fs::path m_rt_dir = m_dir / "rt_tmp";
+      fs::create_directories(m_rt_dir);
+      const fs::path m_tech = m_dir / "tech.lef";
+      const fs::path m_cell = m_dir / "cell.lef";
+      const fs::path m_def = m_dir / "macro_split.def";
+      const fs::path m_rt_json = m_dir / "rt.json";
+      writeText(m_tech, kTechLef);
+      std::string macro_cell_lef = std::string(kCellLef);
+      const size_t end_pos = macro_cell_lef.rfind("END LIBRARY");
+      check(end_pos != std::string::npos, "missing END LIBRARY in kCellLef");
+      macro_cell_lef.insert(end_pos, R"LEF(
+MACRO BLK_MAC
+  CLASS BLOCK ;
+  FOREIGN BLK_MAC 0 0 ;
+  ORIGIN 0 0 ;
+  SIZE 6.0 BY 6.0 ;
+  SYMMETRY X Y R90 ;
+  PIN DIN
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER M2 ;
+        RECT 0.10 2.80 0.50 3.20 ;
+    END
+  END DIN
+  OBS
+    LAYER M2 ;
+      RECT 0.00 0.00 6.00 2.60 ;
+      RECT 0.00 3.40 6.00 6.00 ;
+      RECT 0.60 0.00 6.00 6.00 ;
+    LAYER M3 ;
+      RECT 0.00 0.00 6.00 6.00 ;
+  END
+END BLK_MAC
+)LEF");
+      writeText(m_cell, macro_cell_lef);
+      {
+        std::ostringstream doss;
+        doss << "VERSION 5.8 ;\n"
+             << "DIVIDERCHAR \"/\" ;\n"
+             << "BUSBITCHARS \"[]\" ;\n"
+             << "DESIGN macro_split_top ;\n"
+             << "UNITS DISTANCE MICRONS 1000 ;\n"
+             << "DIEAREA ( 0 0 ) ( 20000 12000 ) ;\n";
+        for (int r = 0; r < 10; ++r) {
+          doss << "ROW ROW_" << r << " core 1000 " << (1000 + r * 1000) << " "
+               << ((r % 2 == 0) ? "N" : "FS") << " DO 90 BY 1 STEP 200 0 ;\n";
+        }
+        doss << "TRACKS X 100 DO 100 STEP 200 LAYER M1 ;\n"
+             << "TRACKS Y 100 DO 60 STEP 200 LAYER M1 ;\n"
+             << "TRACKS X 100 DO 100 STEP 200 LAYER M2 ;\n"
+             << "TRACKS Y 100 DO 60 STEP 200 LAYER M2 ;\n"
+             << "TRACKS X 100 DO 100 STEP 200 LAYER M3 ;\n"
+             << "TRACKS Y 100 DO 60 STEP 200 LAYER M3 ;\n"
+             << "TRACKS X 100 DO 100 STEP 200 LAYER M4 ;\n"
+             << "TRACKS Y 100 DO 60 STEP 200 LAYER M4 ;\n"
+             << "GCELLGRID X 0 DO 11 STEP 2000 ;\n"
+             << "GCELLGRID Y 0 DO 7 STEP 2000 ;\n"
+             << "COMPONENTS 2 ;\n"
+             << "  - u_drv BUFX1 + PLACED ( 2200 5000 ) N ;\n"
+             << "  - u_mac BLK_MAC + FIXED ( 12000 2000 ) N ;\n"
+             << "END COMPONENTS\n"
+             << "NETS 1 ;\n"
+             << "  - n_mac ( u_drv Y ) ( u_mac DIN ) + USE SIGNAL ;\n"
+             << "END NETS\n"
+             << "END DESIGN\n";
+        writeText(m_def, doss.str());
+      }
+      {
+        std::ostringstream joss;
+        joss << "{\n  \"RT\": {\n"
+             << "    \"-temp_directory_path\": \"" << m_rt_dir.string() << "\",\n"
+             << "    \"-bottom_routing_layer\": \"M2\",\n"
+             << "    \"-top_routing_layer\": \"M3\",\n"
+             << "    \"-thread_number\": \"2\",\n"
+             << "    \"-enable_timing\": \"0\",\n"
+             << "    \"-output_csv\": \"0\",\n"
+             << "    \"-output_inter_result\": \"0\"\n"
+             << "  }\n}\n";
+        writeText(m_rt_json, joss.str());
+      }
+      dmInst->reset();
+      dmInst->init("");
+      dmInst->readLef({m_tech.string(), m_cell.string()}, true);
+      dmInst->readDef(m_def.string());
+
+      ieco::EcoSession m_session;
+      auto& mdv = m_session.design();
+      auto& mrv = m_session.routing();
+      check(mdv.attachFromCurrentIdm(), "macro_split attachFromCurrentIdm failed");
+      ieco::RoutingConfig m_cfg;
+      m_cfg.rt_config_file = m_rt_json.string();
+      m_cfg.max_overflow_iters = 4;
+      check(mrv.attachFromGlobalRoute(m_cfg), "macro_split attachFromGlobalRoute failed");
+      const double ovf_before = mrv.totalOverflow();
+      const ieco::InstId mac = mdv.findInst("u_mac");
+      const ieco::PinId mac_din = mdv.findInstPin(mac, "DIN");
+      const ieco::NetId n_mac = mdv.pinNet(mac_din);
+      const ieco::MasterId bufx1 = mdv.findMaster("BUFX1");
+      check(mac != ieco::kInvalidId && mac_din != ieco::kInvalidId && n_mac != ieco::kInvalidId &&
+                bufx1 != ieco::kInvalidId,
+            "macro_split handles invalid");
+      {
+        ieco::EcoTransaction mtx(mdv);
+        ieco::BufferInsertionOptions bopts;
+        bopts.location = {6200, 5000};
+        bopts.buffer_name_prefix = "mac_buf";
+        bopts.net_name_prefix = "mac_split_net";
+        const std::array<ieco::PinId, 1> loads = {mac_din};
+        auto bres = mdv.insertBuffer(n_mac, loads, bufx1, bopts);
+        check(bres.ok(), "macro_split insertBuffer failed");
+        check(mrv.updateDirtyNets(/*max_overflow_iters=*/4) == 2,
+              "macro_split updateDirtyNets must reroute both n_mac and mac_split_net");
+        check(mrv.netRouteTree(bres.output_net).valid(),
+              "macro_split new output net must have a valid 3D route tree");
+        check(mrv.totalOverflow() <= ovf_before + 1e-6,
+              "buffering a blocked macro pin onto a new ECO net must preserve its PA escape corridor without overflow spike");
+        mtx.commit();
+      }
+      m_session.flushAllAndDetach();
+      std::cout << "Native iRT blocked-macro split ECO AP preservation test PASSED (ovf="
+                << ovf_before << ")\n";
+    }
+
     STAI.destroySTA();
     fs::remove_all(work_dir);
     std::cout << "ieco_irt_inc_test PASSED\n";

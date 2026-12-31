@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MulanPSL-2.0
-#include <sstream>
+#include "ParasiticFixture.hpp"
+#include <bit>
 #include <cmath>
+#include <cstdint>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 
@@ -248,9 +251,154 @@ static void writeFailures()
   }
 }
 
+static void parallelConditionalCompletion()
+{
+  using namespace ista;
+  // Default config disables SDF generation unless explicitly requested.
+  require(!Config{}.output_sdf, "Config::output_sdf must default to false");
+
+  Database original;
+  original.network().setName("parallel_sdf_cond");
+  auto& cell = original.liberty().get_cell_map()["mux4"];
+  cell.set_cell_name("mux4");
+  cell.set_library_name("test");
+  cell.set_slew_derate_from_library(1.);
+  for (const std::string port : {"A", "B", "C", "D", "Y"}) {
+    auto& p = cell.get_port_map()[port];
+    p.set_is_output(port == "Y");
+    p.set_is_input(port != "Y");
+    p.set_capacitance(0.004);
+  }
+  int arc_family_idx = 0;
+  for (const std::string input : {"A", "B", "C", "D"}) {
+    auto& family = cell.get_cell_arc_list().emplace_back();
+    family.set_source_port(input);
+    family.set_sink_port("Y");
+    family.set_is_timing_graph_arc(true);
+    for (int v = 0; v < 2; ++v) {
+      auto& variant = family.get_timing_arc_list().emplace_back();
+      variant.set_arc_idx(v);
+      variant.set_library_name("test");
+      variant.set_slew_derate(1.);
+      variant.set_sense(TimingArcSense::kPositive);
+      variant.set_sdf_cond(v == 0 ? "S == 1'b0" : "S == 1'b1");
+      for (auto edge : {TransType::kRise, TransType::kFall}) {
+        for (auto* table : {&variant.get_delay_table_map()[edge], &variant.get_slew_table_map()[edge]}) {
+          table->set_variable_type1(TimingTableVariableType::kInputTransition);
+          table->set_variable_type2(TimingTableVariableType::kOutputCapacitance);
+          table->set_axis_list({{0., 1.}, {0., 1.}});
+          const double base = 0.05 + 0.01 * arc_family_idx + 0.02 * v + (edge == TransType::kFall ? 0.003 : 0.);
+          table->set_value_list({base, base + 1.5, base + 0.4, base + 1.9});
+        }
+      }
+    }
+    ++arc_family_idx;
+  }
+
+  constexpr int kGates = 32;
+  for (int i = 0; i < kGates; ++i) {
+    const std::string inst_name = "u" + std::to_string(i);
+    auto& inst = original.network().instances()[inst_name];
+    inst.set_instance_name(inst_name);
+    inst.set_cell_name("mux4");
+    const std::string out_pin = inst_name + ":Y";
+    const std::string load_pin = "out" + std::to_string(i);
+    const std::string net_name = "net" + std::to_string(i);
+    for (const std::string port : {"A", "B", "C", "D", "Y"}) {
+      const std::string full = inst_name + ":" + port;
+      auto& pin = original.network().pins()[full];
+      pin.set_full_name(original.strings(), full);
+      pin.set_pin_name(original.strings(), port);
+      pin.set_instance_name(original.strings(), inst_name);
+      pin.set_direction(port == "Y" ? PinDirection::kOutput : PinDirection::kInput);
+      if (port == "Y")
+        pin.set_net_name(original.strings(), net_name);
+      inst.get_pin_name_list().push_back(full);
+    }
+    auto& lpin = original.network().pins()[load_pin];
+    lpin.set_full_name(original.strings(), load_pin);
+    lpin.set_pin_name(original.strings(), load_pin);
+    lpin.set_is_port(true);
+    lpin.set_direction(PinDirection::kOutput);
+    lpin.set_net_name(original.strings(), net_name);
+    auto& net = original.network().nets()[net_name];
+    net.set_net_name(net_name);
+    net.set_driver_pin(out_pin);
+    net.set_driver_pin_list({out_pin});
+    net.set_load_pin_list({load_pin});
+    net.set_pin_name_list({out_pin, load_pin});
+
+    auto& parasitic = original.parasitics().nets()[net_name];
+    parasitic.set_net_name(net_name);
+    ista::fixtureNodes(parasitic)[out_pin].set_capacitance(0.002);
+    ista::fixtureNodes(parasitic)[load_pin].set_capacitance(0.003 + 0.0001 * i);
+    ParasiticResistor r;
+    r.set_source_node(out_pin);
+    r.set_sink_node(load_pin);
+    r.set_resistance(45. + i);
+    parasitic.resistors().push_back(ista::fixtureResistor(parasitic, r));
+
+    int fam = 0;
+    for (const std::string input : {"A", "B", "C", "D"}) {
+      const std::string in_pin = inst_name + ":" + input;
+      auto& pt = original.graph().points()[in_pin];
+      for (auto mode : {AnalysisType::kMin, AnalysisType::kMax})
+        for (auto edge : {TransType::kRise, TransType::kFall})
+          pt.get_data_slew_map()[mode][edge] = 0.08 + 0.002 * fam + (mode == AnalysisType::kMax ? 0.02 : 0.);
+      auto& arc = original.graph().arcs().emplace_back();
+      arc.set_type(ArcType::kCell);
+      arc.set_owner_name(original.strings(), inst_name);
+      arc.set_source_pin(original.strings(), in_pin);
+      arc.set_sink_pin(original.strings(), out_pin);
+      arc.setLibertyArcId(original.strings(), LibertyArcId{"mux4", static_cast<std::uint32_t>(fam)});
+      // Mark variant 0 already evaluated; variant 1 must be completed.
+      for (auto mode : {AnalysisType::kMin, AnalysisType::kMax})
+        for (auto edge : {TransType::kRise, TransType::kFall})
+          arc.get_timing_arc_delay_map()[0][mode][edge][edge] = 0.1;
+      ++fam;
+    }
+  }
+
+  auto serial_db = original;
+  Config serial_cfg;
+  serial_cfg.thread_number = 1;
+  serial_cfg.small_net_limit_ps = 0.;
+  DelayCalculator serial_dc(serial_db, serial_cfg);
+  serial_dc.completeCellArcDelays(serial_db.graph());
+  require(serial_dc.responseCount() == 0, "serial completeCellArcDelays leaked cached driver responses");
+
+  auto parallel_db = original;
+  Config parallel_cfg;
+  parallel_cfg.thread_number = 8;
+  parallel_cfg.small_net_limit_ps = 0.;
+  DelayCalculator parallel_dc(parallel_db, parallel_cfg);
+  parallel_dc.completeCellArcDelays(parallel_db.graph());
+  require(parallel_dc.responseCount() == 0, "parallel completeCellArcDelays leaked cached driver responses");
+
+  require(serial_db.graph().arcs().size() == parallel_db.graph().arcs().size(), "arc count mismatch");
+  for (std::size_t idx = 0; idx < serial_db.graph().arcs().size(); ++idx) {
+    const auto& a = serial_db.graph().arcs()[idx].get_timing_arc_delay_map();
+    const auto& b = parallel_db.graph().arcs()[idx].get_timing_arc_delay_map();
+    require(a.size() == 2 && b.size() == 2, "conditional SDF completion missed a variant");
+    for (const auto& [v, modes] : a)
+      for (const auto& [m, ins] : modes)
+        for (const auto& [in_e, outs] : ins)
+          for (const auto& [out_e, val] : outs) {
+            const double other = b.at(v).at(m).at(in_e).at(out_e);
+            require(std::bit_cast<std::uint64_t>(val) == std::bit_cast<std::uint64_t>(other),
+                    "parallel SDF conditional completion differed in bits");
+          }
+  }
+  std::ostringstream serial_sdf, parallel_sdf;
+  SdfWriter(serial_db, serial_cfg).write(serial_sdf);
+  SdfWriter(parallel_db, parallel_cfg).write(parallel_sdf);
+  require(serial_sdf.str() == parallel_sdf.str(), "parallel SDF text output differed from serial");
+}
+
 int main()
 {
   conditionalArcValues();
+  parallelConditionalCompletion();
   writeFailures();
   storedWireDelay();
   cellArcAndCheckValues();

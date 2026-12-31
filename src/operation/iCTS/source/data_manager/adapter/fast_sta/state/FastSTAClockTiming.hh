@@ -67,8 +67,10 @@ struct FastStaTimingPoint
   double slew_driver_input_slew_ns = 0.0;
   FastStaPointIndex stage_input_node_id = kInvalidFastStaPointIndex;
   FastStaTransition launch_clock_transition = FastStaTransition::kRise;
-  bool driver_is_launch = false;
-  bool slew_driver_is_launch = false;
+  bool driver_is_launch : 1 = false;
+  bool slew_driver_is_launch : 1 = false;
+  bool launch_clock_pin_fall : 1 = false;
+  bool has_launch_clock_pin_transition : 1 = false;
   bool valid = false;
   FastStaPointIndex window = 0U;
   // Owned by the context and shared by its transaction snapshots.

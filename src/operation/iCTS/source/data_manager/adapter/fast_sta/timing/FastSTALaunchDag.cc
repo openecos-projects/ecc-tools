@@ -29,10 +29,11 @@ auto LaunchDag::zero(Ref ref) const -> double
   return (ref & tag) ? _zero.at(ref ^ tag) : 0.0;
 }
 
-auto LaunchDag::corrected(Ref root, double best, Scratch& scratch, const std::function<double(Ref)>& insertion, const std::function<double(Ref)>& common)
-    -> double
+auto LaunchDag::correctedWithWinner(Ref root, double best, Scratch& scratch, const std::function<double(Ref)>& insertion,
+                                    const std::function<double(Ref)>& common) -> CorrectedResult
 {
   constexpr auto tag = CompactLaunchMerge::kMerge;
+  CorrectedResult result{.bound_ns = best};
   auto& [work, seen, queue] = scratch;
   if (seen.empty())
     seen.resize(_merges.size());
@@ -50,8 +51,10 @@ auto LaunchDag::corrected(Ref root, double best, Scratch& scratch, const std::fu
     if (need(m.left_ref) || need(m.right_ref))
       continue;
     const auto bound = std::min(raw(m.left_ref) + m.left_offset_ns, raw(m.right_ref) + m.right_offset_ns);
-    if (!std::isfinite(bound))
-      return std::numeric_limits<double>::quiet_NaN();
+    if (!std::isfinite(bound)) {
+      work.clear();
+      return {.bound_ns = std::numeric_limits<double>::quiet_NaN()};
+    }
     std::atomic_ref<double>(_raw[id]).store(bound, std::memory_order_relaxed);
     work.pop_back();
   }
@@ -68,7 +71,12 @@ auto LaunchDag::corrected(Ref root, double best, Scratch& scratch, const std::fu
     const auto item = queue.back();
     queue.pop_back();
     if (!(item.ref & tag)) {
-      best = std::min(best, item.bound + common(item.ref));
+      const auto crpr = common(item.ref);
+      const auto candidate = item.bound + crpr;
+      if (candidate < best) {
+        best = candidate;
+        result = {.bound_ns = candidate, .offset_ns = item.offset, .insertion_ns = item.bound - item.offset, .crpr_ns = crpr, .leaf_ref = item.ref};
+      }
       continue;
     }
     const auto id = item.ref ^ tag;
@@ -84,7 +92,13 @@ auto LaunchDag::corrected(Ref root, double best, Scratch& scratch, const std::fu
     seen[id] = false;
   work.clear();
   queue.clear();
-  return best;
+  return result;
+}
+
+auto LaunchDag::corrected(Ref root, double best, Scratch& scratch, const std::function<double(Ref)>& insertion, const std::function<double(Ref)>& common)
+    -> double
+{
+  return correctedWithWinner(root, best, scratch, insertion, common).bound_ns;
 }
 
 }  // namespace icts::fast_sta

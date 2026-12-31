@@ -18,11 +18,13 @@
  * @file FastSTAEvents.cc
  * @author Dawn Li (dawnli619215645@gmail.com)
  * @date 2026-09-05
- * @brief Exact path eligibility and conservative, CRPR-disabled clock-event checks.
+ * @brief Exact path eligibility, CRPR/CPPR common-path pessimism removal, and clock-event checks.
  */
 #include "FastSTAEvents.hh"
 
 #include <algorithm>
+#include <array>
+#include <boost/container/small_vector.hpp>
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -47,46 +49,6 @@ auto delta(const std::unordered_map<FastStaNodeId, double>& deltas, FastStaNodeI
 {
   const auto found = deltas.find(node);
   return found == deltas.end() ? 0.0 : found->second;
-}
-
-auto clockPoint(const FastStaContext& context, FastStaNodeId node_id, bool early, FastStaTransition edge) -> const FastStaTimingPoint*
-{
-  if (node_id >= context.nodes.size()) {
-    return nullptr;
-  }
-  const auto& states = early ? context.nodes.at(node_id).side().early_timing : context.nodes.at(node_id).side().late_timing;
-  for (const auto& point : states.values()) {
-    if (point.valid && point.launch_clock_transition == edge) {
-      return &point;
-    }
-  }
-  return nullptr;
-}
-
-auto commonPathPessimism(const FastStaContext& context, FastStaNodeId launch, FastStaNodeId capture, FastStaTransition edge) -> double
-{
-  if (launch >= context.nodes.size() || capture >= context.nodes.size()) {
-    return 0.0;
-  }
-  const auto parent = [&](FastStaNodeId id) -> unsigned long {
-    const auto* point = clockPoint(context, id, false, edge);
-    return point != nullptr && point->stage_input_node_id != id ? point->stage_input_node_id : kInvalidFastStaNodeId;
-  };
-  std::unordered_set<FastStaNodeId> ancestors;
-  ancestors.reserve(32U);
-  for (auto current = launch; current != kInvalidFastStaNodeId && current < context.nodes.size() && ancestors.insert(current).second;
-       current = parent(current)) {
-  }
-  auto left = capture;
-  std::unordered_set<FastStaNodeId> visited;
-  visited.reserve(32U);
-  while (left != kInvalidFastStaNodeId && left < context.nodes.size() && visited.insert(left).second && !ancestors.contains(left)) {
-    left = parent(left);
-  }
-  const bool found = left != kInvalidFastStaNodeId && left < context.nodes.size() && ancestors.contains(left);
-  const auto* early = clockPoint(context, left, true, edge);
-  const auto* late = clockPoint(context, left, false, edge);
-  return found && early != nullptr && late != nullptr ? std::max(0.0, late->arrival_ns - early->arrival_ns) : 0.0;
 }
 
 auto endpointDelay(const FastStaContext& context, FastStaNodeId node_id, bool early) -> double
@@ -180,6 +142,146 @@ auto periodLattice(double launch, double capture) -> double
     smaller = std::min(remainder, std::abs(smaller - remainder));
   }
   return larger;
+}
+
+auto transitionIndex(FastStaTransition edge) -> std::size_t
+{
+  return edge == FastStaTransition::kRise ? 0U : 1U;
+}
+
+auto oppositeEdge(FastStaTransition edge) -> FastStaTransition
+{
+  return edge == FastStaTransition::kRise ? FastStaTransition::kFall : FastStaTransition::kRise;
+}
+
+auto lookupClockPoint(const FastStaContext& context, FastStaNodeId node_id, bool early, FastStaTransition source_edge, FastStaTransition local_edge)
+    -> const FastStaTimingPoint*
+{
+  if (node_id >= context.nodes.size()) {
+    return nullptr;
+  }
+  const auto& side = context.nodes[node_id].side();
+  const auto src_idx = transitionIndex(source_edge);
+  const auto loc_idx = transitionIndex(local_edge);
+  const auto& matrix = early ? side.clock_early_timing : side.clock_late_timing;
+  if (const auto& pt = matrix.at(src_idx).at(loc_idx); pt.valid) {
+    return &pt;
+  }
+  const auto& scalar = (early ? side.early_timing : side.late_timing).at(loc_idx);
+  if (scalar.valid && scalar.launch_clock_transition == source_edge) {
+    return &scalar;
+  }
+  return nullptr;
+}
+
+struct ClockPathStep
+{
+  FastStaNodeId node_id = kInvalidFastStaNodeId;
+  FastStaTransition source_edge = FastStaTransition::kRise;
+  FastStaTransition local_edge = FastStaTransition::kRise;
+};
+
+auto stepClockPredecessor(const FastStaContext& context, const ClockPathStep& current, bool early) -> std::optional<ClockPathStep>
+{
+  const auto* cur_pt = lookupClockPoint(context, current.node_id, early, current.source_edge, current.local_edge);
+  if (cur_pt == nullptr || cur_pt->stage_input_node_id == kInvalidFastStaPointIndex || cur_pt->stage_input_node_id == current.node_id
+      || cur_pt->stage_input_node_id >= context.nodes.size()) {
+    return std::nullopt;
+  }
+  const FastStaNodeId prev_id = cur_pt->stage_input_node_id;
+  const auto& cur_node = context.nodes[current.node_id];
+  const auto& prev_node = context.nodes[prev_id];
+
+  // Net wire edge preserves both source and local clock transitions.
+  const bool is_net = cur_node.incoming_net_id < context.nets.size() && context.nets[cur_node.incoming_net_id].driver_node_id == prev_id;
+  if (is_net) {
+    if (lookupClockPoint(context, prev_id, early, current.source_edge, current.local_edge) != nullptr) {
+      return ClockPathStep{prev_id, current.source_edge, current.local_edge};
+    }
+    return std::nullopt;
+  }
+
+  // Cell edge (buffer, inverter, clock gate, mux, or generated clock divider).
+  const FastStaLibertyArc* arc = nullptr;
+  if (const auto cell_it = context.liberty_cell_by_master.find(cur_node.cellMaster()); cell_it != context.liberty_cell_by_master.end()) {
+    const auto& cell = cell_it->second;
+    if (!cell.timing_arcs.empty() && cur_pt->driver_arc_variant_index < cell.timing_arcs.size()) {
+      arc = &cell.timing_arcs[cur_pt->driver_arc_variant_index];
+    } else {
+      arc = &cell.timing_arc;
+    }
+  }
+
+  std::array<FastStaTransition, 2U> loc_candidates{current.local_edge, oppositeEdge(current.local_edge)};
+  std::size_t loc_count = 2U;
+  if (arc != nullptr && arc->edge_triggered) {
+    loc_candidates[0] = arc->trigger_transition;
+    loc_count = 1U;
+  } else if (arc != nullptr && arc->negative_unate && !arc->positive_unate) {
+    loc_candidates[0] = oppositeEdge(current.local_edge);
+    loc_count = 1U;
+  } else if (arc != nullptr && arc->positive_unate && !arc->negative_unate) {
+    loc_candidates[0] = current.local_edge;
+    loc_count = 1U;
+  }
+
+  const bool same_clock = cur_node.side().clock_name.empty() || prev_node.side().clock_name.empty()
+                          || cur_node.side().clock_name == prev_node.side().clock_name;
+  std::array<FastStaTransition, 2U> src_candidates{current.source_edge, oppositeEdge(current.source_edge)};
+  std::size_t src_count = (same_clock && !(arc != nullptr && arc->edge_triggered)) ? 1U : 2U;
+
+  std::optional<ClockPathStep> best_step;
+  double best_slew_diff = std::numeric_limits<double>::infinity();
+  double best_arrival_gap = std::numeric_limits<double>::infinity();
+  const auto try_candidates = [&](std::size_t s_count) -> void {
+    for (std::size_t li = 0U; li < loc_count; ++li) {
+      const auto loc = loc_candidates[li];
+      for (std::size_t si = 0U; si < s_count; ++si) {
+        const auto src = src_candidates[si];
+        const auto* prev_pt = lookupClockPoint(context, prev_id, early, src, loc);
+        if (prev_pt == nullptr) {
+          continue;
+        }
+        const double slew_diff = std::abs(prev_pt->slew_ns - cur_pt->driver_input_slew_ns);
+        const double arrival_gap = cur_pt->arrival_ns - prev_pt->arrival_ns;
+        const double penalized_gap = arrival_gap >= -1e-12 ? std::max(0.0, arrival_gap) : (1e9 - arrival_gap);
+        const bool better = !best_step.has_value() || slew_diff < best_slew_diff - 1e-12
+                            || (std::abs(slew_diff - best_slew_diff) <= 1e-12 && penalized_gap < best_arrival_gap - 1e-12);
+        if (better) {
+          best_step = ClockPathStep{prev_id, src, loc};
+          best_slew_diff = slew_diff;
+          best_arrival_gap = penalized_gap;
+        }
+      }
+    }
+  };
+  try_candidates(src_count);
+  if (!best_step.has_value() && src_count == 1U) {
+    try_candidates(2U);
+  }
+  return best_step;
+}
+
+auto traceClockAncestors(const FastStaContext& context, ClockPathStep start, bool early) -> boost::container::small_vector<ClockPathStep, 32U>
+{
+  boost::container::small_vector<ClockPathStep, 32U> chain;
+  if (lookupClockPoint(context, start.node_id, early, start.source_edge, start.local_edge) == nullptr) {
+    return chain;
+  }
+  chain.push_back(start);
+  const std::size_t limit = context.nodes.size();
+  for (std::size_t depth = 0U; depth < limit; ++depth) {
+    const auto prev = stepClockPredecessor(context, chain.back(), early);
+    if (!prev.has_value()) {
+      break;
+    }
+    const bool cycle = std::ranges::any_of(chain, [&](const ClockPathStep& step) -> bool { return step.node_id == prev->node_id; });
+    if (cycle) {
+      break;
+    }
+    chain.push_back(*prev);
+  }
+  return chain;
 }
 
 }  // namespace
@@ -433,6 +535,95 @@ auto FastStaEvents::sameTag(const FastStaTimingPoint& lhs, const FastStaTimingPo
   return lhs.clock == rhs.clock && lhs.launch_clock_transition == rhs.launch_clock_transition;
 }
 
+auto FastStaEvents::hasClockCrprDivergence(const FastStaContext& context) -> bool
+{
+  if (context.crpr_mode == FastStaCrprMode::kDisabled) {
+    return false;
+  }
+  if (!context.constraints.timing_derates.empty()) {
+    return true;
+  }
+  for (const auto& node : context.nodes) {
+    if (node.domain != FastStaNodeDomain::kClock || node.clock_inactive || !node.hasSide()) {
+      continue;
+    }
+    const auto& side = node.side();
+    for (std::size_t edge = 0U; edge < 2U; ++edge) {
+      const auto& early = side.early_timing.at(edge);
+      const auto& late = side.late_timing.at(edge);
+      if (early.valid && late.valid && early.arrival_ns != late.arrival_ns) {
+        return true;
+      }
+      for (std::size_t src = 0U; src < 2U; ++src) {
+        const auto& m_early = side.clock_early_timing.at(src).at(edge);
+        const auto& m_late = side.clock_late_timing.at(src).at(edge);
+        if (m_early.valid && m_late.valid && m_early.arrival_ns != m_late.arrival_ns) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+auto FastStaEvents::crpr(const FastStaContext& context, FastStaNodeId launch_clock_node_id, const std::string& launch_clock_name,
+                         FastStaTransition launch_source_edge, std::optional<FastStaTransition> launch_pin_edge, FastStaNodeId capture_clock_node_id,
+                         const std::string& capture_clock_name, FastStaTransition capture_source_edge, FastStaTransition capture_pin_edge, bool setup) -> double
+{
+  if (context.crpr_mode == FastStaCrprMode::kDisabled || launch_clock_node_id >= context.nodes.size() || capture_clock_node_id >= context.nodes.size()) {
+    return 0.0;
+  }
+  const auto& launch_node = context.nodes[launch_clock_node_id];
+  const auto& capture_node = context.nodes[capture_clock_node_id];
+  if (launch_node.domain != FastStaNodeDomain::kClock || capture_node.domain != FastStaNodeDomain::kClock || launch_node.clock_inactive
+      || capture_node.clock_inactive) {
+    return 0.0;
+  }
+  (void) launch_clock_name;
+  (void) capture_clock_name;
+  const bool src_early = !setup;
+  const bool tgt_early = setup;
+  FastStaTransition resolved_launch_pin_edge = launch_source_edge;
+  if (launch_pin_edge.has_value()) {
+    resolved_launch_pin_edge = *launch_pin_edge;
+  } else if (lookupClockPoint(context, launch_clock_node_id, src_early, launch_source_edge, launch_source_edge) == nullptr) {
+    const auto opp = oppositeEdge(launch_source_edge);
+    if (lookupClockPoint(context, launch_clock_node_id, src_early, launch_source_edge, opp) == nullptr) {
+      return 0.0;
+    }
+    resolved_launch_pin_edge = opp;
+  }
+  const auto src_chain = traceClockAncestors(context, {launch_clock_node_id, launch_source_edge, resolved_launch_pin_edge}, src_early);
+  if (src_chain.empty()) {
+    return 0.0;
+  }
+  const auto tgt_chain = traceClockAncestors(context, {capture_clock_node_id, capture_source_edge, capture_pin_edge}, tgt_early);
+  if (tgt_chain.empty()) {
+    return 0.0;
+  }
+  for (const auto& src_step : src_chain) {
+    for (const auto& tgt_step : tgt_chain) {
+      if (src_step.node_id != tgt_step.node_id) {
+        continue;
+      }
+      if (context.crpr_mode == FastStaCrprMode::kSameTransition && src_step.local_edge != tgt_step.local_edge) {
+        return 0.0;
+      }
+      const auto* src_early_pt = lookupClockPoint(context, src_step.node_id, true, src_step.source_edge, src_step.local_edge);
+      const auto* src_late_pt = lookupClockPoint(context, src_step.node_id, false, src_step.source_edge, src_step.local_edge);
+      const auto* tgt_early_pt = lookupClockPoint(context, tgt_step.node_id, true, tgt_step.source_edge, tgt_step.local_edge);
+      const auto* tgt_late_pt = lookupClockPoint(context, tgt_step.node_id, false, tgt_step.source_edge, tgt_step.local_edge);
+      if (src_early_pt == nullptr || src_late_pt == nullptr || tgt_early_pt == nullptr || tgt_late_pt == nullptr) {
+        return 0.0;
+      }
+      const double src_delta = std::abs(src_late_pt->arrival_ns - src_early_pt->arrival_ns);
+      const double tgt_delta = std::abs(tgt_late_pt->arrival_ns - tgt_early_pt->arrival_ns);
+      return std::min(src_delta, tgt_delta);
+    }
+  }
+  return 0.0;
+}
+
 auto FastStaEvents::measure(const FastStaContext& context, const FastStaTimingCheck& check, const FastStaTimingPoint& data, const FastStaTimingPoint& capture,
                             double requirement_ns, double cycle_adjustment_ns, const std::unordered_map<FastStaNodeId, double>& clock_deltas,
                             std::optional<double> budget) -> RelationTiming
@@ -442,13 +633,13 @@ auto FastStaEvents::measure(const FastStaContext& context, const FastStaTimingCh
   const auto capture_clock_arrival = capture.arrival_ns + endpointDelay(context, check.clock_node_id, setup);
   const auto uncertainty = clockUncertainty(context, check, data, capture, setup);
   const auto effective_requirement = requirement_ns + uncertainty;
-  const auto crpr = commonPathPessimism(context, data.launch_clock_node_id, check.clock_node_id, data.launch_clock_transition);
   const auto launch_period = FastStaConstraints::period(context, data.clockName());
   const auto capture_period = FastStaConstraints::period(context, capture.clockName());
   const auto launch_phase = FastStaConstraints::phase(context, data.clockName(), data.launch_clock_transition);
   if (budget) {
-    const double delay = deratedDataDelay(context, setup, data.launch_clock_transition, data.arrival_ns - launch_phase - launch_clock_arrival);
-    return {delay, *budget - effective_requirement, *budget - delay - effective_requirement, 0.0};
+    const double raw_delay = data.arrival_ns - launch_phase - launch_clock_arrival;
+    const double delay = context.constraints.timing_derates.empty() ? deratedDataDelay(context, setup, data.launch_clock_transition, raw_delay) : raw_delay;
+    return {delay, *budget - effective_requirement, *budget - delay - effective_requirement, 0.0, 0.0};
   }
   const auto capture_phase = FastStaConstraints::phase(context, capture.clockName(), capture.launch_clock_transition);
   const auto lattice = periodLattice(launch_period, capture_period);
@@ -475,13 +666,24 @@ auto FastStaEvents::measure(const FastStaContext& context, const FastStaTimingCh
     capture_event += capture_period;
     launch_event = capture_event - separation;
   }
-  const auto data_delay = deratedDataDelay(context, setup, data.launch_clock_transition, data.arrival_ns - launch_phase - launch_clock_arrival);
-  auto arrival = launch_event + launch_clock_arrival + data_delay;
-  auto required
-      = launch_event + separation + capture_clock_arrival + delta(clock_deltas, check.clock_node_id) + (setup ? -effective_requirement : effective_requirement);
+  double crpr_ns = 0.0;
+  if (!check.output_delay && data.launch_clock_node_id != kInvalidFastStaPointIndex) {
+    const std::optional<FastStaTransition> launch_pin_edge
+        = data.has_launch_clock_pin_transition
+              ? std::optional{data.launch_clock_pin_fall ? FastStaTransition::kFall : FastStaTransition::kRise}
+              : std::nullopt;
+    crpr_ns = crpr(context, data.launch_clock_node_id, data.clockName(), data.launch_clock_transition, launch_pin_edge, check.clock_node_id,
+                   capture.clockName(), capture.launch_clock_transition, check.clock_transition, setup);
+  }
+  const double raw_data_delay = data.arrival_ns - launch_phase - launch_clock_arrival;
+  const double data_delay = context.constraints.timing_derates.empty() ? deratedDataDelay(context, setup, data.launch_clock_transition, raw_data_delay)
+                                                                       : raw_data_delay;
+  const double capture_arrival = capture_clock_arrival + delta(clock_deltas, check.clock_node_id);
+  const auto arrival = launch_event + launch_clock_arrival + data_delay;
+  const auto required = launch_event + separation + capture_arrival + (setup ? (-effective_requirement + crpr_ns) : (effective_requirement - crpr_ns));
   const auto slack = setup ? required - arrival : arrival - required;
-  return {arrival, required, slack + crpr,
-          (setup ? 1.0 : -1.0) * (launch_clock_arrival - capture_clock_arrival - delta(clock_deltas, check.clock_node_id)) - crpr};
+  const auto adverse_skew = (setup ? 1.0 : -1.0) * (launch_clock_arrival - capture_arrival) - crpr_ns;
+  return {arrival, required, slack, adverse_skew, crpr_ns};
 }
 
 auto FastStaEvents::relationIdentity(const FastStaContext& context, const FastStaTimingCheck& check, FastStaTransition transition,
@@ -560,7 +762,8 @@ auto FastStaEvents::relation(const FastStaContext& context, const FastStaTimingC
       .reference_transition = check.clock_transition,
       .asynchronous = check.asynchronous,
       .output_delay = check.output_delay,
-      .adverse_clock_skew_ns = timing.adverse_clock_skew_ns};
+      .adverse_clock_skew_ns = timing.adverse_clock_skew_ns,
+      .crpr_ns = timing.crpr_ns};
 }
 
 auto FastStaStoredCheck::launchClock(const FastStaContext& context) const -> const std::string&
@@ -592,6 +795,33 @@ auto FastStaStoredCheck::identity(const FastStaContext& context) const -> std::s
 
 auto FastStaStoredCheck::materialize(const FastStaContext& context) const -> FastStaTimingRelationFact
 {
+  double crpr_ns = 0.0;
+  if (!output_delay && launch_clock_node_id != kInvalidFastStaPointIndex && capture_clock_node_id != kInvalidFastStaPointIndex) {
+    bool has_budget = false;
+    if (!context.constraints.path_exceptions.empty()) {
+      const FastStaTimingCheck model{.data_node_id = capture_node_id,
+                                     .clock_node_id = capture_clock_node_id,
+                                     .kind = check,
+                                     .clock_transition = reference_transition,
+                                     .clock_gating = clock_gating,
+                                     .asynchronous = asynchronous,
+                                     .output_delay = output_delay};
+      const FastStaTimingPoint data{.launch_node_id = launch_node_id,
+                                    .launch_clock_node_id = launch_clock_node_id,
+                                    .launch_clock_transition = launch_clock_transition,
+                                    .clock = &launchClock(context)};
+      const FastStaTimingPoint capture{.launch_clock_transition = capture_clock_transition, .clock = &captureClock(context)};
+      has_budget = FastStaEvents::rule(context, model, data_transition, data, capture).budget.has_value();
+    }
+    if (!has_budget) {
+      const std::optional<FastStaTransition> launch_pin_edge
+          = has_launch_clock_pin_transition
+                ? std::optional{launch_clock_pin_fall ? FastStaTransition::kFall : FastStaTransition::kRise}
+                : std::nullopt;
+      crpr_ns = FastStaEvents::crpr(context, launch_clock_node_id, launchClock(context), launch_clock_transition, launch_pin_edge, capture_clock_node_id,
+                                    captureClock(context), capture_clock_transition, reference_transition, check == FastStaTimingCheckKind::kSetup);
+    }
+  }
   return {.relation_id = identity(context),
           .launch_pin_name = context.nodes.at(launch_node_id).name(),
           .capture_pin_name = context.nodes.at(capture_node_id).name(),
@@ -614,7 +844,8 @@ auto FastStaStoredCheck::materialize(const FastStaContext& context) const -> Fas
           .reference_transition = reference_transition,
           .asynchronous = asynchronous,
           .output_delay = output_delay,
-          .adverse_clock_skew_ns = adverse_clock_skew_ns};
+          .adverse_clock_skew_ns = adverse_clock_skew_ns,
+          .crpr_ns = crpr_ns};
 }
 
 }  // namespace icts

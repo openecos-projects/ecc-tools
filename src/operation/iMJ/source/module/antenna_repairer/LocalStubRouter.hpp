@@ -21,6 +21,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -93,6 +94,32 @@ class LocalStubRouter
   std::vector<ecc::geometry::ShapeId> addCommittedCutObstacles(const std::vector<CutShapeBox>& cut_obs_shapes);
 
   void removeCommittedShapes(const std::vector<ecc::geometry::ShapeId>& shape_ids);
+
+  struct SavedGeometryShape
+  {
+    ecc::geometry::LayerId layer_id = 0;
+    ecc::geometry::Rect32 rect;
+    ecc::geometry::OwnerRef owner;
+    int32_t obs_spacing = 0;
+  };
+  struct SavedInstanceGeometry
+  {
+    std::vector<ecc::geometry::OwnerIndexKey> owner_keys;
+    std::vector<SavedGeometryShape> shapes;
+  };
+  class ScopedIgnoredInstances
+  {
+   public:
+    ScopedIgnoredInstances(LocalStubRouter& router, const std::vector<idb::IdbInstance*>& instances);
+    ~ScopedIgnoredInstances();
+
+   private:
+    LocalStubRouter& _router;
+    std::unordered_set<ecc::geometry::OwnerIndexKey, ecc::geometry::OwnerIndexKeyHash> _prev;
+  };
+
+  SavedInstanceGeometry removeEvictableInstanceShapes(idb::IdbInstance* inst);
+  void restoreEvictableInstanceShapes(idb::IdbInstance* inst, const SavedInstanceGeometry& saved);
 
  private:
   struct PGPinTag
@@ -188,6 +215,8 @@ class LocalStubRouter
       _owner_to_special_net;
   std::unordered_map<idb::IdbSpecialNet*, ecc::geometry::OwnerId> _special_net_owner_id;
   std::unordered_map<ecc::geometry::OwnerIndexKey, PGPinTag, ecc::geometry::OwnerIndexKeyHash> _owner_pg_tag;
+  std::unordered_map<idb::IdbInstance*, std::vector<ecc::geometry::OwnerIndexKey>> _evictable_inst_owner_keys;
+  std::unordered_set<ecc::geometry::OwnerIndexKey, ecc::geometry::OwnerIndexKeyHash> _ignored_owners;
   uint32_t _next_commit_path = 1;
 };
 

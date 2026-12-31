@@ -46,6 +46,7 @@
 #include "FastSTAClockState.hh"
 #include "FastSTAClockTiming.hh"
 #include "FastSTADriverResponseMemo.hh"
+#include "FastSTAEvents.hh"
 #include "FastSTATypes.hh"
 
 namespace icts {
@@ -340,6 +341,12 @@ static_assert(sizeof(LogicDriverProvenance) <= 40U);
 
 struct LogicAnalysis : LogicTimingBuffers
 {
+  struct LaunchMergeStore
+  {
+    std::mutex mutex;
+    std::vector<CompactLaunchMerge> merges;
+  };
+
   struct PathTiming
   {
     struct Launch
@@ -350,16 +357,17 @@ struct LogicAnalysis : LogicTimingBuffers
       FastStaPointIndex clock_node;
       FastStaPointIndex next;
       FastStaTransition edge;
+      bool pin_fall = false;
+      bool has_pin_transition = false;
 
       auto matches(const FastStaTimingPoint& point) const -> bool
       {
         return clock == point.clock && clock_node == point.launch_clock_node_id && edge == point.launch_clock_transition
+               && pin_fall == point.launch_clock_pin_fall && has_pin_transition == point.has_launch_clock_pin_transition
                && std::bit_cast<std::uint64_t>(clock_arrival_ns) == std::bit_cast<std::uint64_t>(point.launch_clock_arrival_ns);
       }
     };
 
-    std::mutex merge_mutex;
-    std::vector<CompactLaunchMerge> merges;
     LogicScratchRows<LogicPathRow> points;
     LogicScratchRows<std::array<FastStaTimingEdges, 2U>> waveforms;
     std::vector<std::pair<std::size_t, std::size_t>> level_ends;
@@ -390,7 +398,8 @@ struct LogicAnalysis : LogicTimingBuffers
       }
       auto& head = launch_heads[headIndex(point.launch_node_id)];
       const auto id = FastStaPointIndexOf(launches.size());
-      launches.push_back({point.launch_clock_arrival_ns, point.clock, point.launch_node_id, point.launch_clock_node_id, head, point.launch_clock_transition});
+      launches.push_back({point.launch_clock_arrival_ns, point.clock, point.launch_node_id, point.launch_clock_node_id, head, point.launch_clock_transition,
+                          point.launch_clock_pin_fall, point.has_launch_clock_pin_transition});
       head = id;
     }
 
@@ -406,6 +415,8 @@ struct LogicAnalysis : LogicTimingBuffers
               .launch_clock_node_id = launch.clock_node,
               .launch_clock_arrival_ns = launch.clock_arrival_ns,
               .launch_clock_transition = launch.edge,
+              .launch_clock_pin_fall = launch.pin_fall,
+              .has_launch_clock_pin_transition = launch.has_pin_transition,
               .valid = true,
               .clock = launch.clock};
     }
@@ -416,6 +427,7 @@ struct LogicAnalysis : LogicTimingBuffers
   LogicScratchRows<std::array<LogicElectricalPoint, 4U>> electrical;
   LogicScratchRows<std::array<LogicElectricalInput, 4U>> electrical_inputs;
   std::unique_ptr<PathTiming> path_timing;
+  std::unique_ptr<LaunchMergeStore> launch_merges;
   std::vector<FastStaNodeId> clock_seeds;
   bool sparse_clock_seeds = false;
   bool tagged = false;
@@ -423,6 +435,8 @@ struct LogicAnalysis : LogicTimingBuffers
   bool dense_publication = false;
   bool compact_publication = false;
   bool capture_paths_only = false;
+  bool track_launch_merges = false;
+  bool has_reconvergent_crpr_winners = false;
   std::vector<bool> gate_control_fanin;
   std::vector<bool> distinct_launch_clocks;
   std::size_t node_count = 0U;
@@ -448,7 +462,12 @@ struct LogicAnalysis : LogicTimingBuffers
     baseline = &context;
     node_count = context.nodes.size();
     compact_publication = publish_compact;
-    capture_paths_only = paths_only && !publish_compact; tagged = retain_tags; electrical_pass = electrical_only; std::size_t count = context.nodes.size();
+    capture_paths_only = paths_only && !publish_compact; tagged = retain_tags; electrical_pass = electrical_only;
+    track_launch_merges = !electrical_pass && (capture_paths_only || FastStaEvents::hasClockCrprDivergence(context));
+    if (track_launch_merges && context.nodes.size() <= CompactLaunchMerge::kMerge) {
+      launch_merges = std::make_unique<LaunchMergeStore>();
+    }
+    std::size_t count = context.nodes.size();
     if (affected != nullptr) {
       local_index.assign(context.nodes.size(), kInvalidFastStaPointIndex); count = 0U;
       for (FastStaNodeId node_id = 0U; node_id < context.nodes.size(); ++node_id) {
@@ -618,7 +637,9 @@ struct LogicAnalysis : LogicTimingBuffers
   {
     const auto state = (is_early ? 0U : 2U) + edge;
     if (!includes(node_id)) {
-      return baseline->nodeTiming(node_id, is_early)[edge];
+      auto point = baseline->nodeTiming(node_id, is_early)[edge];
+      point.window = 0U;
+      return point;
     }
     if (path_timing && path_timing->storage_index[index(node_id)] == kInvalidFastStaPointIndex) {
       return {};

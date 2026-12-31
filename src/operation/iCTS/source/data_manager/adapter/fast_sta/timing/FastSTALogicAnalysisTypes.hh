@@ -298,8 +298,19 @@ class LaunchDag
     };
     std::vector<Item> queue{};
   };
+  struct CorrectedResult
+  {
+    double bound_ns = std::numeric_limits<double>::infinity();
+    double offset_ns = 0.0;
+    double insertion_ns = 0.0;
+    double crpr_ns = 0.0;
+    Ref leaf_ref = kInvalidFastStaPointIndex;
+  };
   explicit LaunchDag(std::span<const CompactLaunchMerge> merges);
+  [[nodiscard]] auto empty() const -> bool { return _merges.empty(); }
   auto zero(Ref ref) const -> double;
+  auto correctedWithWinner(Ref root, double best, Scratch& scratch, const std::function<double(Ref)>& insertion, const std::function<double(Ref)>& common)
+      -> CorrectedResult;
   auto corrected(Ref root, double best, Scratch& scratch, const std::function<double(Ref)>& insertion, const std::function<double(Ref)>& common) -> double;
 
  private:

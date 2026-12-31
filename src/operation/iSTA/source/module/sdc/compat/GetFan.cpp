@@ -163,7 +163,7 @@ bool TclGetFan::isRegisterBoundary(Pin& pin)
     if (!instance->second.get_is_sequential()) {
       return false;
     }
-    if (pin.get_full_name(database.strings()) == instance->second.get_clock_pin_name()) {
+    if (instance->second.isClockPin(pin.get_full_name(database.strings()))) {
       return true;
     }
     auto cell = database.liberty().get_cell_map().find(instance->second.get_cell_name());

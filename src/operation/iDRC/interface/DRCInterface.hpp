@@ -102,8 +102,10 @@ class DRCInterface
   std::vector<DRCShape> buildEnvShapeList();
   bool isSkipping(idb::IdbNet* idb_net);
   std::vector<DRCShape> buildResultShapeList();
-  std::vector<ids::Violation> getExceptPgNetBlockageViolationList(const std::vector<DRCShape>& drc_result_shape_list,
-                                                                  const std::vector<DRCShape>& drc_env_shape_list);
+  std::vector<Violation> getDefBlockageViolationList(const std::vector<DRCShape>& drc_result_shape_list,
+                                                     const std::vector<DRCShape>& drc_env_shape_list,
+                                                     const std::set<ViolationType>& drc_check_type_set,
+                                                     const std::vector<DRCShape>& drc_check_region_list);
   void printSummary(std::map<std::string, std::vector<ids::Violation>>& type_violation_map);
   void outputViolationJson(std::map<std::string, std::vector<ids::Violation>>& type_violation_map);
   void outputViolationFile(std::map<std::string, std::vector<ids::Violation>>& type_violation_map);
@@ -128,9 +130,10 @@ class DRCInterface
                                                std::set<ViolationType> drc_check_type_set, std::vector<DRCShape> drc_check_region_list,
                                                const ids::VerificationOptions* options = nullptr, bool check_default_macro = false,
                                                std::shared_ptr<std::vector<DRCShape>> shared_env_shapes = {});
-  std::vector<Violation> getMacroViolationList(const std::vector<DRCShape>& drc_result_shape_list, const std::vector<DRCShape>& drc_check_region_list,
-                                               bool allow_parallel, int max_threads);
-  bool isMacroPinOverlapped(const std::vector<PlanarRect>& pin_rect_list, const PlanarRect& rect);
+  std::vector<Violation> getMacroViolationList(const std::vector<DRCShape>& drc_result_shape_list, const std::vector<DRCShape>& drc_env_shape_list,
+                                               const std::vector<DRCShape>& drc_check_region_list, bool allow_parallel, int max_threads);
+  bool isShieldedBySameNetMacroPin(const std::vector<PlanarRect>& same_net_pin_list, const PlanarRect& obs_rect, const PlanarRect& result_rect,
+                                   const PlanarRect& spacing_rect);
 };
 
 }  // namespace idrc

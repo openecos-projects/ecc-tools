@@ -3684,5 +3684,424 @@ TEST(FastSTATest, CollectClockGraphExcludesPreboundPrimaryMuxArcWhenCaseSelectsO
   verifyPreboundMuxCaseSelection(true);
 }
 
+TEST(FastSTATest, SharedTrunkLateralCouplingCancelsCommonHoldSkewViaCrpr)
+{
+  icts::FastStaContext context;
+  context.clock_name = "clk";
+  context.clock_net_name = "clk_root";
+  context.clock_period_ns = 10.0;
+  context.root_input_slew_ns = 0.05;
+  context.propagate_all_clocks = true;
+
+  auto buf = MakeCell("BUF_X1", 0.20, 1.5, 0.01);
+  buf.timing_arcs.push_back(buf.timing_arc);
+  auto launch_arc = buf.timing_arc;
+  launch_arc.from_port = "CLK";
+  launch_arc.to_port = "Q";
+  launch_arc.edge_triggered = true;
+  launch_arc.trigger_transition = icts::FastStaTransition::kRise;
+  buf.timing_arcs.push_back(std::move(launch_arc));
+  context.liberty_cell_by_master["BUF_X1"] = std::move(buf);
+
+  icts::SdcClockDecl clk_decl;
+  clk_decl.kind = icts::SdcClockDecl::Kind::kPrimary;
+  clk_decl.clock_name = "clk";
+  clk_decl.period_ns = 10.0;
+  clk_decl.period_resolved = true;
+  clk_decl.waveform_ns = {0.0, 5.0};
+  clk_decl.waveform_resolved = true;
+  clk_decl.targets = {{.kind = icts::SdcObjectKind::kPort, .name = "clk_src"}};
+  context.constraints.clocks = {clk_decl};
+  context.constraints.propagated_clocks = {{.kind = icts::SdcObjectKind::kClock, .name = "clk"}};
+
+  // Clock tree:
+  //   clk_src(0) -> [net0: heavy lateral cap] -> buf_trunk/A(1) -> buf_trunk/Y(2)
+  //     -> [net1] -> buf_leaf/A(3) (heavy lateral cap on leaf branch) -> buf_leaf/Y(5) -> [net2] -> {ff_launch/CLK(6), ff_cap/CLK(7)}
+  //     -> [net1] -> buf_side/A(4) -> buf_side/Y(8) -> [net3] -> ff_side/CLK(9)
+  context.source_node_id = 0U;
+  context.nodes = {
+      MakeNode(icts::FastStaNodeKind::kSource, "clk_src", "", "clk_src", "", {}, 0.0, icts::kInvalidFastStaNetId, {0U}),
+      MakeNode(icts::FastStaNodeKind::kBufferInput, "buf_trunk/A", "buf_trunk", "A", "BUF_X1", {}, 0.20, 0U, {}),
+      MakeNode(icts::FastStaNodeKind::kBufferOutput, "buf_trunk/Y", "buf_trunk", "Y", "BUF_X1", {}, 0.0, icts::kInvalidFastStaNetId, {1U}),
+      MakeNode(icts::FastStaNodeKind::kBufferInput, "buf_leaf/A", "buf_leaf", "A", "BUF_X1", {}, 0.20, 1U, {}),
+      MakeNode(icts::FastStaNodeKind::kBufferInput, "buf_side/A", "buf_side", "A", "BUF_X1", {}, 0.20, 1U, {}),
+      MakeNode(icts::FastStaNodeKind::kBufferOutput, "buf_leaf/Y", "buf_leaf", "Y", "BUF_X1", {}, 0.0, icts::kInvalidFastStaNetId, {2U}),
+      MakeNode(icts::FastStaNodeKind::kSink, "ff_launch/CLK", "ff_launch", "CLK", "", {}, 0.10, 2U, {}),
+      MakeNode(icts::FastStaNodeKind::kSink, "ff_cap/CLK", "ff_cap", "CLK", "", {}, 0.10, 2U, {}),
+      MakeNode(icts::FastStaNodeKind::kBufferOutput, "buf_side/Y", "buf_side", "Y", "BUF_X1", {}, 0.0, icts::kInvalidFastStaNetId, {3U}),
+      MakeNode(icts::FastStaNodeKind::kSink, "ff_side/CLK", "ff_side", "CLK", "", {}, 0.10, 3U, {}),
+      // Data pins:
+      MakeNode(icts::FastStaNodeKind::kSource, "ff_launch/Q", "ff_launch", "Q", "BUF_X1", {}, 0.0, icts::kInvalidFastStaNetId, {}),
+      MakeNode(icts::FastStaNodeKind::kSink, "ff_cap/D", "ff_cap", "D", "BUF_X1", {}, 0.05, icts::kInvalidFastStaNetId, {}),
+      MakeNode(icts::FastStaNodeKind::kSource, "ff_side/Q", "ff_side", "Q", "BUF_X1", {}, 0.0, icts::kInvalidFastStaNetId, {}),
+      MakeNode(icts::FastStaNodeKind::kSink, "ff_cap/D_side", "ff_cap", "D_side", "BUF_X1", {}, 0.05, icts::kInvalidFastStaNetId, {}),
+  };
+  context.nodes[0].top_level = true;
+  for (std::size_t id = 10U; id <= 13U; ++id) {
+    context.nodes[id].domain = icts::FastStaNodeDomain::kLogic;
+  }
+  context.buffer_input_node_id_by_inst = {{"buf_trunk", 1U}, {"buf_leaf", 3U}, {"buf_side", 4U}};
+  context.buffer_output_node_id_by_inst = {{"buf_trunk", 2U}, {"buf_leaf", 5U}, {"buf_side", 8U}};
+
+  auto rc_root_far = MakeRcNode("clk_root@1", 0.10, 0.20, 0.30, 0.0, 1U);
+  rc_root_far.driver_wire_cap_pf = 0.10;
+  rc_root_far.lateral_cap_pf = 0.80;
+
+  auto rc_mid_leaf = MakeRcNode("clk_mid@1", 0.10, 0.20, 0.30, 0.0, 3U);
+  rc_mid_leaf.driver_wire_cap_pf = 0.10;
+  rc_mid_leaf.lateral_cap_pf = 0.60;
+  auto rc_mid_side = MakeRcNode("clk_mid@2", 0.10, 0.20, 0.30, 0.0, 4U);
+  rc_mid_side.driver_wire_cap_pf = 0.10;
+
+  context.nets = {
+      MakeNet("clk_root", 0U, {1U}, 5.0,
+              MakeParasitic({MakeRcNode("clk_root@0", 0.0, 0.0, 0.0, 0.0, 0U), std::move(rc_root_far)},
+                            {icts::FastStaRcEdge{.from = 0U, .to = 1U, .resistance_ohm = 300.0}}, 0U)),
+      MakeNet("clk_mid", 2U, {3U, 4U}, 5.0,
+              MakeParasitic({MakeRcNode("clk_mid@0", 0.0, 0.0, 0.0, 0.0, 2U), std::move(rc_mid_leaf), std::move(rc_mid_side)},
+                            {icts::FastStaRcEdge{.from = 0U, .to = 1U, .resistance_ohm = 300.0},
+                             icts::FastStaRcEdge{.from = 0U, .to = 2U, .resistance_ohm = 50.0}},
+                            0U)),
+      MakeNet("clk_leaf", 5U, {6U, 7U}, 5.0,
+              MakeParasitic({MakeRcNode("clk_leaf@0", 0.0, 0.0, 0.0, 0.0, 5U), MakeRcNode("clk_leaf@1", 0.02, 0.10, 0.12, 0.0, 6U),
+                             MakeRcNode("clk_leaf@2", 0.02, 0.10, 0.12, 0.0, 7U)},
+                            {icts::FastStaRcEdge{.from = 0U, .to = 1U, .resistance_ohm = 50.0},
+                             icts::FastStaRcEdge{.from = 0U, .to = 2U, .resistance_ohm = 50.0}},
+                            0U)),
+      MakeNet("clk_side", 8U, {9U}, 5.0,
+              MakeParasitic({MakeRcNode("clk_side@0", 0.0, 0.0, 0.0, 0.0, 8U), MakeRcNode("clk_side@1", 0.02, 0.10, 0.12, 0.0, 9U)},
+                            {icts::FastStaRcEdge{.from = 0U, .to = 1U, .resistance_ohm = 50.0}}, 0U)),
+  };
+
+  auto& lg = context.editLogicGraph();
+  lg.launches.push_back({.output_node_id = 10U,
+                         .clock_node_id = 6U,
+                         .cell_master = context.intern("BUF_X1"),
+                         .clock_port = context.intern("CLK"),
+                         .output_port = context.intern("Q"),
+                         .clock_transition = icts::FastStaTransition::kRise});
+  lg.launches.push_back({.output_node_id = 12U,
+                         .clock_node_id = 9U,
+                         .cell_master = context.intern("BUF_X1"),
+                         .clock_port = context.intern("CLK"),
+                         .output_port = context.intern("Q"),
+                         .clock_transition = icts::FastStaTransition::kRise});
+  lg.arcs.push_back({.from_node_id = 10U,
+                     .to_node_id = 11U,
+                     .cell_master = context.intern("BUF_X1"),
+                     .from_port = context.intern("A"),
+                     .to_port = context.intern("Y"),
+                     .positive_unate = true});
+  lg.arcs.push_back({.from_node_id = 12U,
+                     .to_node_id = 13U,
+                     .cell_master = context.intern("BUF_X1"),
+                     .from_port = context.intern("A"),
+                     .to_port = context.intern("Y"),
+                     .positive_unate = true});
+  // Tight hold requirement: clk->Q + buf (~0.21 ns) easily clears 0.12 ns with CRPR,
+  // but fails badly (~-0.3 ns) if shared-trunk late-early coupling skew is NOT removed by CRPR.
+  lg.checks.push_back({.data_node_id = 11U,
+                       .clock_node_id = 7U,
+                       .cell_master = context.intern("BUF_X1"),
+                       .clock_port = context.intern("CLK"),
+                       .data_port = context.intern("D"),
+                       .kind = icts::FastStaTimingCheckKind::kHold,
+                       .clock_transition = icts::FastStaTransition::kRise,
+                       .requirement_override_ns = 0.12});
+  lg.checks.push_back({.data_node_id = 13U,
+                       .clock_node_id = 7U,
+                       .cell_master = context.intern("BUF_X1"),
+                       .clock_port = context.intern("CLK"),
+                       .data_port = context.intern("D_side"),
+                       .kind = icts::FastStaTimingCheckKind::kHold,
+                       .clock_transition = icts::FastStaTransition::kRise,
+                       .requirement_override_ns = 0.12});
+
+  ASSERT_TRUE(icts::FastStaTiming::update(context));
+  const double leaf_delta
+      = context.nodes[5].side().late_timing[0].arrival_ns - context.nodes[5].side().early_timing[0].arrival_ns;
+  const double trunk_delta
+      = context.nodes[2].side().late_timing[0].arrival_ns - context.nodes[2].side().early_timing[0].arrival_ns;
+  ASSERT_GT(trunk_delta, 0.15);
+  ASSERT_GT(leaf_delta, trunk_delta + 0.10);
+
+  const auto find_hold_rise = [&](std::string_view capture_pin) -> const icts::FastStaTimingRelationFact* {
+    for (const auto& rel : context.timing_relations) {
+      if (rel.check == icts::FastStaTimingCheckKind::kHold && rel.data_transition == icts::FastStaTransition::kRise
+          && rel.capture_pin_name == capture_pin) {
+        return &rel;
+      }
+    }
+    return nullptr;
+  };
+  const auto* same_leaf_hold = find_hold_rise("ff_cap/D");
+  const auto* cross_branch_hold = find_hold_rise("ff_cap/D_side");
+  ASSERT_NE(same_leaf_hold, nullptr);
+  ASSERT_NE(cross_branch_hold, nullptr);
+
+  // Adjacent FFs sharing buf_leaf/Y must cancel 100% of the shared-trunk late-early coupling skew
+  // up to the deepest common pin buf_leaf/Y (leaving only the sub-femtosecond DMP waveform delta on net_leaf).
+  const double raw_same_skew
+      = context.nodes[7].side().late_timing[0].arrival_ns - context.nodes[6].side().early_timing[0].arrival_ns;
+  EXPECT_NEAR(same_leaf_hold->crpr_ns, leaf_delta, 1e-12);
+  EXPECT_NEAR(same_leaf_hold->adverse_clock_skew_ns, raw_same_skew - leaf_delta, 1e-12);
+  EXPECT_LT(std::abs(same_leaf_hold->adverse_clock_skew_ns), 1e-6);
+  EXPECT_GT(same_leaf_hold->slack_ns, 0.05);
+
+  // Cross-branch ff_side -> ff_cap diverges at buf_trunk/Y: cancels trunk_delta, preserves below-fork skew!
+  const double raw_cross_skew
+      = context.nodes[7].side().late_timing[0].arrival_ns - context.nodes[9].side().early_timing[0].arrival_ns;
+  EXPECT_NEAR(cross_branch_hold->crpr_ns, trunk_delta, 1e-12);
+  EXPECT_NEAR(cross_branch_hold->adverse_clock_skew_ns, raw_cross_skew - trunk_delta, 1e-12);
+  EXPECT_GT(cross_branch_hold->adverse_clock_skew_ns, 0.10);
+
+  // Verify slack_ns + adverse_clock_skew_ns preserves zero-skew slack identically with/without CRPR.
+  auto no_crpr = context;
+  no_crpr.crpr_mode = icts::FastStaCrprMode::kDisabled;
+  ASSERT_TRUE(icts::FastStaTiming::update(no_crpr));
+  const auto find_no_crpr = [&](std::string_view capture_pin) -> const icts::FastStaTimingRelationFact* {
+    for (const auto& rel : no_crpr.timing_relations) {
+      if (rel.check == icts::FastStaTimingCheckKind::kHold && rel.data_transition == icts::FastStaTransition::kRise
+          && rel.capture_pin_name == capture_pin) {
+        return &rel;
+      }
+    }
+    return nullptr;
+  };
+  const auto* raw_same = find_no_crpr("ff_cap/D");
+  ASSERT_NE(raw_same, nullptr);
+  EXPECT_DOUBLE_EQ(raw_same->crpr_ns, 0.0);
+  EXPECT_NEAR(same_leaf_hold->slack_ns + same_leaf_hold->adverse_clock_skew_ns, raw_same->slack_ns + raw_same->adverse_clock_skew_ns, 1e-12);
+
+  // Verify compact stored_checks publication materializes CRPR bit-exact with dense timing_relations.
+  auto compact = context;
+  ASSERT_TRUE(icts::FastStaTiming::update(compact, true));
+  auto compact_analysis = icts::fast_sta::AnalyzeLogic(compact, {}, {}, true);
+  ASSERT_TRUE(compact_analysis.complete()) << compact_analysis.diagnostic;
+  icts::fast_sta::PrepareLogicPublication(std::move(compact_analysis)).apply(compact);
+  const auto materialized = compact.materializeTimingRelations();
+  ASSERT_EQ(materialized.size(), context.timing_relations.size());
+  for (std::size_t i = 0U; i < materialized.size(); ++i) {
+    EXPECT_EQ(materialized[i].relation_id, context.timing_relations[i].relation_id);
+    EXPECT_EQ(std::bit_cast<std::uint64_t>(materialized[i].slack_ns), std::bit_cast<std::uint64_t>(context.timing_relations[i].slack_ns));
+    EXPECT_EQ(std::bit_cast<std::uint64_t>(materialized[i].adverse_clock_skew_ns),
+              std::bit_cast<std::uint64_t>(context.timing_relations[i].adverse_clock_skew_ns));
+    EXPECT_EQ(std::bit_cast<std::uint64_t>(materialized[i].crpr_ns), std::bit_cast<std::uint64_t>(context.timing_relations[i].crpr_ns));
+  }
+}
+
+TEST(FastSTATest, ReconvergentDataPathPreventsFalseHoldMaskingUnderCrpr)
+{
+  icts::FastStaContext context;
+  context.clock_name = "clk";
+  context.clock_net_name = "clk_root";
+  context.clock_period_ns = 10.0;
+  context.root_input_slew_ns = 0.05;
+  context.propagate_all_clocks = true;
+
+  auto buf = MakeCell("BUF_X1", 0.20, 1.5, 0.01);
+  buf.timing_arcs.push_back(buf.timing_arc);
+  auto launch_arc = buf.timing_arc;
+  launch_arc.from_port = "CLK";
+  launch_arc.to_port = "Q";
+  launch_arc.edge_triggered = true;
+  launch_arc.trigger_transition = icts::FastStaTransition::kRise;
+  buf.timing_arcs.push_back(std::move(launch_arc));
+  context.liberty_cell_by_master["BUF_X1"] = std::move(buf);
+
+  auto slow_buf = MakeCell("BUF_SLOW", 0.20, 1.5, 0.01);
+  slow_buf.timing_arc.delay_tables = {MakeTable(icts::FastStaLibertyTableKind::kCellDelay, 0.14),
+                                      MakeTable(icts::FastStaLibertyTableKind::kCellDelay, 0.14, icts::FastStaTransition::kFall)};
+  slow_buf.timing_arcs.push_back(slow_buf.timing_arc);
+  context.liberty_cell_by_master["BUF_SLOW"] = std::move(slow_buf);
+
+  auto or2 = MakeCell("OR2_X1", 0.10, 2.0, 0.01);
+  auto arc_a = or2.timing_arc;
+  arc_a.from_port = "A";
+  arc_a.to_port = "Y";
+  auto arc_b = or2.timing_arc;
+  arc_b.from_port = "B";
+  arc_b.to_port = "Y";
+  or2.timing_arcs = {arc_a, arc_b};
+  context.liberty_cell_by_master["OR2_X1"] = std::move(or2);
+
+  icts::SdcClockDecl clk_decl;
+  clk_decl.kind = icts::SdcClockDecl::Kind::kPrimary;
+  clk_decl.clock_name = "clk";
+  clk_decl.period_ns = 10.0;
+  clk_decl.period_resolved = true;
+  clk_decl.waveform_ns = {0.0, 5.0};
+  clk_decl.waveform_resolved = true;
+  clk_decl.targets = {{.kind = icts::SdcObjectKind::kPort, .name = "clk_src"}};
+  context.constraints.clocks = {clk_decl};
+  context.constraints.propagated_clocks = {{.kind = icts::SdcObjectKind::kClock, .name = "clk"}};
+
+  // Clock tree:
+  //   clk_src(0) -> [net0] -> {buf_shared/A(1) [heavy lateral_cap=1.0 pF!], buf_other/A(2)}
+  //   buf_shared/Y(3) -> [net1] -> {ff_same/CLK(4), ff_cap/CLK(5)}
+  //   buf_other/Y(6)  -> [net2] -> ff_other/CLK(7)
+  // Data cone reconverging at OR2 -> ff_cap/D:
+  //   ff_same/Q(8)  -> OR2/A(10) -> OR2/Y(12)  (faster early arrival than ff_other by ~0.04 ns, high CRPR with ff_cap!)
+  //   ff_other/Q(9) -> delay_buf(11) -> OR2/B(13) -> OR2/Y(12)  (slightly later early arrival, ZERO CRPR with ff_cap!)
+  context.source_node_id = 0U;
+  context.nodes = {
+      MakeNode(icts::FastStaNodeKind::kSource, "clk_src", "", "clk_src", "", {}, 0.0, icts::kInvalidFastStaNetId, {0U}),
+      MakeNode(icts::FastStaNodeKind::kBufferInput, "buf_shared/A", "buf_shared", "A", "BUF_X1", {}, 0.20, 0U, {}),
+      MakeNode(icts::FastStaNodeKind::kBufferInput, "buf_other/A", "buf_other", "A", "BUF_X1", {}, 0.20, 0U, {}),
+      MakeNode(icts::FastStaNodeKind::kBufferOutput, "buf_shared/Y", "buf_shared", "Y", "BUF_X1", {}, 0.0, icts::kInvalidFastStaNetId, {1U}),
+      MakeNode(icts::FastStaNodeKind::kSink, "ff_same/CLK", "ff_same", "CLK", "", {}, 0.10, 1U, {}),
+      MakeNode(icts::FastStaNodeKind::kSink, "ff_cap/CLK", "ff_cap", "CLK", "", {}, 0.10, 1U, {}),
+      MakeNode(icts::FastStaNodeKind::kBufferOutput, "buf_other/Y", "buf_other", "Y", "BUF_X1", {}, 0.0, icts::kInvalidFastStaNetId, {2U}),
+      MakeNode(icts::FastStaNodeKind::kSink, "ff_other/CLK", "ff_other", "CLK", "", {}, 0.10, 2U, {}),
+      // Logic nodes:
+      MakeNode(icts::FastStaNodeKind::kSource, "ff_same/Q", "ff_same", "Q", "BUF_X1", {}, 0.0, icts::kInvalidFastStaNetId, {}),
+      MakeNode(icts::FastStaNodeKind::kSource, "ff_other/Q", "ff_other", "Q", "BUF_X1", {}, 0.0, icts::kInvalidFastStaNetId, {}),
+      MakeNode(icts::FastStaNodeKind::kBufferOutput, "dly_same/Y", "dly_same", "Y", "BUF_X1", {}, 0.0, icts::kInvalidFastStaNetId, {}),
+      MakeNode(icts::FastStaNodeKind::kBufferOutput, "dly_other/Y", "dly_other", "Y", "BUF_SLOW", {}, 0.0, icts::kInvalidFastStaNetId, {}),
+      MakeNode(icts::FastStaNodeKind::kSink, "or2/Y", "or2", "Y", "OR2_X1", {}, 0.05, icts::kInvalidFastStaNetId, {}),
+  };
+  context.nodes[0].top_level = true;
+  for (std::size_t id = 8U; id <= 12U; ++id) {
+    context.nodes[id].domain = icts::FastStaNodeDomain::kLogic;
+  }
+  context.buffer_input_node_id_by_inst = {{"buf_shared", 1U}, {"buf_other", 2U}};
+  context.buffer_output_node_id_by_inst = {{"buf_shared", 3U}, {"buf_other", 6U}};
+
+  auto rc_shared_a = MakeRcNode("clk_root@1", 0.05, 0.20, 0.25, 0.0, 1U);
+  rc_shared_a.driver_wire_cap_pf = 0.05;
+  rc_shared_a.lateral_cap_pf = 1.00;
+  auto rc_other_a = MakeRcNode("clk_root@2", 0.05, 0.20, 0.25, 0.0, 2U);
+  rc_other_a.driver_wire_cap_pf = 0.05;
+
+  context.nets = {
+      MakeNet("clk_root", 0U, {1U, 2U}, 5.0,
+              MakeParasitic({MakeRcNode("clk_root@0", 0.0, 0.0, 0.0, 0.0, 0U), std::move(rc_shared_a), std::move(rc_other_a)},
+                            {icts::FastStaRcEdge{.from = 0U, .to = 1U, .resistance_ohm = 300.0},
+                             icts::FastStaRcEdge{.from = 0U, .to = 2U, .resistance_ohm = 300.0}},
+                            0U)),
+      MakeNet("clk_shared", 3U, {4U, 5U}, 5.0,
+              MakeParasitic({MakeRcNode("clk_shared@0", 0.0, 0.0, 0.0, 0.0, 3U), MakeRcNode("clk_shared@1", 0.02, 0.10, 0.12, 0.0, 4U),
+                             MakeRcNode("clk_shared@2", 0.02, 0.10, 0.12, 0.0, 5U)},
+                            {icts::FastStaRcEdge{.from = 0U, .to = 1U, .resistance_ohm = 50.0},
+                             icts::FastStaRcEdge{.from = 0U, .to = 2U, .resistance_ohm = 50.0}},
+                            0U)),
+      MakeNet("clk_other", 6U, {7U}, 5.0,
+              MakeParasitic({MakeRcNode("clk_other@0", 0.0, 0.0, 0.0, 0.0, 6U), MakeRcNode("clk_other@1", 0.02, 0.10, 0.12, 0.0, 7U)},
+                            {icts::FastStaRcEdge{.from = 0U, .to = 1U, .resistance_ohm = 50.0}}, 0U)),
+  };
+
+  auto& lg = context.editLogicGraph();
+  lg.launches.push_back({.output_node_id = 8U,
+                         .clock_node_id = 4U,
+                         .cell_master = context.intern("BUF_X1"),
+                         .clock_port = context.intern("CLK"),
+                         .output_port = context.intern("Q"),
+                         .clock_transition = icts::FastStaTransition::kRise});
+  lg.launches.push_back({.output_node_id = 9U,
+                         .clock_node_id = 7U,
+                         .cell_master = context.intern("BUF_X1"),
+                         .clock_port = context.intern("CLK"),
+                         .output_port = context.intern("Q"),
+                         .clock_transition = icts::FastStaTransition::kRise});
+  lg.arcs.push_back({.from_node_id = 8U,
+                     .to_node_id = 10U,
+                     .cell_master = context.intern("BUF_X1"),
+                     .from_port = context.intern("A"),
+                     .to_port = context.intern("Y"),
+                     .positive_unate = true});
+  lg.arcs.push_back({.from_node_id = 9U,
+                     .to_node_id = 11U,
+                     .cell_master = context.intern("BUF_SLOW"),
+                     .from_port = context.intern("A"),
+                     .to_port = context.intern("Y"),
+                     .positive_unate = true});
+  lg.arcs.push_back({.from_node_id = 10U,
+                     .to_node_id = 12U,
+                     .cell_master = context.intern("OR2_X1"),
+                     .from_port = context.intern("A"),
+                     .to_port = context.intern("Y"),
+                     .positive_unate = true});
+  lg.arcs.push_back({.from_node_id = 11U,
+                     .to_node_id = 12U,
+                     .cell_master = context.intern("OR2_X1"),
+                     .from_port = context.intern("B"),
+                     .to_port = context.intern("Y"),
+                     .positive_unate = true});
+  // Hold requirement = 0.25 ns:
+  //   ff_same path: data delay ~0.31 ns, early skew = 0 (after ~0.30 ns CRPR) -> positive hold slack (~+0.06 ns)!
+  //   ff_other path: data delay ~0.35 ns, ZERO CRPR, late(ff_cap/CLK) - early(ff_other/CLK) ~0.30 ns -> REAL hold violation (~-0.20 ns)!
+  lg.checks.push_back({.data_node_id = 12U,
+                       .clock_node_id = 5U,
+                       .cell_master = context.intern("BUF_X1"),
+                       .clock_port = context.intern("CLK"),
+                       .data_port = context.intern("D"),
+                       .kind = icts::FastStaTimingCheckKind::kHold,
+                       .clock_transition = icts::FastStaTransition::kRise,
+                       .requirement_override_ns = 0.25});
+
+  ASSERT_TRUE(icts::FastStaTiming::update(context));
+  const double shared_crpr
+      = context.nodes[3].side().late_timing[0].arrival_ns - context.nodes[3].side().early_timing[0].arrival_ns;
+  ASSERT_GT(shared_crpr, 0.20);
+  // First check that ff_same won early arrival at or2/Y (making naive CRPR mask ff_other's violation!).
+  const auto early_at_ep = context.nodeTiming(12U, true)[0];
+  ASSERT_EQ(early_at_ep.launch_clock_node_id, 4U);
+
+  // CRPR MUST clear ff_same's hold path (positive slack)...
+  const icts::FastStaTimingRelationFact* same_rel = nullptr;
+  const icts::FastStaTimingRelationFact* other_rel = nullptr;
+  for (const auto& rel : context.timing_relations) {
+    if (rel.check == icts::FastStaTimingCheckKind::kHold && rel.data_transition == icts::FastStaTransition::kRise) {
+      if (rel.launch_clock_node_id == 4U) {
+        same_rel = &rel;
+      } else if (rel.launch_clock_node_id == 7U) {
+        other_rel = &rel;
+      }
+    }
+  }
+  ASSERT_NE(same_rel, nullptr);
+  EXPECT_GT(same_rel->slack_ns, 0.0);
+  EXPECT_NEAR(same_rel->crpr_ns, shared_crpr, 1e-12);
+  // ...AND MUST NOT mask ff_other's real hold violation!
+  ASSERT_NE(other_rel, nullptr);
+  EXPECT_DOUBLE_EQ(other_rel->crpr_ns, 0.0);
+  EXPECT_LT(other_rel->slack_ns, -0.05);
+  EXPECT_EQ(context.timing_summary.hold_violation_count, 1U);
+  EXPECT_LT(context.timing_summary.hold_wns_ns, -0.05);
+
+  // Verify compact stored_checks publication ALSO prevents false hold masking and matches dense bit-for-bit.
+  auto compact = context;
+  ASSERT_TRUE(icts::FastStaTiming::update(compact, true));
+  auto compact_analysis = icts::fast_sta::AnalyzeLogic(compact, {}, {}, true);
+  ASSERT_TRUE(compact_analysis.complete()) << compact_analysis.diagnostic;
+  icts::FastStaTimingSummary compact_summary;
+  icts::fast_sta::FillLogicSummary(compact, compact_analysis, compact_summary);
+  icts::fast_sta::PrepareLogicPublication(std::move(compact_analysis)).apply(compact);
+  EXPECT_EQ(compact_summary.hold_violation_count, 1U);
+  EXPECT_DOUBLE_EQ(compact_summary.hold_wns_ns, context.timing_summary.hold_wns_ns);
+  const auto materialized = compact.materializeTimingRelations();
+  ASSERT_EQ(materialized.size(), context.timing_relations.size());
+  for (std::size_t i = 0U; i < materialized.size(); ++i) {
+    EXPECT_EQ(materialized[i].relation_id, context.timing_relations[i].relation_id);
+    EXPECT_EQ(std::bit_cast<std::uint64_t>(materialized[i].slack_ns), std::bit_cast<std::uint64_t>(context.timing_relations[i].slack_ns));
+    EXPECT_EQ(std::bit_cast<std::uint64_t>(materialized[i].crpr_ns), std::bit_cast<std::uint64_t>(context.timing_relations[i].crpr_ns));
+  }
+
+  // Verify FastStaGateBatch tracks un-CRPR'd raw slack (side 0) and CRPR-corrected slack (side 1) without double-counting.
+  icts::FastStaGateBatch batch;
+  batch.begin(icts::FastStaGateBatch::Phase::kInput, context.nodes.size());
+  icts::FastStaClockPathCapture capture{.clock_name = "clk", .limits = {}, .batch = &batch};
+  auto batch_in = icts::fast_sta::AnalyzeLogic(context, {}, std::span{&capture, 1U});
+  ASSERT_TRUE(batch_in.complete()) << batch_in.diagnostic;
+  batch.begin(icts::FastStaGateBatch::Phase::kReference, context.nodes.size());
+  auto batch_ref = icts::fast_sta::AnalyzeLogic(context, {}, std::span{&capture, 1U});
+  ASSERT_TRUE(batch_ref.complete()) << batch_ref.diagnostic;
+  ASSERT_EQ(batch.groups.size(), 1U);
+  const auto& group_state = batch.groups.begin()->second;
+  // Side 0 (raw) is ff_same's un-CRPR'd slack (~-0.1157 ns); side 1 (corrected) is ff_other's true CRPR slack (NOT double-counted!).
+  EXPECT_NEAR(group_state.original[0].worst, same_rel->slack_ns - same_rel->crpr_ns, 1e-12);
+  EXPECT_NEAR(group_state.original[1].worst, other_rel->slack_ns, 1e-12);
+}
+
 }  // namespace
 }  // namespace icts_test

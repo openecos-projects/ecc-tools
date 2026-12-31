@@ -48,7 +48,7 @@ bool GraphOrderBuilder::isRegisterClockPin(const std::string& pin_name, bool inc
 {
   const Pin& pin = _database.network().pins().at(pin_name);
   const auto instance = _database.network().instances().find(pin.get_instance_name(_database.strings()));
-  if (pin.get_is_port() || instance == _database.network().instances().end() || pin_name != instance->second.get_clock_pin_name()) {
+  if (pin.get_is_port() || instance == _database.network().instances().end() || !instance->second.isClockPin(pin_name)) {
     return false;
   }
   return instance->second.get_is_clock_gating() ? include_clock_gating : instance->second.get_is_sequential();

@@ -30,16 +30,19 @@ auto regionSuffix(ClockPropagationKind kind, std::size_t index) -> std::string
       return "_mux_" + std::to_string(index);
     case ClockPropagationKind::kIoPad:
       return "_pad_" + std::to_string(index);
-    case ClockPropagationKind::kClockGate:
-    case ClockPropagationKind::kBuffer:
     case ClockPropagationKind::kInverter:
+      return "_inv_" + std::to_string(index);
+    case ClockPropagationKind::kBuffer:
+      return "_buf_" + std::to_string(index);
+    case ClockPropagationKind::kClockGate:
       break;
   }
   return "_icg_" + std::to_string(index);
 }
 }  // namespace
 
-auto makeBoundaryRegionPlan(Clock& clock, Design& design) -> std::optional<BoundaryRegionPlan>
+auto makeBoundaryRegionPlan(Clock& clock, Design& design, const std::function<bool(const ClockPropagationArc&)>& extra_boundary)
+    -> std::optional<BoundaryRegionPlan>
 {
   // Every traced stage that is not itself a clock-tree element starts a distribution
   // region downstream of it: a clock gate, an IO pad, or a clock mux. The sinks behind
@@ -47,7 +50,8 @@ auto makeBoundaryRegionPlan(Clock& clock, Design& design) -> std::optional<Bound
   // a new root of the clock, not an existing tree that already drives them.
   BoundaryRegionPlan plan;
   for (const auto& arc : clock.get_propagation_arcs()) {
-    if (arc.kind == ClockPropagationKind::kClockGate || arc.kind == ClockPropagationKind::kIoPad || arc.kind == ClockPropagationKind::kClockMux)
+    if (arc.kind == ClockPropagationKind::kClockGate || arc.kind == ClockPropagationKind::kIoPad || arc.kind == ClockPropagationKind::kClockMux
+        || (extra_boundary && extra_boundary(arc)))
       plan.arcs.push_back(arc);
   }
   plan.no_parent = plan.arcs.size();
@@ -69,8 +73,13 @@ auto makeBoundaryRegionPlan(Clock& clock, Design& design) -> std::optional<Bound
   plan.remaining_children.resize(plan.arcs.size());
   std::unordered_map<const Pin*, std::size_t> region_by_output;
   std::unordered_map<const Pin*, std::size_t> nearest_region;
-  for (std::size_t index = 0U; index < plan.arcs.size(); ++index)
+  for (std::size_t index = 0U; index < plan.arcs.size(); ++index) {
     region_by_output.emplace(plan.arcs[index].output_pin, index);
+    plan.region_output_pins.insert(plan.arcs[index].output_pin);
+    if (const auto* out_net = plan.arcs[index].output_pin == nullptr ? nullptr : plan.arcs[index].output_pin->get_net()) {
+      plan.region_output_nets.insert(out_net);
+    }
+  }
   for (const auto* pin : design.get_clock_dag().topologicalPins(&clock)) {
     const auto* arc = clock.findPropagationArc(pin);
     if (arc == nullptr || arc->output_pin != pin || arc->input_pin == nullptr)
@@ -96,7 +105,8 @@ auto makeBoundaryRegionPlan(Clock& clock, Design& design) -> std::optional<Bound
   return plan;
 }
 
-auto collectBoundaryRegion(Clock& owner, Clock& region, const ClockPropagationArc& stage, std::string suffix) -> bool
+auto collectBoundaryRegion(Clock& owner, Clock& region, const ClockPropagationArc& stage, std::string suffix,
+                           const std::unordered_set<const Pin*>* region_output_pins) -> bool
 {
   auto* source_net = stage.output_pin == nullptr ? nullptr : stage.output_pin->get_net();
   if (source_net == nullptr) {
@@ -125,7 +135,8 @@ auto collectBoundaryRegion(Clock& owner, Clock& region, const ClockPropagationAr
       if (next != nullptr && next->input_pin == load && next->origin == ClockPropagationOrigin::kSynthesized)
         continue;
       bool crosses_traced_tree_stage
-          = next != nullptr && next->input_pin == load && isTreeStage(next->kind) && next->origin == ClockPropagationOrigin::kTracedInput;
+          = next != nullptr && next->input_pin == load && isTreeStage(next->kind) && next->origin == ClockPropagationOrigin::kTracedInput
+            && (region_output_pins == nullptr || !region_output_pins->contains(next->output_pin));
       if (crosses_traced_tree_stage && next->kind == ClockPropagationKind::kInverter) {
         const auto* branch = next->output_pin->get_net();
         if (branch != nullptr && branch->get_loads().size() == 1U && branch->get_ignore_loads().empty()) {

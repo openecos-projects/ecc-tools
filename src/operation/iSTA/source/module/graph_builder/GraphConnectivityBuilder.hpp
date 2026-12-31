@@ -54,7 +54,6 @@ class GraphConnectivityBuilder
   bool isDriverPin(Pin& pin);
   int32_t addGraphVertex(const std::string& pin_name, bool is_driver, TimingPoint& point);
   void addArc(const std::string& source_pin, const std::string& sink_pin, ArcType type, const std::string& owner_name);
-  bool shouldDisableNetArc(const std::string& source_pin, const std::string& sink_pin);
   bool isDisableArc(Arc& arc);
   Database& _database;
   PinDirectionResolver _pin_direction_resolver;

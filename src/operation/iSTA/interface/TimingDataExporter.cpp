@@ -392,10 +392,10 @@ TimingData TimingDataExporter::exportData(Database& database, const Config& conf
   for (auto& [instance_name, instance] : database.network().instances()) {
     if (!instance.get_is_sequential())
       continue;
-    if (!instance.get_clock_pin_name().empty())
-      snapshot.clock_pins.push_back(instance.get_clock_pin_name());
-    if (!instance.get_output_pin_name().empty())
-      snapshot.ff_output_pins.push_back(instance.get_output_pin_name());
+    for (const auto& clk_pin : instance.allClockPins())
+      snapshot.clock_pins.push_back(clk_pin);
+    for (const auto& out_pin : instance.allOutputPins())
+      snapshot.ff_output_pins.push_back(out_pin);
   }
   std::set<std::string> clock_source_nets;
   for (auto& [clock_name, clock] : database.sdc().get_clock_map()) {

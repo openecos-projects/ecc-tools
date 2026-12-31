@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <vector>
 
 #include "PlanarRect.hpp"
@@ -31,6 +32,7 @@ struct MacroObsLayer
   int32_t min_spacing = -1;
   PlanarRect bounding_box;
   std::vector<PlanarRect> obs_rect_list;
+  std::map<int32_t, std::vector<PlanarRect>> net_pin_rect_map;
   std::vector<PlanarRect> pin_rect_list;
 };
 

@@ -289,34 +289,12 @@ void GraphConnectivityBuilder::addArc(const std::string& source_pin, const std::
   arc.set_sink_pin(database.strings(), sink_pin);
   arc.set_owner_name(database.strings(), owner_name);
   arc.set_type(type);
-  arc.set_is_disable_arc(shouldDisableNetArc(source_pin, sink_pin));
+  arc.set_is_disable_arc(false);
 
   database.graph().arcs().push_back(std::move(arc));
   const std::size_t arc_idx = database.graph().arcs().size() - 1;
   database.graph().outgoingArcs()[source_pin].push_back(arc_idx);
   database.graph().incomingArcs()[sink_pin].push_back(arc_idx);
-}
-
-bool GraphConnectivityBuilder::shouldDisableNetArc(const std::string& source_pin, const std::string& sink_pin)
-{
-  Database& database = _database;
-  Pin& source_pin_inst = database.network().pins()[source_pin];
-  Pin& sink_pin_inst = database.network().pins()[sink_pin];
-  if (source_pin_inst.get_is_port() || sink_pin_inst.get_is_port()) {
-    return false;
-  }
-  if (database.network().instances().count(source_pin_inst.get_instance_name(database.strings())) == 0
-      || database.network().instances().count(sink_pin_inst.get_instance_name(database.strings())) == 0) {
-    return false;
-  }
-  Instance& source_instance = database.network().instances()[source_pin_inst.get_instance_name(database.strings())];
-  Instance& sink_instance = database.network().instances()[sink_pin_inst.get_instance_name(database.strings())];
-  std::map<std::string, LibertyCell>& timing_cell_map = database.liberty().get_cell_map();
-  if (timing_cell_map.count(source_instance.get_cell_name()) == 0) {
-    return false;
-  }
-  LibertyCell& source_cell = timing_cell_map[source_instance.get_cell_name()];
-  return source_cell.get_is_sequential() && !source_cell.get_is_clock_gating() && !source_cell.get_is_macro() && sink_pin == sink_instance.get_clock_pin_name();
 }
 
 bool GraphConnectivityBuilder::isDisableArc(Arc& arc)

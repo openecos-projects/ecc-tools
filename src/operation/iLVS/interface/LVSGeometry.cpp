@@ -92,6 +92,42 @@ void forEachViaEnclosure(idb::IdbVia* via, const Visitor& visit)
   }
 }
 
+bool isCoreOnlyTerm(idb::IdbTerm* term)
+{
+  if (term == nullptr) {
+    return false;
+  }
+  bool has_core = false;
+  bool has_other = false;
+  for (idb::IdbPort* port : term->get_port_list()) {
+    if (port == nullptr) {
+      continue;
+    }
+    if (port->get_port_class() == idb::IdbPortClass::kCore) {
+      has_core = true;
+    } else {
+      has_other = true;
+    }
+  }
+  return has_core && !has_other;
+}
+
+bool isInternalInstancePin(idb::IdbPin* pin)
+{
+  if (pin == nullptr || pin->is_io_pin()) {
+    return false;
+  }
+  idb::IdbNet* net = pin->get_net();
+  if (net == nullptr) {
+    return false;
+  }
+  if (idb::IdbPins* io_pins = net->get_io_pins(); io_pins != nullptr && !io_pins->get_pin_list().empty()) {
+    return false;
+  }
+  idb::IdbPins* inst_pins = net->get_instance_pin_list();
+  return inst_pins != nullptr && inst_pins->get_pin_list().size() >= 2;
+}
+
 }  // namespace
 
 void LVSInterface::wrapDie(idb::IdbDesign* design, DefData& def_data)
@@ -323,11 +359,14 @@ bool LVSInterface::isExternalPadSignalPin(idb::IdbPin* pin)
 
   int32_t cell_max_signal_order = pin_max_order;
   for (idb::IdbTerm* candidate_term : master->get_term_list()) {
-    if (candidate_term == nullptr || isSupplyTerm(candidate_term)) {
+    if (candidate_term == nullptr || isSupplyTerm(candidate_term) || isCoreOnlyTerm(candidate_term)) {
+      continue;
+    }
+    if (idb::IdbPin* inst_pin = inst->get_pin_by_term(candidate_term->get_name()); isInternalInstancePin(inst_pin)) {
       continue;
     }
     for (idb::IdbPort* port : candidate_term->get_port_list()) {
-      if (port == nullptr) {
+      if (port == nullptr || port->get_port_class() == idb::IdbPortClass::kCore) {
         continue;
       }
       for (idb::IdbLayerShape* layer_shape : port->get_layer_shape()) {
@@ -339,14 +378,16 @@ bool LVSInterface::isExternalPadSignalPin(idb::IdbPin* pin)
   }
   if (idb::IdbPins* inst_pins = inst->get_pin_list(); inst_pins != nullptr) {
     for (idb::IdbPin* candidate_pin : inst_pins->get_pin_list()) {
-      if (candidate_pin == nullptr || isSupplyTerm(candidate_pin->get_term())) {
+      if (candidate_pin == nullptr || isSupplyTerm(candidate_pin->get_term()) || isCoreOnlyTerm(candidate_pin->get_term())
+          || isInternalInstancePin(candidate_pin)) {
         continue;
       }
-      for (idb::IdbLayerShape* layer_shape : candidate_pin->get_port_box_list()) {
-        if (layer_shape != nullptr && layer_shape->get_layer() != nullptr && layer_shape->get_layer()->is_routing() && !layer_shape->get_rect_list().empty()) {
-          cell_max_signal_order = std::max<int32_t>(cell_max_signal_order, layer_shape->get_layer()->get_order());
+      candidate_pin->visit_port_shapes([&](const idb::IdbPin::PortShape& port) {
+        if (port.shape != nullptr && port.shape->get_layer() != nullptr && port.shape->get_layer()->is_routing()
+            && !port.shape->get_rect_list().empty()) {
+          cell_max_signal_order = std::max<int32_t>(cell_max_signal_order, port.shape->get_layer()->get_order());
         }
-      }
+      });
     }
   }
   return pin_max_order >= cell_max_signal_order;

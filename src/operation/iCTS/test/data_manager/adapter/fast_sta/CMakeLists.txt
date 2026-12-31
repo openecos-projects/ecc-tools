@@ -11,6 +11,7 @@ icts_add_test_executable(
     ${ICTS_TEST}/data_manager/adapter/fast_sta/FastSTAInputFactsTest.cc
     ${ICTS_TEST}/data_manager/adapter/fast_sta/FastSTALogicPreparationTest.cc
     ${ICTS_TEST}/data_manager/adapter/fast_sta/FastSTAAudit19Test.cc
+    ${ICTS_TEST}/data_manager/adapter/fast_sta/FastSTAConcurrencyTest.cc
     ${ICTS_TEST}/data_manager/adapter/fast_sta/FastSTAMultiOutputClockCellTest.cc
     ${ICTS_TEST}/data_manager/adapter/fast_sta/FastSTADiagnosticTest.cc
   LIBS

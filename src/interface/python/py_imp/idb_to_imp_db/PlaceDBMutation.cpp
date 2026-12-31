@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "BufferMaster.h"
 #include "IdbCellMaster.h"
 #include "IdbDesign.h"
 #include "IdbInstance.h"
@@ -440,6 +441,7 @@ BufferSummary applyBufferActions(idm::DataManager* db, const std::vector<BufferA
   };
   std::vector<Candidate> candidates;
   candidates.reserve(actions.size());
+  BufferMasterResolver buffer_resolver(db->get_liberty_generation());
 
   for (std::size_t index = 0; index < actions.size(); ++index) {
     const auto& action = actions[index];
@@ -503,10 +505,18 @@ BufferSummary applyBufferActions(idm::DataManager* db, const std::vector<BufferA
     }
     std::string input_pin_name;
     std::string output_pin_name;
-    if (!buffer_signal_pin_names(master, false, &input_pin_name, &output_pin_name)) {
-      add_rejection(summary, i, "buffer master must have one signal input and output");
+    if (!buffer_signal_pin_names(master, true, &input_pin_name, &output_pin_name)) {
+      add_rejection(summary, i, "buffer master must have exactly one signal input and output");
       continue;
     }
+    const BufferMasterResult resolved_master = buffer_resolver.resolve(master);
+    if (const auto* err = std::get_if<BufferValidationError>(&resolved_master); err != nullptr) {
+      add_rejection(summary, i, err->reason);
+      continue;
+    }
+    const auto& resolved_pins = std::get<ResolvedBufferMaster>(resolved_master).pins;
+    input_pin_name = resolved_pins.input;
+    output_pin_name = resolved_pins.output;
 
     if (!action.x || !action.y) {
       add_rejection(summary, i, "buffer candidate coordinates must be finite integer DBU values");
@@ -558,9 +568,11 @@ BufferSummary applyBufferActions(idm::DataManager* db, const std::vector<BufferA
       if (auto* io_pins = net->get_io_pins(); io_pins != nullptr) {
         auto& vec = io_pins->get_pin_list();
         std::vector<idb::IdbPin*> kept;
+        std::unordered_set<idb::IdbPin*> seen;
         kept.reserve(vec.size());
+        seen.reserve(vec.size());
         for (auto* pin : vec) {
-          if (pin != nullptr && pin->get_net() == net) {
+          if (pin != nullptr && pin->get_net() == net && seen.insert(pin).second) {
             kept.push_back(pin);
           }
         }
@@ -571,10 +583,12 @@ BufferSummary applyBufferActions(idm::DataManager* db, const std::vector<BufferA
       if (auto* inst_pins = net->get_instance_pin_list(); inst_pins != nullptr) {
         auto& vec = inst_pins->get_pin_list();
         std::vector<idb::IdbPin*> kept;
+        std::unordered_set<idb::IdbPin*> seen;
         kept.reserve(vec.size());
+        seen.reserve(vec.size());
         kept_insts.reserve(vec.size());
         for (auto* pin : vec) {
-          if (pin != nullptr && pin->get_net() == net) {
+          if (pin != nullptr && pin->get_net() == net && seen.insert(pin).second) {
             kept.push_back(pin);
             if (auto* inst = pin->get_instance(); inst != nullptr) {
               kept_insts.push_back(inst);
@@ -647,9 +661,13 @@ BufferSummary applyBufferActions(idm::DataManager* db, const std::vector<BufferA
 
   auto attach_pin_fast = [](idb::IdbPin* pin, idb::IdbNet* net) {
     if (pin->is_io_pin()) {
-      net->get_io_pins()->get_pin_list().push_back(pin);
+      auto* io_pins = net->get_io_pins();
+      io_pins->get_pin_list().push_back(pin);
+      io_pins->invalidate_pin_ref_index();
     } else {
-      net->get_instance_pin_list()->get_pin_list().push_back(pin);
+      auto* inst_pins = net->get_instance_pin_list();
+      inst_pins->get_pin_list().push_back(pin);
+      inst_pins->invalidate_pin_ref_index();
     }
     pin->set_net(net);
     pin->set_net_name(net->get_net_name());
@@ -658,6 +676,9 @@ BufferSummary applyBufferActions(idm::DataManager* db, const std::vector<BufferA
   auto rollback = [&]() {
     bool rollback_ok = true;
     for (auto it = applied.rbegin(); it != applied.rend(); ++it) {
+      if (it->downstream_net != nullptr) {
+        design->disconnectAllPinsFromNet(it->downstream_net);
+      }
       if (it->input_pin != nullptr) {
         it->input_pin->remove_net();
       }
@@ -665,16 +686,12 @@ BufferSummary applyBufferActions(idm::DataManager* db, const std::vector<BufferA
         it->output_pin->remove_net();
       }
       if (it->source_net != nullptr) {
-        const std::string& src_name = it->source_net->get_net_name();
+        mark_dirty_net(it->source_net);
         for (auto* load : it->loads) {
           if (load != nullptr) {
-            load->set_net(it->source_net);
-            load->set_net_name(src_name);
+            attach_pin_fast(load, it->source_net);
           }
         }
-      }
-      if (it->downstream_net != nullptr) {
-        design->disconnectAllPinsFromNet(it->downstream_net);
       }
     }
     compact_dirty_nets();
@@ -820,6 +837,7 @@ BufferRemovalSummary applyBufferRemovals(idm::DataManager* db, const std::vector
   candidates.reserve(actions.size());
   std::unordered_set<std::string> seen_instances;
   const auto liberty_generation = db->get_liberty_generation();
+  BufferMasterResolver buffer_resolver(liberty_generation);
 
   for (std::size_t index = 0; index < actions.size(); ++index) {
     const auto& action = actions[index];
@@ -872,20 +890,14 @@ BufferRemovalSummary applyBufferRemovals(idm::DataManager* db, const std::vector
       add_rejection(summary, i, "buffer master must have exactly one signal input and output");
       continue;
     }
-    idb::LibCell* liberty_cell = nullptr;
-    if (liberty_generation != nullptr) {
-      for (const auto& library : liberty_generation->get_libraries()) {
-        auto* cell = library == nullptr ? nullptr : library->findCell(master->get_name().c_str());
-        if (cell != nullptr) {
-          liberty_cell = cell;
-        }
-      }
-    }
-    if (liberty_cell == nullptr || !liberty_cell->isBuffer() || liberty_cell->isSequentialCell()
-        || liberty_cell->isMacroCell()) {
-      add_rejection(summary, i, "buffer removal requires a noninverting Liberty buffer");
+    const BufferMasterResult resolved_master = buffer_resolver.resolve(master);
+    if (const auto* err = std::get_if<BufferValidationError>(&resolved_master); err != nullptr) {
+      add_rejection(summary, i, err->reason);
       continue;
     }
+    const auto& resolved_pins = std::get<ResolvedBufferMaster>(resolved_master).pins;
+    input_pin_name = resolved_pins.input;
+    output_pin_name = resolved_pins.output;
     auto* input_pin = instance->get_pin_by_term(input_pin_name);
     auto* output_pin = instance->get_pin_by_term(output_pin_name);
     if (input_pin == nullptr || output_pin == nullptr) {
@@ -914,18 +926,31 @@ BufferRemovalSummary applyBufferRemovals(idm::DataManager* db, const std::vector
       add_rejection(summary, i, "buffer output pin is not the downstream net driver");
       continue;
     }
-    int output_pin_count = 0;
+    int driver_pin_count = 0;
     for (auto* pin : output_net->get_instance_pin_list()->get_pin_list()) {
       if (pin == nullptr || pin->get_term() == nullptr) {
         continue;
       }
       const auto direction = pin->get_term()->get_direction();
       if (direction == idb::IdbConnectDirection::kOutput
-          || direction == idb::IdbConnectDirection::kOutputTriState) {
-        ++output_pin_count;
+          || direction == idb::IdbConnectDirection::kOutputTriState
+          || direction == idb::IdbConnectDirection::kInOut) {
+        ++driver_pin_count;
       }
     }
-    if (output_pin_count != 1) {
+    if (output_net->get_io_pins() != nullptr) {
+      for (auto* io_pin : output_net->get_io_pins()->get_pin_list()) {
+        if (io_pin == nullptr || io_pin->get_term() == nullptr) {
+          continue;
+        }
+        const auto direction = io_pin->get_term()->get_direction();
+        if (direction == idb::IdbConnectDirection::kInput
+            || direction == idb::IdbConnectDirection::kInOut) {
+          ++driver_pin_count;
+        }
+      }
+    }
+    if (driver_pin_count != 1) {
       add_rejection(summary, i, "buffer output net must have exactly one driver pin");
       continue;
     }

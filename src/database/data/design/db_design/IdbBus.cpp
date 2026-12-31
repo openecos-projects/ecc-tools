@@ -23,6 +23,7 @@
  */
 #include "IdbBus.h"
 
+#include <algorithm>
 #include <limits>
 
 #include <cctype>
@@ -32,6 +33,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "IdbInstance.h"
 #include "IdbNet.h"
 
 #include "utility/logger/Logger.hpp"
@@ -89,6 +91,60 @@ std::optional<std::reference_wrapper<IdbBus>> IdbBusList::findBus(const std::str
   return _bus_arr[it->second];
 }
 
+void IdbBusList::indexBusRef(size_t arr_index, IdbPin* pin)
+{
+  if (pin == nullptr) {
+    return;
+  }
+  auto& indices = _pin_to_buses[pin];
+  if (std::find(indices.begin(), indices.end(), arr_index) == indices.end()) {
+    indices.push_back(arr_index);
+  }
+}
+
+void IdbBusList::indexBusRef(size_t arr_index, IdbNet* net)
+{
+  if (net == nullptr) {
+    return;
+  }
+  auto& indices = _net_to_buses[net];
+  if (std::find(indices.begin(), indices.end(), arr_index) == indices.end()) {
+    indices.push_back(arr_index);
+  }
+}
+
+void IdbBusList::unindexBusRef(size_t arr_index, IdbPin* pin)
+{
+  if (pin == nullptr) {
+    return;
+  }
+  auto it = _pin_to_buses.find(pin);
+  if (it == _pin_to_buses.end()) {
+    return;
+  }
+  auto& indices = it->second;
+  indices.erase(std::remove(indices.begin(), indices.end(), arr_index), indices.end());
+  if (indices.empty()) {
+    _pin_to_buses.erase(it);
+  }
+}
+
+void IdbBusList::unindexBusRef(size_t arr_index, IdbNet* net)
+{
+  if (net == nullptr) {
+    return;
+  }
+  auto it = _net_to_buses.find(net);
+  if (it == _net_to_buses.end()) {
+    return;
+  }
+  auto& indices = it->second;
+  indices.erase(std::remove(indices.begin(), indices.end(), arr_index), indices.end());
+  if (indices.empty()) {
+    _net_to_buses.erase(it);
+  }
+}
+
 void IdbBusList::addBusObject(IdbBus&& idb_bus_object)
 {
   auto it = _bus_map.find(idb_bus_object.get_name());
@@ -96,6 +152,12 @@ void IdbBusList::addBusObject(IdbBus&& idb_bus_object)
     size_t index = _bus_arr.size();
     _bus_map[idb_bus_object.get_name()] = index;
     _bus_arr.emplace_back(std::move(idb_bus_object));
+    for (auto* pin : _bus_arr[index].getPins()) {
+      indexBusRef(index, pin);
+    }
+    for (auto* net : _bus_arr[index].getNets()) {
+      indexBusRef(index, net);
+    }
   } else {
     _bus_arr[it->second].updateRange(idb_bus_object);
   }
@@ -221,11 +283,128 @@ void IdbBusList::addOrUpdate(const std::string& name, unsigned index, const std:
     size_t arr_index = _bus_arr.size();
     _bus_arr.emplace_back(std::move(bus));
     _bus_map[name] = arr_index;
+    for (auto* pin : _bus_arr[arr_index].getPins()) {
+      indexBusRef(arr_index, pin);
+    }
+    for (auto* net : _bus_arr[arr_index].getNets()) {
+      indexBusRef(arr_index, net);
+    }
   } else {
     size_t arr_index = it->second;
-    _bus_arr[arr_index].updateRange(index);
-    setter(_bus_arr[arr_index]);
+    IdbBus& bus = _bus_arr[arr_index];
+    IdbPin* prev_pin = bus.getPin(index);
+    IdbNet* prev_net = bus.getNet(index);
+    bus.updateRange(index);
+    setter(bus);
+    IdbPin* curr_pin = bus.getPin(index);
+    IdbNet* curr_net = bus.getNet(index);
+    if (prev_pin != curr_pin) {
+      if (prev_pin != nullptr && std::find(bus.getPins().begin(), bus.getPins().end(), prev_pin) == bus.getPins().end()) {
+        unindexBusRef(arr_index, prev_pin);
+      }
+      indexBusRef(arr_index, curr_pin);
+    }
+    if (prev_net != curr_net) {
+      if (prev_net != nullptr && std::find(bus.getNets().begin(), bus.getNets().end(), prev_net) == bus.getNets().end()) {
+        unindexBusRef(arr_index, prev_net);
+      }
+      indexBusRef(arr_index, curr_net);
+    }
   }
+}
+
+void IdbBusList::removePinRef(IdbPin* pin, const IdbBusBitChars* bus_bit_chars)
+{
+  if (pin == nullptr || _bus_arr.empty()) {
+    return;
+  }
+  auto it = _pin_to_buses.find(pin);
+  if (it != _pin_to_buses.end()) {
+    const std::vector<size_t> bus_indices = std::move(it->second);
+    _pin_to_buses.erase(it);
+    for (size_t arr_index : bus_indices) {
+      if (arr_index < _bus_arr.size()) {
+        _bus_arr[arr_index].removePin(pin);
+      }
+    }
+    return;
+  }
+  if (bus_bit_chars != nullptr) {
+    if (auto info = IdbBus::parseBusName(pin->get_pin_name(), *bus_bit_chars)) {
+      std::string key = info->first;
+      if (auto* inst = pin->get_instance(); inst != nullptr && !inst->get_name().empty()) {
+        key.insert(0, inst->get_name() + "/");
+      }
+      if (auto bus_it = _bus_map.find(key); bus_it != _bus_map.end() && bus_it->second < _bus_arr.size()) {
+        _bus_arr[bus_it->second].removePin(pin);
+      }
+    }
+  }
+}
+
+void IdbBusList::removeNetRef(IdbNet* net, const IdbBusBitChars* bus_bit_chars)
+{
+  if (net == nullptr || _bus_arr.empty()) {
+    return;
+  }
+  auto it = _net_to_buses.find(net);
+  if (it != _net_to_buses.end()) {
+    const std::vector<size_t> bus_indices = std::move(it->second);
+    _net_to_buses.erase(it);
+    for (size_t arr_index : bus_indices) {
+      if (arr_index < _bus_arr.size()) {
+        _bus_arr[arr_index].removeNet(net);
+      }
+    }
+    return;
+  }
+  if (bus_bit_chars != nullptr) {
+    if (auto info = IdbBus::parseBusName(net->get_net_name(), *bus_bit_chars)) {
+      if (auto bus_it = _bus_map.find(info->first); bus_it != _bus_map.end() && bus_it->second < _bus_arr.size()) {
+        _bus_arr[bus_it->second].removeNet(net);
+      }
+    }
+  }
+}
+
+bool IdbBus::removePin(IdbPin* pin)
+{
+  if (pin == nullptr) {
+    return false;
+  }
+  bool removed = false;
+  for (auto*& slot : _pins) {
+    if (slot == pin) {
+      slot = nullptr;
+      removed = true;
+    }
+  }
+  if (removed) {
+    while (!_pins.empty() && _pins.back() == nullptr) {
+      _pins.pop_back();
+    }
+  }
+  return removed;
+}
+
+bool IdbBus::removeNet(IdbNet* net)
+{
+  if (net == nullptr) {
+    return false;
+  }
+  bool removed = false;
+  for (auto*& slot : _nets) {
+    if (slot == net) {
+      slot = nullptr;
+      removed = true;
+    }
+  }
+  if (removed) {
+    while (!_nets.empty() && _nets.back() == nullptr) {
+      _nets.pop_back();
+    }
+  }
+  return removed;
 }
 
 void IdbBus::addPin(IdbPin* pin, unsigned index)

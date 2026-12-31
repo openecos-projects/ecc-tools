@@ -30,6 +30,12 @@ TrialTimingResult TimingView::TrialScope::evaluateTrialDetailed(TrialAccuracy ac
   return timing_.evaluateTrialScopeDetailed(scope_id_, accuracy);
 }
 
+void TimingView::TrialScope::commit() {
+  if (scope_id_ != 0) {
+    timing_.commitTrialScope(scope_id_);
+  }
+}
+
 // ============================================================================
 // TimingView Facade
 // ============================================================================
@@ -137,6 +143,10 @@ TimingMetrics TimingView::evaluateTrialScope(uint64_t scope_id) {
 TrialTimingResult TimingView::evaluateTrialScopeDetailed(uint64_t scope_id,
                                                          TrialAccuracy accuracy) {
   return backend_ ? backend_->evaluateTrialScopeDetailed(scope_id, accuracy) : TrialTimingResult{};
+}
+
+void TimingView::commitTrialScope(uint64_t scope_id) {
+  if (backend_) backend_->commitTrialScope(scope_id);
 }
 
 void TimingView::endTrialScope(uint64_t scope_id) {

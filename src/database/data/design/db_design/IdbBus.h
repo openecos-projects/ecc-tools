@@ -26,6 +26,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 #include "IdbBusBitChars.h"
@@ -77,6 +78,8 @@ class IdbBus
   void addPin(IdbPin* pin, unsigned index);
   void addNet(IdbNet* net);
   void addNet(IdbNet* net, unsigned index);
+  bool removePin(IdbPin* pin);
+  bool removeNet(IdbNet* net);
 
   [[nodiscard]] const std::vector<IdbPin*>& getPins() const { return _pins; }
   IdbPin* getPin(unsigned index)
@@ -136,12 +139,21 @@ class IdbBusList
    * or updated. For example:  [](IdbBus& bus){ bus.set_type(kBusNet);}
    */
   void addOrUpdate(const std::string& name, unsigned index, const std::function<void(IdbBus&)>& setter);
+  void removePinRef(IdbPin* pin, const IdbBusBitChars* bus_bit_chars = nullptr);
+  void removeNetRef(IdbNet* net, const IdbBusBitChars* bus_bit_chars = nullptr);
 
   // get all buses as a const vector of IdbBus
   const std::vector<IdbBus>& get_bus_list() { return _bus_arr; }
 
  private:
+  void indexBusRef(size_t arr_index, IdbPin* pin);
+  void indexBusRef(size_t arr_index, IdbNet* net);
+  void unindexBusRef(size_t arr_index, IdbPin* pin);
+  void unindexBusRef(size_t arr_index, IdbNet* net);
+
   std::map<std::string, size_t> _bus_map;
   std::vector<IdbBus> _bus_arr;
+  std::unordered_map<IdbPin*, std::vector<size_t>> _pin_to_buses;
+  std::unordered_map<IdbNet*, std::vector<size_t>> _net_to_buses;
 };
 }  // namespace idb

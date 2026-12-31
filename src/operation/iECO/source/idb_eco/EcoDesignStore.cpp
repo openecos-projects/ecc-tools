@@ -30,6 +30,10 @@ void DesignView::Impl::clearAll() {
   alive_net_count = 0;
   tx_stack.clear();
   in_rollback = false;
+  committed_tx_count = 0;
+  rolled_back_tx_count = 0;
+  last_committed_tx_id = 0;
+  last_rolled_back_tx_id = 0;
   topo_inst_log.clear();
   topo_net_log.clear();
   ++topo_mutation_seq;
@@ -381,8 +385,14 @@ std::vector<PinId> DesignView::netPins(NetId net) const {
 
 PinId DesignView::netDriverPin(NetId net) const {
   if (!impl_->isValidNet(net)) return kInvalidId;
+  const auto& nr = impl_->nets[net];
+  if (nr.driver_cache_valid) {
+    if (nr.cached_driver == kInvalidId || impl_->isValidPin(nr.cached_driver)) {
+      return nr.cached_driver;
+    }
+  }
   PinId io_driver = kInvalidId;
-  for (PinId pid : impl_->nets[net].pins) {
+  for (PinId pid : nr.pins) {
     if (!impl_->isValidPin(pid)) continue;
     const auto& p = impl_->pins[pid];
     if (!p.is_io && p.dir == PinDir::kOutput) {

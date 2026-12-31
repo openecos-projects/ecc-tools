@@ -256,6 +256,36 @@ struct SdcElectricalLimit
   auto operator==(const SdcElectricalLimit&) const -> bool = default;
 };
 
+enum class SdcDerateDelayKind : std::uint8_t
+{
+  kCell,
+  kNet,
+  kCheck,
+};
+
+enum class SdcDerateObjectKind : std::uint8_t
+{
+  kDesign,
+  kHierarchy,
+  kLibCell,
+  kCell,
+  kNet,
+};
+
+struct SdcTimingDerate
+{
+  bool early = false;
+  bool clock_path = false;
+  SdcTransition transition = SdcTransition::kBoth;
+  SdcDerateDelayKind delay_kind = SdcDerateDelayKind::kCell;
+  SdcDerateObjectKind object_kind = SdcDerateObjectKind::kDesign;
+  std::string object_name;
+  double factor = 1.0;
+  bool increment = false;
+
+  auto operator==(const SdcTimingDerate&) const -> bool = default;
+};
+
 enum class SdcConstraintStatusCode
 {
   kOk,
@@ -293,6 +323,7 @@ struct SdcClockData
   std::vector<SdcPinUncertainty> pin_uncertainties;
   std::vector<SdcObjectRef> propagated_clocks;
   std::vector<SdcElectricalLimit> electrical_limits;
+  std::vector<SdcTimingDerate> timing_derates;
   // Issues that make the clock model iCTS consumes unusable. These alone decide `status`.
   SdcConstraintStatusCode status = SdcConstraintStatusCode::kOk;
   std::vector<SdcConstraintIssue> issues;

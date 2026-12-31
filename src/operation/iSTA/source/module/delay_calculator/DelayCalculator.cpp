@@ -17,7 +17,9 @@
 #include "DelayCalculator.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -25,6 +27,9 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <vector>
+#include <omp.h>
 
 #include "DataManager.hpp"
 
@@ -215,9 +220,70 @@ void DelayCalculator::reportWork(const char* phase)
 
 void DelayCalculator::completeCellArcDelays(Graph& graph)
 {
-  for (auto& arc : graph.arcs()) {
-    if (arc.get_type() == ArcType::kCell)
-      completeCellArcDelay(graph, arc);
+  // Group unevaluated conditional cell arcs by driver output pin so each net's
+  // RC/Arnoldi/DMP caches are built once per driver and independent drivers
+  // execute in parallel across shards.
+  const auto& strings = _database.strings();
+  struct DriverGroup
+  {
+    std::string driver_pin;
+    std::vector<std::size_t> arc_indices;
+  };
+  std::unordered_map<std::string, std::size_t> group_index;
+  std::vector<DriverGroup> groups;
+  for (std::size_t idx = 0; idx < graph.arcs().size(); ++idx) {
+    auto& arc = graph.arcs()[idx];
+    if (arc.get_type() != ArcType::kCell)
+      continue;
+    auto* family = _selection.cellArc(arc);
+    if (!family)
+      continue;
+    bool has_missing = false;
+    for (auto& variant : family->get_timing_arc_list()) {
+      if (!variant.get_sdf_cond().empty() && !arc.get_timing_arc_delay_map().contains(variant.get_arc_idx())) {
+        has_missing = true;
+        break;
+      }
+    }
+    if (!has_missing)
+      continue;
+    const std::string& driver_pin = arc.get_sink_pin(strings);
+    auto [it, inserted] = group_index.try_emplace(driver_pin, groups.size());
+    if (inserted)
+      groups.push_back(DriverGroup{driver_pin, {}});
+    groups[it->second].arc_indices.push_back(idx);
+  }
+
+  const auto process_group = [&](const DriverGroup& group) {
+    withDriver(group.driver_pin, [&](DelayCalculator& workspace) {
+      for (const std::size_t arc_idx : group.arc_indices)
+        workspace.completeCellArcDelay(graph, graph.arcs()[arc_idx]);
+    });
+  };
+
+  const int workers = !_shards.empty() && !omp_in_parallel()
+                          ? std::min({std::max(1, _thread_number), static_cast<int>(groups.size()), omp_get_thread_limit()})
+                          : 1;
+  if (workers >= 2) {
+    std::vector<std::exception_ptr> errors(static_cast<std::size_t>(workers));
+    std::atomic<bool> failed{false};
+#pragma omp parallel for num_threads(workers) schedule(dynamic, 4)
+    for (std::size_t g = 0; g < groups.size(); ++g) {
+      if (failed.load(std::memory_order_relaxed))
+        continue;
+      try {
+        process_group(groups[g]);
+      } catch (...) {
+        errors[static_cast<std::size_t>(omp_get_thread_num())] = std::current_exception();
+        failed.store(true, std::memory_order_relaxed);
+      }
+    }
+    for (const auto& error : errors)
+      if (error)
+        std::rethrow_exception(error);
+  } else {
+    for (const auto& group : groups)
+      process_group(group);
   }
   reportWork("sdf");
 }
@@ -269,10 +335,6 @@ void DelayCalculator::completeCellArcDelay(Graph& graph, Arc& arc)
       }
     }
   }
-  _arnoldi.clear();
-  _dmp.clear();
-  _models.clear();
-  _rc.clear();
 }
 
 double DelayCalculator::calcArcSlew(Arc& arc, AnalysisType analysis_type, TransType input_trans_type, TransType output_trans_type, double input_slew)

@@ -3966,6 +3966,1456 @@ set_output_delay 20.0 -clock SYS [get_ports {dout spi_mosi}]
         gc_sess.flushAllAndDetach();
         std::cout << "[GENCLK] All 10 generated-clock P0/P1/P2 regressions PASSED!\n";
       }
+
+      // ------------------------------------------------------------------
+      // Test 12 (IECO-12): Incremental DRV set maintenance on >= 34-pin HFN nets
+      // ------------------------------------------------------------------
+      {
+        const fs::path hfn_dir = work_dir / "hfn_drv_parity";
+        fs::create_directories(hfn_dir);
+        const fs::path hfn_lef = hfn_dir / "hfn.lef";
+        const fs::path hfn_lib = hfn_dir / "hfn.lib";
+        const fs::path hfn_sdc = hfn_dir / "hfn.sdc";
+        const fs::path hfn_def = hfn_dir / "hfn.def";
+
+        writeText(hfn_lef, R"LEF(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+SITE CoreSite CLASS CORE ; SIZE 0.200 BY 2.000 ; END CoreSite
+LAYER M1 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.400 ; WIDTH 0.200 ; END M1
+MACRO BUFX1
+  CLASS CORE ; ORIGIN 0 0 ; SIZE 0.400 BY 2.000 ; SYMMETRY X Y ; SITE CoreSite ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.05 0.5 0.15 1.5 ; END END A
+  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.25 0.5 0.35 1.5 ; END END Y
+END BUFX1
+MACRO BUFX2
+  CLASS CORE ; ORIGIN 0 0 ; SIZE 0.800 BY 2.000 ; SYMMETRY X Y ; SITE CoreSite ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.05 0.5 0.15 1.5 ; END END A
+  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.65 0.5 0.75 1.5 ; END END Y
+END BUFX2
+MACRO BUFX1_VT
+  CLASS CORE ; ORIGIN 0 0 ; SIZE 0.400 BY 2.000 ; SYMMETRY X Y ; SITE CoreSite ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.05 0.5 0.15 1.5 ; END END A
+  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.25 0.5 0.35 1.5 ; END END Y
+END BUFX1_VT
+MACRO DFFX1
+  CLASS CORE ; ORIGIN 0 0 ; SIZE 1.200 BY 2.000 ; SYMMETRY X Y ; SITE CoreSite ;
+  PIN CK DIRECTION INPUT ; USE CLOCK ; PORT LAYER M1 ; RECT 0.1 0.5 0.2 1.5 ; END END CK
+  PIN D DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.3 0.5 0.4 1.5 ; END END D
+  PIN Q DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.9 0.5 1.0 1.5 ; END END Q
+END DFFX1
+END LIBRARY
+)LEF");
+
+        writeText(hfn_lib, R"LIB(library(hfn_drv_lib) {
+  delay_model : table_lookup ;
+  time_unit : "1ps" ;
+  voltage_unit : "1V" ;
+  current_unit : "1mA" ;
+  capacitive_load_unit(1, pf) ;
+  pulling_resistance_unit : "1kohm" ;
+  nom_process : 1.0 ;
+  nom_temperature : 25.0 ;
+  nom_voltage : 1.0 ;
+  default_max_transition : 100.0 ;
+  slew_lower_threshold_pct_rise : 20 ;
+  slew_upper_threshold_pct_rise : 80 ;
+  slew_lower_threshold_pct_fall : 20 ;
+  slew_upper_threshold_pct_fall : 80 ;
+  input_threshold_pct_rise : 50 ;
+  input_threshold_pct_fall : 50 ;
+  output_threshold_pct_rise : 50 ;
+  output_threshold_pct_fall : 50 ;
+  lu_table_template(t2x2) {
+    variable_1 : input_net_transition ;
+    variable_2 : total_output_net_capacitance ;
+    index_1 ("10.0, 200.0") ;
+    index_2 ("0.01, 0.50") ;
+  }
+  lu_table_template(c2x2) {
+    variable_1 : constrained_pin_transition ;
+    variable_2 : related_pin_transition ;
+    index_1 ("10.0, 200.0") ;
+    index_2 ("10.0, 200.0") ;
+  }
+  cell(BUFX1) {
+    area : 1.0 ;
+    pin(A) { direction : input ; capacitance : 0.005 ; max_transition : 90.0 ; }
+    pin(Y) {
+      direction : output ;
+      function : "A" ;
+      max_capacitance : 0.150 ;
+      max_fanout : 40.0 ;
+      timing() {
+        related_pin : "A" ;
+        timing_sense : positive_unate ;
+        cell_rise(t2x2) { values("20.0, 140.0", "55.0, 200.0") ; }
+        cell_fall(t2x2) { values("20.0, 140.0", "55.0, 200.0") ; }
+        rise_transition(t2x2) { values("15.0, 220.0", "50.0, 280.0") ; }
+        fall_transition(t2x2) { values("15.0, 220.0", "50.0, 280.0") ; }
+      }
+    }
+  }
+  cell(BUFX1_VT) {
+    area : 1.0 ;
+    pin(A) { direction : input ; capacitance : 0.005 ; max_transition : 90.0 ; }
+    pin(Y) {
+      direction : output ;
+      function : "A" ;
+      max_capacitance : 0.200 ;
+      max_fanout : 40.0 ;
+      timing() {
+        related_pin : "A" ;
+        timing_sense : positive_unate ;
+        cell_rise(t2x2) { values("16.0, 110.0", "45.0, 160.0") ; }
+        cell_fall(t2x2) { values("16.0, 110.0", "45.0, 160.0") ; }
+        rise_transition(t2x2) { values("12.0, 180.0", "40.0, 230.0") ; }
+        fall_transition(t2x2) { values("12.0, 180.0", "40.0, 230.0") ; }
+      }
+    }
+  }
+  cell(BUFX2) {
+    area : 2.0 ;
+    pin(A) { direction : input ; capacitance : 0.012 ; max_transition : 90.0 ; }
+    pin(Y) {
+      direction : output ;
+      function : "A" ;
+      max_capacitance : 0.600 ;
+      max_fanout : 64.0 ;
+      timing() {
+        related_pin : "A" ;
+        timing_sense : positive_unate ;
+        cell_rise(t2x2) { values("10.0, 35.0", "22.0, 60.0") ; }
+        cell_fall(t2x2) { values("10.0, 35.0", "22.0, 60.0") ; }
+        rise_transition(t2x2) { values("8.0, 45.0", "16.0, 75.0") ; }
+        fall_transition(t2x2) { values("8.0, 45.0", "16.0, 75.0") ; }
+      }
+    }
+  }
+  cell(DFFX1) {
+    area : 4.0 ;
+    ff(IQ, IQN) { clocked_on : "CK" ; next_state : "D" ; }
+    pin(CK) { direction : input ; clock : true ; capacitance : 0.005 ; }
+    pin(D) {
+      direction : input ;
+      capacitance : 0.003 ;
+      max_transition : 90.0 ;
+      timing() {
+        related_pin : "CK" ;
+        timing_type : setup_rising ;
+        rise_constraint(c2x2) { values("10.0, 12.0", "12.0, 15.0") ; }
+        fall_constraint(c2x2) { values("10.0, 12.0", "12.0, 15.0") ; }
+      }
+      timing() {
+        related_pin : "CK" ;
+        timing_type : hold_rising ;
+        rise_constraint(c2x2) { values("5.0, 5.0", "5.0, 5.0") ; }
+        fall_constraint(c2x2) { values("5.0, 5.0", "5.0, 5.0") ; }
+      }
+    }
+    pin(Q) {
+      direction : output ;
+      function : "IQ" ;
+      max_capacitance : 0.500 ;
+      timing() {
+        related_pin : "CK" ;
+        timing_type : rising_edge ;
+        cell_rise(t2x2) { values("25.0, 50.0", "35.0, 70.0") ; }
+        cell_fall(t2x2) { values("25.0, 50.0", "35.0, 70.0") ; }
+        rise_transition(t2x2) { values("12.0, 35.0", "18.0, 45.0") ; }
+        fall_transition(t2x2) { values("12.0, 35.0", "18.0, 45.0") ; }
+      }
+    }
+  }
+}
+)LIB");
+
+        writeText(hfn_sdc, R"SDC(
+create_clock -name clk -period 1000.0 [get_ports clk]
+set_input_delay -clock clk 10.0 [get_ports din]
+set_output_delay -clock clk 10.0 [get_ports dout]
+)SDC");
+
+        // Build 48-fanout (49-pin, >= 34 pins) HFN net driving 48 2-stage comb chains +
+        // 6000 unrelated background cells so full rebuildDrvViolSets() scans ~12,000+ pins/nets
+        // while incremental update touches only the affected HFN & downstream cone.
+        constexpr int kHfnFanout = 48;
+        constexpr int kBgCells = 6000;
+        const int total_comps = 2 + kHfnFanout * 3 + kBgCells + 2;
+        const int total_nets = 3 + kHfnFanout * 3 + kBgCells + 1;
+        std::ostringstream def_ss;
+        def_ss << "VERSION 5.8 ;\nDIVIDERCHAR \"/\" ;\nBUSBITCHARS \"[]\" ;\n"
+               << "DESIGN hfn_drv_top ;\nUNITS DISTANCE MICRONS 1000 ;\n"
+               << "DIEAREA ( 0 0 ) ( 200000 100000 ) ;\n";
+        for (int r = 0; r < 40; ++r) {
+          def_ss << "ROW r" << r << " CoreSite 0 " << (r * 2000) << " N DO 800 BY 1 STEP 200 0 ;\n";
+        }
+        def_ss << "COMPONENTS " << total_comps << " ;\n";
+        def_ss << "  - u_launch DFFX1 + PLACED ( 0 0 ) N ;\n";
+        def_ss << "  - u_hfn_drv BUFX2 + PLACED ( 2000 0 ) N ;\n";
+        for (int i = 0; i < kHfnFanout; ++i) {
+          def_ss << "  - u_hfn_s" << i << " BUFX1 + PLACED ( " << (4000 + i * 1000) << " 2000 ) N ;\n";
+          def_ss << "  - u_hfn_d" << i << " BUFX1 + PLACED ( " << (4000 + i * 1000) << " 4000 ) N ;\n";
+          def_ss << "  - u_hfn_ff" << i << " DFFX1 + PLACED ( " << (4000 + i * 1000) << " 6000 ) N ;\n";
+        }
+        def_ss << "  - u_bg_src DFFX1 + PLACED ( 0 10000 ) N ;\n";
+        for (int i = 0; i < kBgCells; ++i) {
+          const int row = 10 + (i / 60);
+          const int x = 2000 + (i % 60) * 1200;
+          def_ss << "  - u_bg_" << i << " BUFX1 + PLACED ( " << x << " " << (row * 2000) << " ) N ;\n";
+        }
+        def_ss << "  - u_bg_cap DFFX1 + PLACED ( 80000 70000 ) N ;\n";
+        def_ss << "END COMPONENTS\n";
+        def_ss << "PINS 3 ;\n"
+               << "  - clk + NET clk + DIRECTION INPUT + USE CLOCK + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 0 ) N ;\n"
+               << "  - din + NET din + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 2000 ) N ;\n"
+               << "  - dout + NET dout + DIRECTION OUTPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 90000 70000 ) N ;\n"
+               << "END PINS\n";
+        def_ss << "NETS " << total_nets << " ;\n";
+        def_ss << "  - clk ( PIN clk ) ( u_launch CK ) ( u_bg_src CK ) ( u_bg_cap CK )";
+        for (int i = 0; i < kHfnFanout; ++i) def_ss << " ( u_hfn_ff" << i << " CK )";
+        def_ss << " + USE CLOCK ;\n";
+        def_ss << "  - din ( PIN din ) ( u_launch D ) ( u_bg_src D ) + USE SIGNAL ;\n";
+        def_ss << "  - n_launch ( u_launch Q ) ( u_hfn_drv A ) + USE SIGNAL ;\n";
+        def_ss << "  - n_hfn ( u_hfn_drv Y )";
+        for (int i = 0; i < kHfnFanout; ++i) def_ss << " ( u_hfn_s" << i << " A )";
+        def_ss << " + USE SIGNAL ;\n";
+        for (int i = 0; i < kHfnFanout; ++i) {
+          def_ss << "  - n_s" << i << " ( u_hfn_s" << i << " Y ) ( u_hfn_d" << i << " A ) + USE SIGNAL ;\n";
+          def_ss << "  - n_d" << i << " ( u_hfn_d" << i << " Y ) ( u_hfn_ff" << i << " D ) + USE SIGNAL ;\n";
+          def_ss << "  - n_q" << i << " ( u_hfn_ff" << i << " Q ) + USE SIGNAL ;\n";
+        }
+        def_ss << "  - n_bg_0 ( u_bg_src Q ) ( u_bg_0 A ) + USE SIGNAL ;\n";
+        for (int i = 0; i + 1 < kBgCells; ++i) {
+          def_ss << "  - n_bg_" << (i + 1) << " ( u_bg_" << i << " Y ) ( u_bg_" << (i + 1) << " A ) + USE SIGNAL ;\n";
+        }
+        def_ss << "  - n_bg_end ( u_bg_" << (kBgCells - 1) << " Y ) ( u_bg_cap D ) + USE SIGNAL ;\n";
+        def_ss << "  - dout ( u_bg_cap Q ) ( PIN dout ) + USE SIGNAL ;\n";
+        def_ss << "END NETS\nEND DESIGN\n";
+        writeText(hfn_def, def_ss.str());
+
+        idb::IdbBuilder hfn_builder;
+        std::vector<std::string> hfn_lefs{hfn_lef.string()};
+        hfn_builder.buildLef(hfn_lefs);
+        hfn_builder.buildDef(hfn_def.string());
+        check(dv.attach(hfn_builder.get_def_service()->get_design(),
+                        hfn_builder.get_def_service()->get_layout()),
+              "hfn_drv_parity attach design failed");
+        ieco::OpenStaAttachConfig hfn_cfg;
+        hfn_cfg.max_lib_paths = {hfn_lib.string()};
+        hfn_cfg.sdc_path = hfn_sdc.string();
+        check(tv.attachFromOpenSta(hfn_cfg), "hfn_drv_parity attachFromOpenSta failed");
+        tv.updateIncremental();
+
+        const ieco::InstId hfn_drv = dv.findInst("u_hfn_drv");
+        const ieco::InstId hfn_s0 = dv.findInst("u_hfn_s0");
+        const ieco::MasterId mb1 = dv.findMaster("BUFX1");
+        const ieco::MasterId mb1_vt = dv.findMaster("BUFX1_VT");
+        const ieco::MasterId mb2 = dv.findMaster("BUFX2");
+
+        auto checkDrvParity = [&](const char* label) -> ieco::TimingMetrics {
+          tv.updateIncremental();
+          const auto inc_det = tv.globalMetricsDetailed();
+          check(inc_det.complete_drv, std::string(label) + ": complete_drv must stay true");
+          const auto inc_m = inc_det.metrics;
+          tv.rebuildAllDrvSets();
+          const auto full_m = tv.globalMetrics();
+          check(inc_m.slew_violations == full_m.slew_violations &&
+                    inc_m.cap_violations == full_m.cap_violations &&
+                    inc_m.fanout_violations == full_m.fanout_violations,
+                std::string(label) + ": DRV parity mismatch inc=(" +
+                    std::to_string(inc_m.slew_violations) + "," +
+                    std::to_string(inc_m.cap_violations) + "," +
+                    std::to_string(inc_m.fanout_violations) + ") vs full=(" +
+                    std::to_string(full_m.slew_violations) + "," +
+                    std::to_string(full_m.cap_violations) + "," +
+                    std::to_string(full_m.fanout_violations) + ")");
+          return inc_m;
+        };
+
+        // 12a. Baseline (BUFX2 driving 48*0.005pF = 0.24pF): 0 DRV violations.
+        const auto m_clean = checkDrvParity("hfn baseline clean");
+        check(m_clean.slew_violations == 0 && m_clean.cap_violations == 0 &&
+                  m_clean.fanout_violations == 0,
+              "hfn baseline expected 0 DRVs");
+
+        // 12b. Downsize HFN driver BUFX2 -> BUFX1 on 49-pin net: adds cap, fanout, and slew DRVs
+        //      (including downstream slew violations on u_hfn_s*!). Must match full rebuild exactly.
+        check(dv.replaceMaster(hfn_drv, mb1), "hfn downsize BUFX1 failed");
+        const auto m_viol = checkDrvParity("hfn downsize adds violations");
+        check(m_viol.cap_violations >= 1 && m_viol.fanout_violations >= 1 &&
+                  m_viol.slew_violations >= kHfnFanout,
+              "hfn downsize must produce cap + fanout + >=48 slew violations");
+
+        // 12c. Same-cap VT swap on HFN sink u_hfn_s0 (BUFX1 -> BUFX1_VT) + cap-changing resize
+        //      (BUFX1_VT -> BUFX2 -> BUFX1) on the 49-pin net: parity preserved both ways!
+        check(dv.replaceMaster(hfn_s0, mb1_vt), "hfn sink same-cap VT swap failed");
+        checkDrvParity("hfn sink same-cap VT swap");
+        check(dv.replaceMaster(hfn_s0, mb2), "hfn sink upsize failed");
+        checkDrvParity("hfn sink cap-changing upsize");
+        check(dv.replaceMaster(hfn_s0, mb1), "hfn sink restore failed");
+        checkDrvParity("hfn sink restore");
+
+        // 12d. TrialScope kFullIncremental eval + rollback on the 49-pin net must restore exact DRVs.
+        {
+          ieco::EcoTransaction tx(dv);
+          ieco::TimingView::TrialScope scope(tv, std::span<const ieco::InstId>(&hfn_drv, 1));
+          check(dv.replaceMaster(hfn_drv, mb2), "hfn trial upsize failed");
+          const auto tr = scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
+          check(tr.complete_drv && tr.metrics.slew_violations == 0 &&
+                    tr.metrics.cap_violations == 0 && tr.metrics.fanout_violations == 0,
+                "hfn TrialScope kFullIncremental must clear all DRVs accurately");
+          tx.rollback();
+        }
+        const auto m_after_rb = checkDrvParity("hfn after TrialScope rollback");
+        check(m_after_rb.slew_violations == m_viol.slew_violations &&
+                  m_after_rb.cap_violations == m_viol.cap_violations &&
+                  m_after_rb.fanout_violations == m_viol.fanout_violations,
+              "hfn TrialScope rollback must restore exact pre-trial DRV counts");
+
+        // 12e. Upsize HFN driver BUFX1 -> BUFX2: clears all cap, fanout, and slew violations!
+        check(dv.replaceMaster(hfn_drv, mb2), "hfn upsize BUFX2 failed");
+        const auto m_cleared = checkDrvParity("hfn upsize clears violations");
+        check(m_cleared.slew_violations == 0 && m_cleared.cap_violations == 0 &&
+                  m_cleared.fanout_violations == 0,
+              "hfn upsize must clear all DRVs");
+
+        // 12f. Micro-benchmark (apples-to-apples): 30x HFN sink edits with incremental DRV
+        //      maintenance vs pre-IECO-12 full rebuildDrvViolSets() on every edit.
+        constexpr int kBenchIters = 30;
+        const auto t_inc0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < kBenchIters; ++it) {
+          check(dv.replaceMaster(hfn_s0, (it % 2 == 0) ? mb2 : mb1), "bench replaceMaster failed");
+          tv.updateIncremental();
+          (void)tv.globalMetrics();
+        }
+        const double inc_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_inc0)
+                .count();
+        const auto t_full0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < kBenchIters; ++it) {
+          check(dv.replaceMaster(hfn_s0, (it % 2 == 0) ? mb2 : mb1), "bench full replaceMaster failed");
+          tv.updateIncremental();
+          tv.rebuildAllDrvSets();
+          (void)tv.globalMetrics();
+        }
+        const double full_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_full0)
+                .count();
+        const auto t_vt_inc0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < kBenchIters; ++it) {
+          check(dv.replaceMaster(hfn_s0, (it % 2 == 0) ? mb1_vt : mb1), "bench vt replaceMaster failed");
+          tv.updateIncremental();
+          (void)tv.globalMetrics();
+        }
+        const double vt_inc_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_vt_inc0)
+                .count();
+        const auto t_vt_full0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < kBenchIters; ++it) {
+          check(dv.replaceMaster(hfn_s0, (it % 2 == 0) ? mb1_vt : mb1), "bench vt full replaceMaster failed");
+          tv.updateIncremental();
+          tv.rebuildAllDrvSets();
+          (void)tv.globalMetrics();
+        }
+        const double vt_full_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_vt_full0)
+                .count();
+        std::cout << "[IECO-12 bench] 30x 49-pin HFN cap-changing edit (6000 bg cells): inc="
+                  << inc_ms << "ms vs full_rebuild=" << full_ms << "ms (speedup="
+                  << (full_ms / std::max(inc_ms, 1e-6)) << "x)\n";
+        std::cout << "[IECO-12 bench] 30x 49-pin HFN same-cap VT swap (6000 bg cells): inc="
+                  << vt_inc_ms << "ms vs full_rebuild=" << vt_full_ms << "ms (speedup="
+                  << (vt_full_ms / std::max(vt_inc_ms, 1e-6)) << "x)\n";
+        check(inc_ms < full_ms, "incremental HFN DRV update must be faster than full rebuild");
+        check(vt_inc_ms < vt_full_ms, "incremental HFN same-cap VT swap must be faster than full rebuild");
+        sess_opensta.flushAllAndDetach();
+      }
+
+      // 13-17. Incremental OpenSTA & SPEF integrity regression suite (IECO-01..05):
+      //   13 (IECO-01): Generated-clock source-path resize, buffer insert/remove (zero UAF), RC
+      //                 edit, CRPR & TrialScope rollback parity vs full updateTiming(true).
+      //   14 (IECO-02): set_output_delay with -reference_pin (driver pin) and generated/propagated
+      //                 target clock incremental required + endpoint cache parity.
+      //   15 (IECO-03): Propagated clock-tree split on SDC-only clock net, combinational clock
+      //                 gate (AND2) insert/disconnect, and disconnectPinBefore endpoint parity.
+      //   16 (IECO-04): TrialScope rolled-back move-only, pure RC-only, uncommitted RC-only,
+      //                 explicitly committed RC-only, and pre-tx-commit order parity.
+      //   17 (IECO-05): Full *D_NET and reduced *R_NET SPEF preservation across load cell sizing
+      //                 and rolled-back TrialScope RC overwrite / clearNetParasitics.
+      {
+        const fs::path inc_lef = work_dir / "ieco_01_05.lef";
+        const fs::path inc_lib = work_dir / "ieco_01_05.lib";
+        writeText(inc_lef, R"LEF(VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+SITE CoreSite
+  CLASS CORE ;
+  SYMMETRY Y ;
+  SIZE 0.200 BY 2.000 ;
+END CoreSite
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.200 ;
+  WIDTH 0.100 ;
+END M1
+MACRO BUFX1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 0.800 BY 2.000 ;
+  SYMMETRY X Y ;
+  SITE CoreSite ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.1 0.8 0.2 1.2 ; END END A
+  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.6 0.8 0.7 1.2 ; END END Y
+END BUFX1
+MACRO BUFX2
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 1.600 BY 2.000 ;
+  SYMMETRY X Y ;
+  SITE CoreSite ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.1 0.8 0.2 1.2 ; END END A
+  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 1.4 0.8 1.5 1.2 ; END END Y
+END BUFX2
+MACRO AND2X1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 1.200 BY 2.000 ;
+  SYMMETRY X Y ;
+  SITE CoreSite ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.1 0.8 0.2 1.2 ; END END A
+  PIN B DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.4 0.8 0.5 1.2 ; END END B
+  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 1.0 0.8 1.1 1.2 ; END END Y
+END AND2X1
+MACRO DFFX1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 2.400 BY 2.000 ;
+  SYMMETRY X Y ;
+  SITE CoreSite ;
+  PIN CK DIRECTION INPUT ; USE CLOCK ; PORT LAYER M1 ; RECT 0.2 0.8 0.3 1.2 ; END END CK
+  PIN D DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.6 0.8 0.7 1.2 ; END END D
+  PIN Q DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 2.0 0.8 2.1 1.2 ; END END Q
+END DFFX1
+END LIBRARY
+)LEF");
+
+        writeText(inc_lib, R"LIB(library(ieco_01_05_lib) {
+  delay_model : table_lookup ;
+  time_unit : "1ps" ;
+  voltage_unit : "1V" ;
+  current_unit : "1mA" ;
+  pulling_resistance_unit : "1kohm" ;
+  capacitive_load_unit (1, pf) ;
+  slew_lower_threshold_pct_rise : 20.0 ;
+  slew_upper_threshold_pct_rise : 80.0 ;
+  slew_lower_threshold_pct_fall : 20.0 ;
+  slew_upper_threshold_pct_fall : 80.0 ;
+  input_threshold_pct_rise : 50.0 ;
+  input_threshold_pct_fall : 50.0 ;
+  output_threshold_pct_rise : 50.0 ;
+  output_threshold_pct_fall : 50.0 ;
+  lu_table_template(t2x2) {
+    variable_1 : input_net_transition ;
+    variable_2 : total_output_net_capacitance ;
+    index_1 ("10.0, 200.0") ;
+    index_2 ("0.002, 0.100") ;
+  }
+  lu_table_template(c2x2) {
+    variable_1 : constrained_pin_transition ;
+    variable_2 : related_pin_transition ;
+    index_1 ("10.0, 200.0") ;
+    index_2 ("10.0, 200.0") ;
+  }
+  cell(BUFX1) {
+    area : 1.0 ;
+    pin(A) { direction : input ; capacitance : 0.005 ; max_transition : 120.0 ; }
+    pin(Y) {
+      direction : output ;
+      function : "A" ;
+      max_capacitance : 0.060 ;
+      max_transition : 120.0 ;
+      timing() {
+        related_pin : "A" ;
+        timing_sense : positive_unate ;
+        cell_rise(t2x2) { values("60.0, 180.0", "85.0, 220.0") ; }
+        cell_fall(t2x2) { values("58.0, 176.0", "83.0, 216.0") ; }
+        rise_transition(t2x2) { values("25.0, 110.0", "45.0, 150.0") ; }
+        fall_transition(t2x2) { values("24.0, 108.0", "43.0, 146.0") ; }
+      }
+    }
+  }
+  cell(BUFX2) {
+    area : 2.0 ;
+    pin(A) { direction : input ; capacitance : 0.025 ; max_transition : 120.0 ; }
+    pin(Y) {
+      direction : output ;
+      function : "A" ;
+      max_capacitance : 0.250 ;
+      max_transition : 120.0 ;
+      timing() {
+        related_pin : "A" ;
+        timing_sense : positive_unate ;
+        cell_rise(t2x2) { values("20.0, 60.0", "32.0, 80.0") ; }
+        cell_fall(t2x2) { values("19.0, 58.0", "31.0, 78.0") ; }
+        rise_transition(t2x2) { values("12.0, 48.0", "20.0, 68.0") ; }
+        fall_transition(t2x2) { values("11.0, 46.0", "19.0, 66.0") ; }
+      }
+    }
+  }
+  cell(AND2X1) {
+    area : 1.5 ;
+    pin(A) { direction : input ; capacitance : 0.005 ; max_transition : 120.0 ; }
+    pin(B) { direction : input ; capacitance : 0.005 ; max_transition : 120.0 ; }
+    pin(Y) {
+      direction : output ;
+      function : "(A & B)" ;
+      max_capacitance : 0.150 ;
+      max_transition : 120.0 ;
+      timing() {
+        related_pin : "A" ;
+        timing_sense : positive_unate ;
+        cell_rise(t2x2) { values("35.0, 100.0", "50.0, 130.0") ; }
+        cell_fall(t2x2) { values("33.0, 96.0", "48.0, 126.0") ; }
+        rise_transition(t2x2) { values("18.0, 75.0", "30.0, 100.0") ; }
+        fall_transition(t2x2) { values("17.0, 72.0", "29.0, 96.0") ; }
+      }
+      timing() {
+        related_pin : "B" ;
+        timing_sense : positive_unate ;
+        cell_rise(t2x2) { values("36.0, 102.0", "52.0, 132.0") ; }
+        cell_fall(t2x2) { values("34.0, 98.0", "50.0, 128.0") ; }
+        rise_transition(t2x2) { values("18.0, 75.0", "30.0, 100.0") ; }
+        fall_transition(t2x2) { values("17.0, 72.0", "29.0, 96.0") ; }
+      }
+    }
+  }
+  cell(DFFX1) {
+    area : 4.0 ;
+    ff(IQ, IQN) { clocked_on : "CK" ; next_state : "D" ; }
+    pin(CK) { direction : input ; clock : true ; capacitance : 0.006 ; }
+    pin(D) {
+      direction : input ;
+      capacitance : 0.004 ;
+      max_transition : 120.0 ;
+      timing() {
+        related_pin : "CK" ;
+        timing_type : setup_rising ;
+        rise_constraint(c2x2) { values("25.0, 30.0", "30.0, 35.0") ; }
+        fall_constraint(c2x2) { values("25.0, 30.0", "30.0, 35.0") ; }
+      }
+      timing() {
+        related_pin : "CK" ;
+        timing_type : hold_rising ;
+        rise_constraint(c2x2) { values("15.0, 18.0", "18.0, 22.0") ; }
+        fall_constraint(c2x2) { values("15.0, 18.0", "18.0, 22.0") ; }
+      }
+    }
+    pin(Q) {
+      direction : output ;
+      function : "IQ" ;
+      max_capacitance : 0.250 ;
+      timing() {
+        related_pin : "CK" ;
+        timing_type : rising_edge ;
+        cell_rise(t2x2) { values("45.0, 95.0", "60.0, 120.0") ; }
+        cell_fall(t2x2) { values("43.0, 92.0", "58.0, 116.0") ; }
+        rise_transition(t2x2) { values("16.0, 55.0", "24.0, 75.0") ; }
+        fall_transition(t2x2) { values("15.0, 52.0", "23.0, 72.0") ; }
+      }
+    }
+  }
+}
+)LIB");
+
+        // --- Test 13 (IECO-01): Generated clock incremental insertion delay & UAF safety ---
+        {
+          const fs::path gdef = work_dir / "ieco01_genclk.def";
+          const fs::path gsdc = work_dir / "ieco01_genclk.sdc";
+          writeText(gdef, R"DEF(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN ieco01_top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 40000 20000 ) ;
+ROW r0 CoreSite 0 0 N DO 160 BY 1 STEP 200 0 ;
+ROW r1 CoreSite 0 2000 N DO 160 BY 1 STEP 200 0 ;
+COMPONENTS 8 ;
+  - u_cb1 BUFX1 + PLACED ( 2000 0 ) N ;
+  - u_cb2 BUFX1 + PLACED ( 4000 0 ) N ;
+  - u_div DFFX1 + PLACED ( 6000 0 ) N ;
+  - u_ff_main DFFX1 + PLACED ( 8000 2000 ) N ;
+  - u_d1 BUFX1 + PLACED ( 12000 2000 ) N ;
+  - u_ff_g1 DFFX1 + PLACED ( 16000 2000 ) N ;
+  - u_d2 BUFX1 + PLACED ( 20000 2000 ) N ;
+  - u_ff_g2 DFFX1 + PLACED ( 24000 2000 ) N ;
+END COMPONENTS
+PINS 4 ;
+  - clk + NET clk + DIRECTION INPUT + USE CLOCK + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 0 ) N ;
+  - din_m + NET din_m + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 2000 ) N ;
+  - din_g + NET din_g + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 4000 ) N ;
+  - dout_g + NET dout_g + DIRECTION OUTPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 30000 2000 ) N ;
+END PINS
+NETS 11 ;
+  - clk ( PIN clk ) ( u_cb1 A ) + USE CLOCK ;
+  - n_cb1 ( u_cb1 Y ) ( u_cb2 A ) ( u_ff_main CK ) + USE CLOCK ;
+  - n_cb2 ( u_cb2 Y ) ( u_div CK ) + USE CLOCK ;
+  - n_gclk ( u_div Q ) ( u_ff_g1 CK ) ( u_ff_g2 CK ) + USE CLOCK ;
+  - din_m ( PIN din_m ) ( u_ff_main D ) + USE SIGNAL ;
+  - din_g ( PIN din_g ) ( u_div D ) + USE SIGNAL ;
+  - n_m_q ( u_ff_main Q ) ( u_d1 A ) + USE SIGNAL ;
+  - n_d1 ( u_d1 Y ) ( u_ff_g1 D ) + USE SIGNAL ;
+  - n_g1_q ( u_ff_g1 Q ) ( u_d2 A ) + USE SIGNAL ;
+  - n_d2 ( u_d2 Y ) ( u_ff_g2 D ) + USE SIGNAL ;
+  - dout_g ( u_ff_g2 Q ) ( PIN dout_g ) + USE SIGNAL ;
+END NETS
+END DESIGN
+)DEF");
+          writeText(gsdc, R"SDC(
+create_clock -name clk -period 400.0 [get_ports clk]
+create_generated_clock -name gclk -source [get_ports clk] -divide_by 2 [get_pins u_div/Q]
+set_propagated_clock [all_clocks]
+set_timing_derate -early 0.90
+set_timing_derate -late 1.10
+set_input_transition 15.0 [get_ports {clk din_m din_g}]
+set_input_delay -clock clk 20.0 [get_ports din_m]
+set_input_delay -clock gclk 20.0 [get_ports din_g]
+set_output_delay -clock gclk 30.0 [get_ports dout_g]
+)SDC");
+
+          idb::IdbBuilder b;
+          std::vector<std::string> lefs{inc_lef.string()};
+          b.buildLef(lefs);
+          b.buildDef(gdef.string());
+          ieco::EcoSession sess;
+          auto& dv = sess.design();
+          auto& tv = sess.timing();
+          check(dv.attach(b.get_def_service()->get_design(), b.get_def_service()->get_layout()),
+                "IECO-01 attach design failed");
+          ieco::OpenStaAttachConfig cfg;
+          cfg.max_lib_paths = {inc_lib.string()};
+          cfg.sdc_path = gsdc.string();
+          cfg.propagate_all_clocks = true;
+          cfg.crpr_enabled = true;
+          check(tv.attachFromOpenSta(cfg), "IECO-01 attachFromOpenSta failed");
+          tv.updateIncremental();
+
+          const ieco::InstId cb1 = dv.findInst("u_cb1");
+          const ieco::InstId cb2 = dv.findInst("u_cb2");
+          const ieco::InstId ffg1 = dv.findInst("u_ff_g1");
+          const ieco::InstId ffg2 = dv.findInst("u_ff_g2");
+          const ieco::MasterId mb1 = dv.findMaster("BUFX1");
+          const ieco::MasterId mb2 = dv.findMaster("BUFX2");
+          const ieco::PinId ffg1_ck = dv.findInstPin(ffg1, "CK");
+          const ieco::PinId ffg1_d = dv.findInstPin(ffg1, "D");
+          const ieco::PinId ffg2_d = dv.findInstPin(ffg2, "D");
+          const ieco::PinId cb2_a = dv.findInstPin(cb2, "A");
+          const ieco::PinId div_ck = dv.findInstPin(dv.findInst("u_div"), "CK");
+          const ieco::PinId cb2_y = dv.findInstPin(cb2, "Y");
+          const ieco::NetId n_cb1 = dv.findNet("n_cb1");
+          const ieco::NetId n_cb2 = dv.findNet("n_cb2");
+          ieco::PinId dout_g = ieco::kInvalidId;
+          for (ieco::PinId pid : dv.netPins(dv.findNet("dout_g"))) {
+            if (dv.pinIsIoPort(pid)) dout_g = pid;
+          }
+          check(dout_g != ieco::kInvalidId, "IECO-01 missing dout_g port");
+
+          auto checkGenClkParity = [&](const std::string& stage) -> float {
+            tv.updateIncremental();
+            const auto inc_m = tv.globalMetrics();
+            const float inc_ck = tv.pinArrival(ffg1_ck, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+            const float inc_s1 = tv.pinWorstSlack(ffg1_d, ieco::CornerMode::kLate);
+            const float inc_h1 = tv.pinWorstSlack(ffg1_d, ieco::CornerMode::kEarly);
+            const float inc_s2 = tv.pinWorstSlack(ffg2_d, ieco::CornerMode::kLate);
+            const float inc_po = tv.pinWorstSlack(dout_g, ieco::CornerMode::kLate);
+            const float inc_po_h = tv.pinWorstSlack(dout_g, ieco::CornerMode::kEarly);
+            tv.syncFromAuthoritativeSta();
+            const auto auth_m = tv.globalMetrics();
+            const float auth_ck = tv.pinArrival(ffg1_ck, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+            const float auth_s1 = tv.pinWorstSlack(ffg1_d, ieco::CornerMode::kLate);
+            const float auth_h1 = tv.pinWorstSlack(ffg1_d, ieco::CornerMode::kEarly);
+            const float auth_s2 = tv.pinWorstSlack(ffg2_d, ieco::CornerMode::kLate);
+            const float auth_po = tv.pinWorstSlack(dout_g, ieco::CornerMode::kLate);
+            const float auth_po_h = tv.pinWorstSlack(dout_g, ieco::CornerMode::kEarly);
+            check(std::abs(inc_ck - auth_ck) < 1e-13f &&
+                      std::abs(inc_s1 - auth_s1) < 1e-13f &&
+                      std::abs(inc_h1 - auth_h1) < 1e-13f &&
+                      std::abs(inc_s2 - auth_s2) < 1e-13f &&
+                      std::abs(inc_po - auth_po) < 1e-13f &&
+                      std::abs(inc_po_h - auth_po_h) < 1e-13f &&
+                      std::abs(inc_m.setup_wns - auth_m.setup_wns) < 1e-13f &&
+                      std::abs(inc_m.setup_tns - auth_m.setup_tns) < 1e-13f &&
+                      std::abs(inc_m.hold_wns - auth_m.hold_wns) < 1e-13f &&
+                      std::abs(inc_m.hold_tns - auth_m.hold_tns) < 1e-13f,
+                  "IECO-01 parity mismatch at " + stage + " ck=" + std::to_string(inc_ck * 1e12f) +
+                      "/" + std::to_string(auth_ck * 1e12f) + " s1=" + std::to_string(inc_s1 * 1e12f) +
+                      "/" + std::to_string(auth_s1 * 1e12f) + " po=" + std::to_string(inc_po * 1e12f) +
+                      "/" + std::to_string(auth_po * 1e12f));
+            return inc_ck;
+          };
+
+          const float ck_base = checkGenClkParity("baseline");
+          // 13a. Resize shared source-path buffer u_cb1 (BUFX1 -> BUFX2)
+          check(dv.replaceMaster(cb1, mb2), "IECO-01 resize u_cb1 failed");
+          const float ck_after_sz = checkGenClkParity("resize u_cb1");
+          check(ck_after_sz < ck_base - 15e-12f,
+                "IECO-01 resizing u_cb1 must reduce generated clock arrival incrementally");
+
+          // 13b. Insert buffer on genclk source path (n_cb1 -> u_cb2/A)
+          const ieco::PinId ins_loads[1] = {cb2_a};
+          const auto ins = dv.insertBuffer(n_cb1, ins_loads, mb1);
+          check(ins.ok(), "IECO-01 insertBuffer on source path failed");
+          const float ck_after_ins = checkGenClkParity("insert source buffer");
+          check(ck_after_ins > ck_after_sz + 30e-12f,
+                "IECO-01 inserting source buffer must increase generated clock arrival");
+
+          // 13c. Add RC parasitics on genclk source net n_cb2
+          ieco::NetRcTree cb2_rc;
+          cb2_rc.net = n_cb2;
+          cb2_rc.node_pins = {cb2_y, div_ck};
+          cb2_rc.node_cap_f = {15e-15, 15e-15};
+          cb2_rc.segments = {{0, 1, 800.0, 20e-15}};
+          tv.setNetRcTree(cb2_rc);
+          const float ck_after_rc = checkGenClkParity("source net RC");
+          check(ck_after_rc > ck_after_ins + 15e-12f,
+                "IECO-01 source-net RC must shift generated clock arrival incrementally");
+
+          // 13d. Remove buffer from genclk source path (UAF stress on Genclks vertex/path maps!)
+          check(dv.removeBuffer(ins.buffer), "IECO-01 removeBuffer on source path failed");
+          const float ck_after_rem = checkGenClkParity("remove source buffer");
+          check(ck_after_rem < ck_after_rc - 30e-12f,
+                "IECO-01 removing source buffer must reduce generated clock arrival with zero UAF");
+
+          // 13e. TrialScope kFullIncremental resize on source path + rollback
+          const auto pre_trial_m = tv.globalMetrics();
+          const float pre_trial_ck = tv.pinArrival(ffg1_ck, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+          {
+            ieco::EcoTransaction tx(dv);
+            ieco::TimingView::TrialScope scope(tv, std::span<const ieco::InstId>(&cb2, 1));
+            check(dv.replaceMaster(cb2, mb2), "IECO-01 trial resize cb2 failed");
+            const auto tr = scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
+            check(tr.valid, "IECO-01 trial must be valid");
+            const float trial_ck = tv.pinArrival(ffg1_ck, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+            check(trial_ck < pre_trial_ck - 20e-12f,
+                  "IECO-01 trial resize on genclk source path must shift gclk arrival");
+            tx.rollback();
+          }
+          const float post_rb_ck = checkGenClkParity("post TrialScope rollback");
+          const auto post_rb_m = tv.globalMetrics();
+          check(std::abs(post_rb_ck - pre_trial_ck) < 1e-13f &&
+                    std::abs(post_rb_m.setup_wns - pre_trial_m.setup_wns) < 1e-13f,
+                "IECO-01 TrialScope rollback must restore exact generated clock timing");
+          std::cout << "[IECO-01] genclk inc parity PASSED (base=" << ck_base * 1e12f
+                    << "ps -> sz=" << ck_after_sz * 1e12f << "ps -> ins=" << ck_after_ins * 1e12f
+                    << "ps -> rc=" << ck_after_rc * 1e12f << "ps -> rem=" << ck_after_rem * 1e12f
+                    << "ps)\n";
+          sess.flushAllAndDetach();
+        }
+
+        // --- Test 14 (IECO-02): set_output_delay -reference_pin & genclk target clock parity ---
+        {
+          const fs::path odef = work_dir / "ieco02_outdelay.def";
+          const fs::path osdc = work_dir / "ieco02_outdelay.sdc";
+          writeText(odef, R"DEF(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN ieco02_top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 40000 20000 ) ;
+ROW r0 CoreSite 0 0 N DO 160 BY 1 STEP 200 0 ;
+COMPONENTS 7 ;
+  - u_clk_launch BUFX1 + PLACED ( 2000 0 ) N ;
+  - u_clk_ref BUFX1 + PLACED ( 4000 0 ) N ;
+  - u_clk_gbuf BUFX1 + PLACED ( 6000 0 ) N ;
+  - u_ff_ref DFFX1 + PLACED ( 8000 0 ) N ;
+  - u_ff_gclk DFFX1 + PLACED ( 12000 0 ) N ;
+  - u_ref_load BUFX1 + PLACED ( 16000 0 ) N ;
+  - u_gbuf_load BUFX1 + PLACED ( 18000 0 ) N ;
+END COMPONENTS
+PINS 4 ;
+  - clk + NET clk + DIRECTION INPUT + USE CLOCK + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 0 ) N ;
+  - din + NET din + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 2000 ) N ;
+  - dout_ref + NET dout_ref + DIRECTION OUTPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 20000 0 ) N ;
+  - dout_gclk + NET dout_gclk + DIRECTION OUTPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 20000 2000 ) N ;
+END PINS
+NETS 9 ;
+  - clk ( PIN clk ) ( u_clk_launch A ) ( u_clk_ref A ) ( u_clk_gbuf A ) + USE CLOCK ;
+  - n_launch_ck ( u_clk_launch Y ) ( u_ff_ref CK ) ( u_ff_gclk CK ) + USE CLOCK ;
+  - n_ref_ck ( u_clk_ref Y ) ( u_ref_load A ) + USE CLOCK ;
+  - n_ref_sink ( u_ref_load Y ) + USE SIGNAL ;
+  - n_gbuf_ck ( u_clk_gbuf Y ) ( u_gbuf_load A ) + USE CLOCK ;
+  - n_gbuf_sink ( u_gbuf_load Y ) + USE SIGNAL ;
+  - din ( PIN din ) ( u_ff_ref D ) ( u_ff_gclk D ) + USE SIGNAL ;
+  - dout_ref ( u_ff_ref Q ) ( PIN dout_ref ) + USE SIGNAL ;
+  - dout_gclk ( u_ff_gclk Q ) ( PIN dout_gclk ) + USE SIGNAL ;
+END NETS
+END DESIGN
+)DEF");
+          writeText(osdc, R"SDC(
+create_clock -name clk -period 200.0 [get_ports clk]
+create_generated_clock -name gclk_ref -source [get_ports clk] -divide_by 1 -combinational [get_pins u_clk_gbuf/Y]
+set_propagated_clock [all_clocks]
+set_timing_derate -early 0.90
+set_timing_derate -late 1.10
+set_input_transition 15.0 [get_ports {clk din}]
+set_input_delay -clock clk 10.0 [get_ports din]
+set_output_delay -clock clk -reference_pin [get_pins u_clk_ref/Y] 120.0 [get_ports dout_ref]
+set_output_delay -clock gclk_ref 120.0 [get_ports dout_gclk]
+)SDC");
+
+          idb::IdbBuilder b;
+          std::vector<std::string> lefs{inc_lef.string()};
+          b.buildLef(lefs);
+          b.buildDef(odef.string());
+          ieco::EcoSession sess;
+          auto& dv = sess.design();
+          auto& tv = sess.timing();
+          check(dv.attach(b.get_def_service()->get_design(), b.get_def_service()->get_layout()),
+                "IECO-02 attach design failed");
+          ieco::OpenStaAttachConfig cfg;
+          cfg.max_lib_paths = {inc_lib.string()};
+          cfg.sdc_path = osdc.string();
+          cfg.propagate_all_clocks = true;
+          cfg.crpr_enabled = true;
+          check(tv.attachFromOpenSta(cfg), "IECO-02 attachFromOpenSta failed");
+          tv.updateIncremental();
+
+          const ieco::InstId clk_ref = dv.findInst("u_clk_ref");
+          const ieco::InstId clk_gbuf = dv.findInst("u_clk_gbuf");
+          const ieco::MasterId mb2 = dv.findMaster("BUFX2");
+          const ieco::NetId n_ref_ck = dv.findNet("n_ref_ck");
+          const ieco::PinId ref_y = dv.findInstPin(clk_ref, "Y");
+          const ieco::PinId load_a = dv.findInstPin(dv.findInst("u_ref_load"), "A");
+          ieco::PinId po_ref = ieco::kInvalidId, po_gclk = ieco::kInvalidId;
+          for (ieco::PinId p : dv.netPins(dv.findNet("dout_ref"))) {
+            if (dv.pinIsIoPort(p)) po_ref = p;
+          }
+          for (ieco::PinId p : dv.netPins(dv.findNet("dout_gclk"))) {
+            if (dv.pinIsIoPort(p)) po_gclk = p;
+          }
+          check(po_ref != ieco::kInvalidId && po_gclk != ieco::kInvalidId, "IECO-02 missing PO pins");
+
+          const float base_ref_slk = tv.pinWorstSlack(po_ref, ieco::CornerMode::kLate);
+          const float base_gclk_slk = tv.pinWorstSlack(po_gclk, ieco::CornerMode::kLate);
+          const auto base_io = tv.groupMetrics().io;
+
+          // Mutate ONLY u_clk_ref (driver pin -reference_pin) and u_clk_gbuf (gclk_ref source) —
+          // data path untouched!
+          check(dv.replaceMaster(clk_ref, mb2) && dv.replaceMaster(clk_gbuf, mb2),
+                "IECO-02 resize u_clk_ref/u_clk_gbuf failed");
+          tv.updateIncremental();
+          const float inc_ref_slk = tv.pinWorstSlack(po_ref, ieco::CornerMode::kLate);
+          const float inc_gclk_slk = tv.pinWorstSlack(po_gclk, ieco::CornerMode::kLate);
+          const auto inc_m = tv.globalMetrics();
+          const auto inc_io = tv.groupMetrics().io;
+          tv.syncFromAuthoritativeSta();
+          const float auth_ref_slk = tv.pinWorstSlack(po_ref, ieco::CornerMode::kLate);
+          const float auth_gclk_slk = tv.pinWorstSlack(po_gclk, ieco::CornerMode::kLate);
+          const auto auth_m = tv.globalMetrics();
+          const auto auth_io = tv.groupMetrics().io;
+
+          check(std::abs(inc_ref_slk - base_ref_slk) > 20e-12f &&
+                    std::abs(inc_gclk_slk - base_gclk_slk) > 20e-12f &&
+                    std::abs(inc_io.raw_setup_wns - base_io.raw_setup_wns) > 20e-12f,
+                "IECO-02 reference_pin / gclk resize must shift output_delay slacks incrementally "
+                "(ref " + std::to_string(base_ref_slk * 1e12f) + "->" +
+                    std::to_string(inc_ref_slk * 1e12f) + "/" +
+                    std::to_string(auth_ref_slk * 1e12f) + " gclk " +
+                    std::to_string(base_gclk_slk * 1e12f) + "->" +
+                    std::to_string(inc_gclk_slk * 1e12f) + "/" +
+                    std::to_string(auth_gclk_slk * 1e12f) + ")");
+          check(std::abs(inc_ref_slk - auth_ref_slk) < 1e-13f &&
+                    std::abs(inc_gclk_slk - auth_gclk_slk) < 1e-13f &&
+                    std::abs(inc_m.setup_wns - auth_m.setup_wns) < 1e-13f &&
+                    std::abs(inc_m.setup_tns - auth_m.setup_tns) < 1e-13f &&
+                    std::abs(inc_io.raw_setup_wns - auth_io.raw_setup_wns) < 1e-13f &&
+                    std::abs(inc_io.setup_tns - auth_io.setup_tns) < 1e-13f,
+                "IECO-02 incremental output_delay slacks & ep_cache must match full STA bit-exact");
+
+          // Also mutate RC on n_ref_ck (shifts u_clk_ref/Y arrival via load cap)
+          ieco::NetRcTree ref_rc;
+          ref_rc.net = n_ref_ck;
+          ref_rc.node_pins = {ref_y, load_a};
+          ref_rc.node_cap_f = {30e-15, 30e-15};
+          ref_rc.segments = {{0, 1, 500.0, 20e-15}};
+          tv.setNetRcTree(ref_rc);
+          tv.updateIncremental();
+          const float inc_rc_ref = tv.pinWorstSlack(po_ref, ieco::CornerMode::kLate);
+          const float inc_rc_gclk = tv.pinWorstSlack(po_gclk, ieco::CornerMode::kLate);
+          const auto inc_rc_m = tv.globalMetrics();
+          tv.syncFromAuthoritativeSta();
+          check(std::abs(inc_rc_ref - inc_ref_slk) > 10e-12f &&
+                    std::abs(inc_rc_ref - tv.pinWorstSlack(po_ref, ieco::CornerMode::kLate)) < 1e-13f &&
+                    std::abs(inc_rc_gclk - tv.pinWorstSlack(po_gclk, ieco::CornerMode::kLate)) < 1e-13f &&
+                    std::abs(inc_rc_m.setup_wns - tv.globalMetrics().setup_wns) < 1e-13f,
+                "IECO-02 RC change on reference_pin net must match full STA bit-exact");
+          std::cout << "[IECO-02] output_delay ref_pin & gclk inc parity PASSED (ref_slk "
+                    << base_ref_slk * 1e12f << " -> " << inc_ref_slk * 1e12f << " -> "
+                    << inc_rc_ref * 1e12f << " ps)\n";
+          sess.flushAllAndDetach();
+        }
+
+        // --- Test 15 (IECO-03): Propagated clock-tree edits, AND2 clock-gate & disconnectPinBefore ---
+        {
+          const fs::path cdef = work_dir / "ieco03_clk_tree.def";
+          const fs::path csdc = work_dir / "ieco03_clk_tree.sdc";
+          // Intentionally mark clk_sdc as + USE SIGNAL (SDC-only clock net, no DEF USE CLOCK!)
+          writeText(cdef, R"DEF(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN ieco03_top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 40000 20000 ) ;
+ROW r0 CoreSite 0 0 N DO 160 BY 1 STEP 200 0 ;
+COMPONENTS 6 ;
+  - u_ff1 DFFX1 + PLACED ( 2000 0 ) N ;
+  - u_ff2 DFFX1 + PLACED ( 8000 0 ) N ;
+  - u_ff_en DFFX1 + PLACED ( 2000 2000 ) N ;
+  - u_en_buf BUFX1 + PLACED ( 6000 2000 ) N ;
+  - u_leaf_drv BUFX1 + PLACED ( 12000 0 ) N ;
+  - u_leaf_sink BUFX1 + PLACED ( 16000 0 ) N ;
+END COMPONENTS
+PINS 4 ;
+  - clk_sdc + NET clk_sdc + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 0 ) N ;
+  - din + NET din + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 2000 ) N ;
+  - dout + NET dout + DIRECTION OUTPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 24000 0 ) N ;
+  - dout_leaf + NET dout_leaf + DIRECTION OUTPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 24000 2000 ) N ;
+END PINS
+NETS 9 ;
+  - clk_sdc ( PIN clk_sdc ) ( u_ff1 CK ) ( u_ff2 CK ) ( u_ff_en CK ) + USE SIGNAL ;
+  - din ( PIN din ) ( u_ff1 D ) ( u_ff_en D ) + USE SIGNAL ;
+  - n_q1 ( u_ff1 Q ) ( u_ff2 D ) ( u_leaf_drv A ) + USE SIGNAL ;
+  - n_en_q ( u_ff_en Q ) ( u_en_buf A ) + USE SIGNAL ;
+  - n_en ( u_en_buf Y ) + USE SIGNAL ;
+  - dout ( u_ff2 Q ) ( PIN dout ) + USE SIGNAL ;
+  - n_leaf ( u_leaf_drv Y ) ( u_leaf_sink A ) + USE SIGNAL ;
+  - dout_leaf ( u_leaf_sink Y ) ( PIN dout_leaf ) + USE SIGNAL ;
+  - n_unused + USE SIGNAL ;
+END NETS
+END DESIGN
+)DEF");
+          writeText(csdc, R"SDC(
+create_clock -name clk -period 400.0 [get_ports clk_sdc]
+set_propagated_clock [all_clocks]
+set_input_transition 15.0 [get_ports {clk_sdc din}]
+set_input_delay -clock clk 20.0 [get_ports din]
+set_output_delay -clock clk 30.0 [get_ports {dout dout_leaf}]
+)SDC");
+
+          idb::IdbBuilder b;
+          std::vector<std::string> lefs{inc_lef.string()};
+          b.buildLef(lefs);
+          b.buildDef(cdef.string());
+          ieco::EcoSession sess;
+          auto& dv = sess.design();
+          auto& tv = sess.timing();
+          check(dv.attach(b.get_def_service()->get_design(), b.get_def_service()->get_layout()),
+                "IECO-03 attach design failed");
+          ieco::OpenStaAttachConfig cfg;
+          cfg.max_lib_paths = {inc_lib.string()};
+          cfg.sdc_path = csdc.string();
+          cfg.propagate_all_clocks = true;
+          check(tv.attachFromOpenSta(cfg), "IECO-03 attachFromOpenSta failed");
+          tv.updateIncremental();
+
+          const ieco::NetId clk_net = dv.findNet("clk_sdc");
+          const ieco::InstId ff1 = dv.findInst("u_ff1");
+          const ieco::InstId ff2 = dv.findInst("u_ff2");
+          const ieco::PinId ff1_ck = dv.findInstPin(ff1, "CK");
+          const ieco::PinId ff2_ck = dv.findInstPin(ff2, "CK");
+          const ieco::MasterId mb1 = dv.findMaster("BUFX1");
+          const ieco::MasterId mand2 = dv.findMaster("AND2X1");
+          check(tv.isClockNet(clk_net), "IECO-03 SDC-only clock net must be recognized at attach");
+
+          // 15a. Insert clock buffer on SDC-only clock net -> split net must become a clock net
+          //      and NOT pollute data DRV sets even under heavy cap!
+          const ieco::PinId ck_loads[1] = {ff1_ck};
+          const auto ck_ins = dv.insertBuffer(clk_net, ck_loads, mb1);
+          check(ck_ins.ok(), "IECO-03 insertBuffer on SDC-only clock net failed");
+          ieco::NetRcTree heavy_ck_rc;
+          heavy_ck_rc.net = ck_ins.output_net;
+          heavy_ck_rc.node_pins = {ck_ins.output_pin, ff1_ck};
+          heavy_ck_rc.node_cap_f = {120e-15, 120e-15};
+          heavy_ck_rc.segments = {{0, 1, 200.0, 10e-15}};
+          tv.setNetRcTree(heavy_ck_rc);
+          tv.updateIncremental();
+          check(tv.isClockNet(ck_ins.output_net),
+                "IECO-03 newly split SDC-only clock net must have isClockNet() == true");
+          const auto m_split = tv.globalMetrics();
+          check(m_split.cap_violations == 0 && m_split.slew_violations == 0,
+                "IECO-03 split SDC-only clock net must not pollute data DRV violation counts");
+          tv.syncFromAuthoritativeSta();
+          const auto m_split_auth = tv.globalMetrics();
+          check(std::abs(m_split.setup_wns - m_split_auth.setup_wns) < 1e-13f &&
+                    std::abs(m_split.hold_wns - m_split_auth.hold_wns) < 1e-13f,
+                "IECO-03 split SDC-only clock net timing must match full STA");
+
+          // 15b. Insert combinational clock gate AND2 driving ff2/CK -> enable pin B becomes endpoint!
+          const ieco::InstId cg = dv.createInst("u_comb_cg", mand2, {10000, 2000});
+          const ieco::NetId cg_out = dv.createNet("n_cg_clk");
+          const ieco::PinId cg_a = dv.findInstPin(cg, "A");
+          const ieco::PinId cg_b = dv.findInstPin(cg, "B");
+          const ieco::PinId cg_y = dv.findInstPin(cg, "Y");
+          check(dv.disconnectPin(ff2_ck) && dv.connectPin(cg_a, clk_net) &&
+                    dv.connectPin(cg_b, dv.findNet("n_en")) && dv.connectPin(cg_y, cg_out) &&
+                    dv.connectPin(ff2_ck, cg_out),
+                "IECO-03 connect combinational clock gate failed");
+          tv.updateIncremental();
+          const bool inc_cg_ep = tv.isEndpointPin(cg_b);
+          const auto inc_cg_m = tv.globalMetrics();
+          const auto inc_cg_grp = tv.groupMetrics();
+          const float inc_cg_slk = tv.pinWorstSlack(cg_b, ieco::CornerMode::kLate);
+          check(tv.isClockNet(cg_out), "IECO-03 gated clock output net must be a clock net");
+          check(inc_cg_ep && inc_cg_grp.reg2icg.measured_setup_endpoints >= 1 &&
+                    std::isfinite(inc_cg_slk),
+                "IECO-03 combinational clock-gate enable pin must incrementally become an endpoint");
+          tv.syncFromAuthoritativeSta();
+          const auto auth_cg_m = tv.globalMetrics();
+          const auto auth_cg_grp = tv.groupMetrics();
+          const float auth_cg_slk = tv.pinWorstSlack(cg_b, ieco::CornerMode::kLate);
+          check(std::abs(inc_cg_slk - auth_cg_slk) < 1e-13f &&
+                    std::abs(inc_cg_m.setup_wns - auth_cg_m.setup_wns) < 1e-13f &&
+                    std::abs(inc_cg_m.setup_tns - auth_cg_m.setup_tns) < 1e-13f &&
+                    inc_cg_grp.reg2icg.measured_setup_endpoints ==
+                        auth_cg_grp.reg2icg.measured_setup_endpoints,
+                "IECO-03 combinational clock-gate insert must match full STA bit-exact");
+
+          // 15c. Step 1: Disconnect ff2/CK from cg_out & reconnect directly to clk_net -> stale
+          //      hasDownstreamClkPin on u_comb_cg must clear so gated-clock check disappears
+          //      (reg2icg drops to 0 and cg_b slack becomes unconstrained +inf), matching full STA!
+          check(dv.disconnectPin(ff2_ck) && dv.connectPin(ff2_ck, clk_net),
+                "IECO-03 disconnect combinational clock gate from FF failed");
+          tv.updateIncremental();
+          const auto inc_after_grp = tv.groupMetrics();
+          const auto inc_after_m = tv.globalMetrics();
+          const float inc_cg_slk_after = tv.pinWorstSlack(cg_b, ieco::CornerMode::kLate);
+          const bool inc_cg_ep_mid = tv.isEndpointPin(cg_b);
+          tv.syncFromAuthoritativeSta();
+          const auto auth_after_grp = tv.groupMetrics();
+          const auto auth_after_m = tv.globalMetrics();
+          const float auth_cg_slk_after = tv.pinWorstSlack(cg_b, ieco::CornerMode::kLate);
+          const bool auth_cg_ep_mid = tv.isEndpointPin(cg_b);
+          check(inc_cg_ep_mid == auth_cg_ep_mid &&
+                    !std::isfinite(inc_cg_slk_after) && !std::isfinite(auth_cg_slk_after) &&
+                    inc_after_grp.reg2icg.measured_setup_endpoints == 0 &&
+                    auth_after_grp.reg2icg.measured_setup_endpoints == 0 &&
+                    std::abs(inc_after_m.setup_wns - auth_after_m.setup_wns) < 1e-13f &&
+                    std::abs(inc_after_m.setup_tns - auth_after_m.setup_tns) < 1e-13f,
+                "IECO-03 disconnecting clock gate from FF must clear hasDownstreamClkPin & check");
+
+          // 15c. Step 2: Disconnect cg_a from clk_net -> ClkNetwork & endpoint_flags_ must clear!
+          check(dv.disconnectPin(cg_a), "IECO-03 disconnect cg_a from clk_net failed");
+          tv.updateIncremental();
+          const bool inc_cg_ep_off = tv.isEndpointPin(cg_b);
+          const bool inc_cg_out_clk = tv.isClockNet(cg_out);
+          tv.syncFromAuthoritativeSta();
+          const bool auth_cg_ep_off = tv.isEndpointPin(cg_b);
+          const bool auth_cg_out_clk = tv.isClockNet(cg_out);
+          check(!inc_cg_ep_off && !auth_cg_ep_off && !inc_cg_out_clk && !auth_cg_out_clk,
+                "IECO-03 disconnecting clock input of AND2 must clear ClkNetwork & endpoint_flags");
+
+          // 15d. disconnectPinBefore fanout-removal endpoint parity on u_leaf_drv/Y
+          const ieco::PinId leaf_sink_a = dv.findInstPin(dv.findInst("u_leaf_sink"), "A");
+          check(dv.disconnectPin(leaf_sink_a), "IECO-03 disconnect leaf_sink_a failed");
+          tv.updateIncremental();
+          auto inc_eps = tv.allEndpointPins();
+          std::sort(inc_eps.begin(), inc_eps.end());
+          const auto inc_disc_m = tv.globalMetrics();
+          tv.syncFromAuthoritativeSta();
+          auto auth_eps = tv.allEndpointPins();
+          std::sort(auth_eps.begin(), auth_eps.end());
+          const auto auth_disc_m = tv.globalMetrics();
+          check(inc_eps == auth_eps &&
+                    std::abs(inc_disc_m.setup_wns - auth_disc_m.setup_wns) < 1e-13f,
+                "IECO-03 disconnectPinBefore must keep endpoint set identical to full STA");
+          std::cout << "[IECO-03] clock-tree split, AND2 clock-gate & disconnectPin parity PASSED\n";
+          sess.flushAllAndDetach();
+        }
+
+        // --- Test 16 (IECO-04): TrialScope rollback vs commit classification (move-only & RC-only) ---
+        {
+          const fs::path tdef = work_dir / "ieco04_trial.def";
+          const fs::path tsdc = work_dir / "ieco04_trial.sdc";
+          writeText(tdef, R"DEF(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN ieco04_top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 40000 20000 ) ;
+ROW r0 CoreSite 0 0 N DO 160 BY 1 STEP 200 0 ;
+COMPONENTS 4 ;
+  - u_ff1 DFFX1 + PLACED ( 2000 0 ) N ;
+  - u_b1 BUFX1 + PLACED ( 6000 0 ) N ;
+  - u_b2 BUFX1 + PLACED ( 10000 0 ) N ;
+  - u_ff2 DFFX1 + PLACED ( 14000 0 ) N ;
+END COMPONENTS
+PINS 3 ;
+  - clk + NET clk + DIRECTION INPUT + USE CLOCK + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 0 ) N ;
+  - din + NET din + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 2000 ) N ;
+  - dout + NET dout + DIRECTION OUTPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 20000 0 ) N ;
+END PINS
+NETS 6 ;
+  - clk ( PIN clk ) ( u_ff1 CK ) ( u_ff2 CK ) + USE CLOCK ;
+  - din ( PIN din ) ( u_ff1 D ) + USE SIGNAL ;
+  - n1 ( u_ff1 Q ) ( u_b1 A ) + USE SIGNAL ;
+  - n2 ( u_b1 Y ) ( u_b2 A ) + USE SIGNAL ;
+  - n3 ( u_b2 Y ) ( u_ff2 D ) + USE SIGNAL ;
+  - dout ( u_ff2 Q ) ( PIN dout ) + USE SIGNAL ;
+END NETS
+END DESIGN
+)DEF");
+          writeText(tsdc, R"SDC(
+create_clock -name clk -period 500.0 [get_ports clk]
+set_input_transition 15.0 [get_ports {clk din}]
+set_input_delay -clock clk 10.0 [get_ports din]
+set_output_delay -clock clk 10.0 [get_ports dout]
+)SDC");
+
+          idb::IdbBuilder b;
+          std::vector<std::string> lefs{inc_lef.string()};
+          b.buildLef(lefs);
+          b.buildDef(tdef.string());
+          ieco::EcoSession sess;
+          auto& dv = sess.design();
+          auto& tv = sess.timing();
+          check(dv.attach(b.get_def_service()->get_design(), b.get_def_service()->get_layout()),
+                "IECO-04 attach design failed");
+          ieco::OpenStaAttachConfig cfg;
+          cfg.max_lib_paths = {inc_lib.string()};
+          cfg.sdc_path = tsdc.string();
+          check(tv.attachFromOpenSta(cfg), "IECO-04 attachFromOpenSta failed");
+
+          const ieco::InstId ub1 = dv.findInst("u_b1");
+          const ieco::InstId ub2 = dv.findInst("u_b2");
+          const ieco::NetId n2 = dv.findNet("n2");
+          const ieco::PinId b1_y = dv.findInstPin(ub1, "Y");
+          const ieco::PinId b2_a = dv.findInstPin(ub2, "A");
+          const ieco::PinId ff2_d = dv.findInstPin(dv.findInst("u_ff2"), "D");
+
+          ieco::NetRcTree base_rc;
+          base_rc.net = n2;
+          base_rc.node_pins = {b1_y, b2_a};
+          base_rc.node_cap_f = {5e-15, 5e-15};
+          base_rc.segments = {{0, 1, 100.0, 4e-15}};
+
+          ieco::NetRcTree trial_rc;
+          trial_rc.net = n2;
+          trial_rc.node_pins = {b1_y, b2_a};
+          trial_rc.node_cap_f = {30e-15, 30e-15};
+          trial_rc.segments = {{0, 1, 2000.0, 40e-15}};
+
+          tv.setNetRcTree(base_rc);
+          tv.updateIncremental();
+          const float base_cap = tv.netTotalCap(n2, ieco::CornerMode::kLate);
+          const float base_elm = tv.elmoreDelay(b2_a, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+          const float base_arr = tv.pinArrival(ff2_d, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+          const auto base_m = tv.globalMetrics();
+
+          auto verifyRestored = [&](const std::string& label) {
+            tv.updateIncremental();
+            const float c = tv.netTotalCap(n2, ieco::CornerMode::kLate);
+            const float e = tv.elmoreDelay(b2_a, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+            const float a = tv.pinArrival(ff2_d, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+            const auto m = tv.globalMetrics();
+            check(std::abs(c - base_cap) < 1e-17f && std::abs(e - base_elm) < 1e-14f &&
+                      std::abs(a - base_arr) < 1e-14f &&
+                      std::abs(m.setup_wns - base_m.setup_wns) < 1e-14f,
+                  "IECO-04 " + label + " leaked trial RC/timing! cap=" + std::to_string(c * 1e15f) +
+                      "/" + std::to_string(base_cap * 1e15f) + " elm=" + std::to_string(e * 1e12f) +
+                      "/" + std::to_string(base_elm * 1e12f));
+            tv.syncFromAuthoritativeSta();
+            check(std::abs(tv.pinArrival(ff2_d, ieco::CornerMode::kLate, ieco::RiseFall::kRise) -
+                           base_arr) < 1e-14f,
+                  "IECO-04 " + label + " authoritative STA after rollback must match baseline");
+          };
+
+          for (const auto acc : {ieco::TrialAccuracy::kLocalProjection,
+                                 ieco::TrialAccuracy::kFullIncremental}) {
+            // 16a. Rolled-back move-only + RC trial (enclosing EcoTransaction)
+            {
+              ieco::EcoTransaction tx(dv);
+              ieco::TimingView::TrialScope scope(tv, std::span<const ieco::InstId>(&ub1, 1));
+              check(dv.moveInst(ub1, {9000, 0}, ieco::Orient::kN), "IECO-04 moveInst failed");
+              tv.setNetRcTree(trial_rc);
+              const auto tr = scope.evaluateTrialDetailed(acc);
+              check(tr.valid, "IECO-04 move-only trial eval failed");
+              check(tv.netTotalCap(n2, ieco::CornerMode::kLate) > base_cap + 40e-15f,
+                    "IECO-04 move-only trial must see heavy trial RC during eval");
+              tx.rollback();
+            }
+            verifyRestored(acc == ieco::TrialAccuracy::kLocalProjection ? "move-only local"
+                                                                        : "move-only full");
+
+            // 16b. Rolled-back pure RC-only trial (enclosing EcoTransaction rolled back)
+            {
+              ieco::EcoTransaction tx(dv);
+              ieco::TimingView::TrialScope scope(tv, std::span<const ieco::InstId>(&ub1, 1));
+              tv.setNetRcTree(trial_rc);
+              const auto tr = scope.evaluateTrialDetailed(acc);
+              check(tr.valid, "IECO-04 pure-RC trial eval failed");
+              tx.rollback();
+            }
+            verifyRestored(acc == ieco::TrialAccuracy::kLocalProjection ? "pure-RC tx local"
+                                                                        : "pure-RC tx full");
+
+            // 16c. Standalone uncommitted pure RC-only TrialScope (no EcoTransaction, no commit)
+            {
+              ieco::TimingView::TrialScope scope(tv, std::span<const ieco::InstId>(&ub1, 1));
+              tv.setNetRcTree(trial_rc);
+              const auto tr = scope.evaluateTrialDetailed(acc);
+              check(tr.valid, "IECO-04 standalone RC trial eval failed");
+            }
+            verifyRestored(acc == ieco::TrialAccuracy::kLocalProjection ? "standalone RC local"
+                                                                        : "standalone RC full");
+          }
+
+          // 16d. Explicit scope.commit() on pure RC-only trial commits cleanly
+          {
+            ieco::TimingView::TrialScope scope(tv, std::span<const ieco::InstId>(&ub1, 1));
+            tv.setNetRcTree(trial_rc);
+            const auto tr = scope.evaluateTrialDetailed(ieco::TrialAccuracy::kLocalProjection);
+            check(tr.valid, "IECO-04 explicit commit RC trial eval failed");
+            scope.commit();
+          }
+          tv.updateIncremental();
+          const float comm_elm = tv.elmoreDelay(b2_a, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+          check(comm_elm > base_elm + 50e-12f, "IECO-04 scope.commit() must persist trial RC");
+          tv.setNetRcTree(base_rc);
+          tv.updateIncremental();
+
+          // 16e. Pre-tx-commit TrialScope destruction order (LocalConeEvaluator commit order)
+          {
+            ieco::EcoTransaction tx(dv);
+            ieco::ScopedCallbackPause pause(sess.eventBus());
+            auto scope = std::make_unique<ieco::TimingView::TrialScope>(
+                tv, std::span<const ieco::InstId>(&ub1, 1));
+            check(dv.moveInst(ub1, {8000, 0}, ieco::Orient::kN), "IECO-04 pre-tx moveInst failed");
+            tv.setNetRcTree(trial_rc);
+            const auto tr = scope->evaluateTrialDetailed(ieco::TrialAccuracy::kLocalProjection);
+            check(tr.valid, "IECO-04 pre-tx-commit trial eval failed");
+            scope.reset();  // Destroy TrialScope BEFORE tx.commit()!
+            tx.commit();
+          }
+          tv.updateIncremental();
+          check(tv.elmoreDelay(b2_a, ieco::CornerMode::kLate, ieco::RiseFall::kRise) >
+                    base_elm + 50e-12f,
+                "IECO-04 pre-tx-commit TrialScope destruction order must preserve committed move+RC");
+          std::cout << "[IECO-04] TrialScope move-only & RC-only rollback/commit parity PASSED\n";
+          sess.flushAllAndDetach();
+        }
+
+        // --- Test 17 (IECO-05): SPEF *D_NET & *R_NET preservation across sizing & TrialScope ---
+        {
+          const fs::path sdef = work_dir / "ieco05_spef.def";
+          const fs::path ssdc = work_dir / "ieco05_spef.sdc";
+          const fs::path dnet_spef = work_dir / "ieco05_dnet.spef";
+          const fs::path rnet_spef = work_dir / "ieco05_rnet.spef";
+          writeText(sdef, R"DEF(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN ieco05_top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 40000 20000 ) ;
+ROW r0 CoreSite 0 0 N DO 160 BY 1 STEP 200 0 ;
+COMPONENTS 4 ;
+  - u_ff1 DFFX1 + PLACED ( 2000 0 ) N ;
+  - u_drv BUFX1 + PLACED ( 6000 0 ) N ;
+  - u_load BUFX1 + PLACED ( 12000 0 ) N ;
+  - u_ff2 DFFX1 + PLACED ( 16000 0 ) N ;
+END COMPONENTS
+PINS 3 ;
+  - clk + NET clk + DIRECTION INPUT + USE CLOCK + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 0 ) N ;
+  - din + NET din + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 2000 ) N ;
+  - dout + NET dout + DIRECTION OUTPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 20000 0 ) N ;
+END PINS
+NETS 6 ;
+  - clk ( PIN clk ) ( u_ff1 CK ) ( u_ff2 CK ) + USE CLOCK ;
+  - din ( PIN din ) ( u_ff1 D ) + USE SIGNAL ;
+  - n1 ( u_ff1 Q ) ( u_drv A ) + USE SIGNAL ;
+  - n_wire ( u_drv Y ) ( u_load A ) + USE SIGNAL ;
+  - n3 ( u_load Y ) ( u_ff2 D ) + USE SIGNAL ;
+  - dout ( u_ff2 Q ) ( PIN dout ) + USE SIGNAL ;
+END NETS
+END DESIGN
+)DEF");
+          writeText(ssdc, R"SDC(
+create_clock -name clk -period 600.0 [get_ports clk]
+set_input_transition 15.0 [get_ports {clk din}]
+set_input_delay -clock clk 10.0 [get_ports din]
+set_output_delay -clock clk 10.0 [get_ports dout]
+)SDC");
+          writeText(dnet_spef, R"SPEF(*SPEF "IEEE 1481-1998"
+*DESIGN "ieco05_top"
+*DATE "2026"
+*VENDOR "test"
+*PROGRAM "test"
+*VERSION "1.0"
+*DESIGN_FLOW "NETLIST_TYPE_VERILOG"
+*DIVIDER /
+*DELIMITER :
+*BUS_DELIMITER []
+*T_UNIT 1 PS
+*C_UNIT 1 PF
+*R_UNIT 1 OHM
+*L_UNIT 1 HENRY
+*D_NET n_wire 0.040
+*CONN
+*I u_drv:Y O
+*I u_load:A I
+*CAP
+1 u_drv:Y 0.010
+2 n_wire:1 0.015
+3 u_load:A 0.015
+*RES
+1 u_drv:Y n_wire:1 600.0
+2 n_wire:1 u_load:A 800.0
+*END
+)SPEF");
+          writeText(rnet_spef, R"SPEF(*SPEF "IEEE 1481-1998"
+*DESIGN "ieco05_top"
+*DATE "2026"
+*VENDOR "test"
+*PROGRAM "test"
+*VERSION "1.0"
+*DESIGN_FLOW "NETLIST_TYPE_VERILOG"
+*DIVIDER /
+*DELIMITER :
+*BUS_DELIMITER []
+*T_UNIT 1 PS
+*C_UNIT 1 PF
+*R_UNIT 1 OHM
+*L_UNIT 1 HENRY
+*R_NET n_wire 0.040
+*DRIVER u_drv:Y
+*CELL BUFX1
+*C2_R1_C1 0.012 900.0 0.028
+*LOADS
+*RC u_load:A 42.5
+*END
+)SPEF");
+
+          for (bool is_rnet : {false, true}) {
+            idb::IdbBuilder b;
+            std::vector<std::string> lefs{inc_lef.string()};
+            b.buildLef(lefs);
+            b.buildDef(sdef.string());
+            ieco::EcoSession sess;
+            auto& dv = sess.design();
+            auto& tv = sess.timing();
+            check(dv.attach(b.get_def_service()->get_design(), b.get_def_service()->get_layout()),
+                  "IECO-05 attach design failed");
+            ieco::OpenStaAttachConfig cfg;
+            cfg.max_lib_paths = {inc_lib.string()};
+            cfg.sdc_path = ssdc.string();
+            check(tv.attachFromOpenSta(cfg), "IECO-05 attachFromOpenSta failed");
+            check(tv.readSpef((is_rnet ? rnet_spef : dnet_spef).string(), ieco::CornerMode::kLate),
+                  std::string("IECO-05 readSpef failed for ") + (is_rnet ? "R_NET" : "D_NET"));
+            tv.updateIncremental();
+
+            const ieco::InstId u_drv = dv.findInst("u_drv");
+            const ieco::InstId u_load = dv.findInst("u_load");
+            const ieco::NetId n_wire = dv.findNet("n_wire");
+            const ieco::PinId drv_y = dv.findInstPin(u_drv, "Y");
+            const ieco::PinId load_a = dv.findInstPin(u_load, "A");
+            const ieco::PinId ff2_d = dv.findInstPin(dv.findInst("u_ff2"), "D");
+            const ieco::MasterId mb1 = dv.findMaster("BUFX1");
+            const ieco::MasterId mb2 = dv.findMaster("BUFX2");
+
+            const float base_elm = tv.elmoreDelay(load_a, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+            const float base_cap = tv.netTotalCap(n_wire, ieco::CornerMode::kLate);
+            const float base_arr = tv.pinArrival(ff2_d, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+            check(base_elm > 20e-12f && base_cap > 35e-15f,
+                  std::string("IECO-05 baseline SPEF not active for ") + (is_rnet ? "R_NET" : "D_NET"));
+
+            // 17a. Resize load cell u_load (BUFX1 -> BUFX2): SPEF parasitics MUST NOT be wiped!
+            check(dv.replaceMaster(u_load, mb2), "IECO-05 load resize failed");
+            tv.updateIncremental();
+            const float sz_elm = tv.elmoreDelay(load_a, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+            const float sz_cap = tv.netTotalCap(n_wire, ieco::CornerMode::kLate);
+            const float sz_arr = tv.pinArrival(ff2_d, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+            tv.syncFromAuthoritativeSta();
+            const float auth_sz_elm = tv.elmoreDelay(load_a, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+            const float auth_sz_arr = tv.pinArrival(ff2_d, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+            check(sz_elm > 20e-12f && sz_cap > 35e-15f,
+                  std::string("IECO-05 load resize wiped SPEF parasitics on ") +
+                      (is_rnet ? "R_NET" : "D_NET") + " elm=" + std::to_string(sz_elm * 1e12f));
+            if (!is_rnet) {
+              // *D_NET keeps ConcreteParasiticNetwork alive and re-reduces with BUFX2's larger pin cap!
+              check(sz_elm > base_elm + 10e-12f,
+                    "IECO-05 *D_NET load upsize must re-reduce with higher load pin cap");
+            } else {
+              // *R_NET preserves exact reduced SPEF Elmore delay (42.5ps)!
+              check(std::abs(sz_elm - base_elm) < 1e-14f,
+                    "IECO-05 *R_NET load upsize must preserve standalone R_NET Elmore delay");
+            }
+            check(std::abs(sz_elm - auth_sz_elm) < 1e-14f &&
+                      std::abs(sz_arr - auth_sz_arr) < 1e-13f,
+                  "IECO-05 post-resize SPEF timing must match authoritative STA");
+
+            // Restore u_load to BUFX1
+            check(dv.replaceMaster(u_load, mb1), "IECO-05 restore u_load failed");
+            tv.updateIncremental();
+            check(std::abs(tv.elmoreDelay(load_a, ieco::CornerMode::kLate, ieco::RiseFall::kRise) -
+                           base_elm) < 1e-14f,
+                  "IECO-05 restoring u_load must recover exact baseline SPEF Elmore delay");
+
+            // 17b. Rolled-back TrialScope overwriting SPEF net via setNetRcTree & clearNetParasitics
+            ieco::NetRcTree huge_rc;
+            huge_rc.net = n_wire;
+            huge_rc.node_pins = {drv_y, load_a};
+            huge_rc.node_cap_f = {50e-15, 50e-15};
+            huge_rc.segments = {{0, 1, 3000.0, 40e-15}};
+            for (const auto acc : {ieco::TrialAccuracy::kLocalProjection,
+                                   ieco::TrialAccuracy::kFullIncremental}) {
+              for (bool do_clear : {false, true}) {
+                {
+                  ieco::EcoTransaction tx(dv);
+                  ieco::TimingView::TrialScope scope(tv, std::span<const ieco::InstId>(&u_drv, 1));
+                  if (do_clear) {
+                    tv.clearNetParasitics(n_wire);
+                  } else {
+                    tv.setNetRcTree(huge_rc);
+                  }
+                  const auto tr = scope.evaluateTrialDetailed(acc);
+                  check(tr.valid, "IECO-05 trial eval failed");
+                  tx.rollback();
+                }
+                tv.updateIncremental();
+                const float rb_elm =
+                    tv.elmoreDelay(load_a, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+                const float rb_cap = tv.netTotalCap(n_wire, ieco::CornerMode::kLate);
+                const float rb_arr =
+                    tv.pinArrival(ff2_d, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+                tv.syncFromAuthoritativeSta();
+                const float auth_rb_elm =
+                    tv.elmoreDelay(load_a, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+                const float auth_rb_arr =
+                    tv.pinArrival(ff2_d, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+                check(std::abs(rb_elm - base_elm) < 1e-14f &&
+                          std::abs(rb_cap - base_cap) < 1e-17f &&
+                          std::abs(rb_arr - base_arr) < 1e-13f &&
+                          std::abs(auth_rb_elm - base_elm) < 1e-14f &&
+                          std::abs(auth_rb_arr - base_arr) < 1e-13f,
+                      std::string("IECO-05 ") + (is_rnet ? "R_NET" : "D_NET") +
+                          (do_clear ? " clear" : " setNetRcTree") +
+                          " TrialScope rollback lost SPEF! rb_elm=" + std::to_string(rb_elm * 1e12f) +
+                          " base_elm=" + std::to_string(base_elm * 1e12f));
+              }
+            }
+            std::cout << "[IECO-05] SPEF " << (is_rnet ? "*R_NET" : "*D_NET")
+                      << " resize & TrialScope rollback parity PASSED (base_elm="
+                      << base_elm * 1e12f << "ps, post_resize_elm=" << sz_elm * 1e12f << "ps)\n";
+            sess.flushAllAndDetach();
+          }
+        }
+      }
     }
     sess_opensta.flushAllAndDetach();
     sess_ista.flushAllAndDetach();

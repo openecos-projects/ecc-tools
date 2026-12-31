@@ -270,11 +270,55 @@ namespace {
 
 bool isPassivePadTerm(idb::IdbPin* pin)
 {
+  if (pin == nullptr || pin->is_io_pin()) {
+    return false;
+  }
   auto* term = pin->get_term();
   auto* instance = pin->get_instance();
   auto* master = instance == nullptr ? nullptr : instance->get_cell_master();
-  return master != nullptr && (master->is_pad() || master->is_cover()) && term != nullptr
-         && (term->get_type() == idb::IdbConnectType::kSignal || term->get_type() == idb::IdbConnectType::kNone);
+  if (master == nullptr || (!master->is_pad() && !master->is_cover()) || master->is_pad_filler() || term == nullptr) {
+    return false;
+  }
+  if (term->get_type() != idb::IdbConnectType::kSignal && term->get_type() != idb::IdbConnectType::kNone) {
+    return false;
+  }
+  const auto is_passive_dir = [](idb::IdbConnectDirection dir) {
+    return dir == idb::IdbConnectDirection::kInOut || dir == idb::IdbConnectDirection::kFeedThru || dir == idb::IdbConnectDirection::kNone;
+  };
+  if (!is_passive_dir(term->get_direction())) {
+    return false;
+  }
+  bool has_bump_port = false;
+  bool has_core_port = false;
+  bool has_non_core_port = false;
+  for (idb::IdbPort* port : term->get_port_list()) {
+    if (port == nullptr) {
+      continue;
+    }
+    if (port->get_port_class() == idb::IdbPortClass::kBump) {
+      has_bump_port = true;
+      has_non_core_port = true;
+    } else if (port->get_port_class() == idb::IdbPortClass::kCore) {
+      has_core_port = true;
+    } else {
+      has_non_core_port = true;
+    }
+  }
+  if (has_core_port && !has_non_core_port) {
+    return false;
+  }
+  if (has_bump_port || master->is_cover()) {
+    return true;
+  }
+  for (idb::IdbTerm* candidate : master->get_term_list()) {
+    if (candidate == nullptr || candidate->is_pdn()) {
+      continue;
+    }
+    if (!is_passive_dir(candidate->get_direction())) {
+      return false;
+    }
+  }
+  return true;
 }
 
 ConnectType classifyRegularNet(idb::IdbNet* idb_net, const std::unordered_map<std::string_view, idb::IdbSpecialNet*>& special_nets_by_name)

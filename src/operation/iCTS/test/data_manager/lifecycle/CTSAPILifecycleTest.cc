@@ -818,7 +818,8 @@ END NETS
 END DESIGN
 )def";
     constexpr auto sdc = "create_clock -name native_clk -period 10 [get_nets clk_net]\n";
-    const bool partial_trace_fixture = label == "partial_traced_frontier";
+    const bool overloaded_inv_fixture = label == "overloaded_traced_inv";
+    const bool partial_trace_fixture = label == "partial_traced_frontier" || overloaded_inv_fixture;
     const auto* selected_def = design_def;
     const auto* selected_sdc = multi_clock_fixture ? multi_clock_sdc : sdc;
     constexpr auto declaration_sdc
@@ -1285,6 +1286,13 @@ END BUF_X2
       def << "END NETS\nEND DESIGN\n";
       physical_def = def.str();
       selected_sdc = "create_clock -name native_clk -period 10.0 [get_ports clk_in]\nset_case_analysis 1 [get_ports gate_en]\n";
+    }
+    if (overloaded_inv_fixture) {
+      const auto buf_pos = physical_def.find("- boundary_buf BUF_X1");
+      if (buf_pos == std::string::npos) {
+        return;
+      }
+      physical_def.replace(buf_pos, std::string_view("- boundary_buf BUF_X1").size(), "- boundary_buf INV_X1");
     }
     _ready = WriteTextFile(_config_path, config) && WriteTextFile(tech_lef_path, tech_lef) && WriteTextFile(cell_lef_path, cells)
              && WriteTextFile(liberty_path, models) && WriteTextFile(def_path, physical_def) && WriteTextFile(sdc_path, selected_sdc)
@@ -3333,6 +3341,167 @@ TEST(CTSAPILifecycleTest, CascadedClockGatesBuildFromTheLeaves)
   EXPECT_EQ(committed_fixed->get_location(), fixed_location);
   EXPECT_NE(entries.find("DRVs=0/0/0"), std::string::npos);
   EXPECT_LT(result.topology_depth, 10U);
+  const auto committed = CTSDM.getClockTimingContext("native_clk", "clk_net");
+  ASSERT_TRUE(committed);
+  const auto& sta = CTSDM.getFastSTA();
+  const auto electrical = sta.queryClockElectricalScope(*committed);
+  ASSERT_TRUE(electrical);
+  for (const auto net : electrical->net_ids) {
+    const auto cap = sta.queryCapStatus(*committed, net);
+    const auto fanout = sta.queryFanoutStatus(*committed, net);
+    ASSERT_TRUE(cap && fanout);
+    EXPECT_FALSE(cap->violated) << cap->net_name;
+    EXPECT_FALSE(fanout->violated) << fanout->net_name;
+  }
+  const auto slews = sta.collectSlewStatuses(*committed, electrical->node_ids);
+  ASSERT_TRUE(slews);
+  EXPECT_TRUE(std::ranges::none_of(*slews, &icts::FastStaSlewStatus::violated));
+}
+
+TEST(CTSAPILifecycleTest, CascadedClockGateCapsUnbuiltInputSlewToConfiguredBufferLimitWithLooseLibertyAndClockPathSdc)
+{
+  const ScopedNativeClockExternalIdb fixture("cascaded_gate_loose_lib_slew", false, {}, 2U);
+  ASSERT_TRUE(fixture.ready());
+  const auto dir = fixture.configPath().parent_path();
+  const auto liberty_path = dir / "native.lib";
+  {
+    std::ifstream lib_in(liberty_path);
+    std::string liberty((std::istreambuf_iterator<char>(lib_in)), std::istreambuf_iterator<char>());
+    const auto child_pos = liberty.find("cell (CHILD_GATE)");
+    ASSERT_NE(child_pos, std::string::npos);
+    const auto pin_a_pos = liberty.find("pin (A)", child_pos);
+    ASSERT_NE(pin_a_pos, std::string::npos);
+    const auto max_tran_pos = liberty.find("max_transition : 0.5;", pin_a_pos);
+    ASSERT_NE(max_tran_pos, std::string::npos);
+    liberty.replace(max_tran_pos, std::string_view("max_transition : 0.5;").size(), "max_transition : 2.2;");
+    ASSERT_TRUE(WriteTextFile(liberty_path, liberty));
+  }
+  ASSERT_TRUE(WriteTextFile(dir / "native.sdc",
+                            "create_clock -name native_clk -period 10.0 [get_ports clk_in]\n"
+                            "set_max_transition 1.7 -clock_path [get_clocks native_clk]\n"));
+  ASSERT_TRUE(WriteTextFile(fixture.configPath(), R"json({
+  "root_input_slew": 0.02,
+  "max_cap": 0.5,
+  "max_buf_tran": 0.5,
+  "max_sink_tran": 0.5,
+  "max_fanout": 8,
+  "routing_layer": [1],
+  "buffer_type": ["BUF_X1"]
+})json"));
+
+  ASSERT_TRUE(icts::CTSAPI::init(fixture.configPath().string(), fixture.workDir().string()).ok());
+  const auto source = CTSDM.getClockTimingContext("native_clk", "clk_net");
+  ASSERT_TRUE(source);
+  const auto graph = CTSDM.getFastSTA().collectClockGraph(*source);
+  ASSERT_TRUE(graph);
+  const auto pin = std::ranges::find(graph->nodes, "child1/A", &icts::FastStaClockGraphNode::name);
+  ASSERT_NE(pin, graph->nodes.end());
+  EXPECT_TRUE(std::ranges::any_of(pin->timing_states, [](const auto& timing) { return timing.slew_ns > 100.0; }));
+
+  const auto result = icts::Synthesis::run();
+  ASSERT_TRUE(result.success) << result.failure_reason;
+  const auto committed = CTSDM.getClockTimingContext("native_clk", "clk_net");
+  ASSERT_TRUE(committed);
+  const auto& sta = CTSDM.getFastSTA();
+  const auto electrical = sta.queryClockElectricalScope(*committed);
+  ASSERT_TRUE(electrical);
+  for (const auto net : electrical->net_ids) {
+    const auto cap = sta.queryCapStatus(*committed, net);
+    const auto fanout = sta.queryFanoutStatus(*committed, net);
+    ASSERT_TRUE(cap && fanout);
+    EXPECT_FALSE(cap->violated) << cap->net_name;
+    EXPECT_FALSE(fanout->violated) << fanout->net_name;
+  }
+  const auto slews = sta.collectSlewStatuses(*committed, electrical->node_ids);
+  ASSERT_TRUE(slews);
+  EXPECT_TRUE(std::ranges::none_of(*slews, &icts::FastStaSlewStatus::violated));
+}
+
+TEST(CTSAPILifecycleTest, OverloadedPreexistingClockInverterSynthesizesDownstreamRegionWithoutSlewDrv)
+{
+  const ScopedNativeClockExternalIdb fixture("overloaded_traced_inv");
+  ASSERT_TRUE(fixture.ready());
+  const auto dir = fixture.configPath().parent_path();
+  {
+    const auto liberty_path = dir / "native.lib";
+    std::ifstream lib_in(liberty_path);
+    std::string liberty((std::istreambuf_iterator<char>(lib_in)), std::istreambuf_iterator<char>());
+    const std::string inv_old = R"lib(  cell (INV_X1) {
+    area : 1.0;
+    pin (A) {
+      direction : input;
+      capacitance : 0.01;
+    }
+    pin (Y) {
+      direction : output;
+      function : "!A";
+      max_capacitance : 1.0;
+    }
+  })lib";
+    const std::string inv_new = R"lib(  cell (INV_X1) {
+    area : 1.0;
+    pin (A) {
+      direction : input;
+      capacitance : 0.01;
+      max_transition : 1.0;
+    }
+    pin (Y) {
+      direction : output;
+      function : "!A";
+      max_capacitance : 1.0;
+      timing () {
+        related_pin : "A";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        cell_rise (delay_template) {
+          index_1 ("0.01, 1.0");
+          index_2 ("0.01, 0.10");
+          values ("0.02, 0.12", "0.04, 0.16");
+        }
+        cell_fall (delay_template) {
+          index_1 ("0.01, 1.0");
+          index_2 ("0.01, 0.10");
+          values ("0.02, 0.12", "0.04, 0.16");
+        }
+        rise_transition (delay_template) {
+          index_1 ("0.01, 1.0");
+          index_2 ("0.01, 0.10");
+          values ("0.04, 0.70", "0.06, 0.80");
+        }
+        fall_transition (delay_template) {
+          index_1 ("0.01, 1.0");
+          index_2 ("0.01, 0.10");
+          values ("0.04, 0.70", "0.06, 0.80");
+        }
+      }
+    }
+  })lib";
+    const auto inv_pos = liberty.find(inv_old);
+    ASSERT_NE(inv_pos, std::string::npos);
+    liberty.replace(inv_pos, inv_old.size(), inv_new);
+    ASSERT_TRUE(WriteTextFile(liberty_path, liberty));
+  }
+  ASSERT_TRUE(WriteTextFile(fixture.configPath(), R"json({
+  "root_input_slew": 0.02,
+  "max_cap": 1.0,
+  "max_buf_tran": 0.5,
+  "max_sink_tran": 0.5,
+  "max_fanout": 32,
+  "routing_layer": [1],
+  "buffer_type": ["BUF_X1"]
+})json"));
+
+  ASSERT_TRUE(icts::CTSAPI::init(fixture.configPath().string(), fixture.workDir().string()).ok());
+  const auto* pre_leaf = CTSDM.getDesign().findNet("traced_leaf");
+  ASSERT_NE(pre_leaf, nullptr);
+  EXPECT_EQ(pre_leaf->get_loads().size(), 13U);
+
+  const auto result = icts::Synthesis::run();
+  ASSERT_TRUE(result.success) << result.failure_reason;
+  const auto* post_leaf = CTSDM.getDesign().findNet("traced_leaf");
+  ASSERT_NE(post_leaf, nullptr);
+  EXPECT_LT(post_leaf->get_loads().size(), 13U);
+
   const auto committed = CTSDM.getClockTimingContext("native_clk", "clk_net");
   ASSERT_TRUE(committed);
   const auto& sta = CTSDM.getFastSTA();

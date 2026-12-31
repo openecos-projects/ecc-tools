@@ -103,6 +103,18 @@ PowerGrid buildPowerGridBruteForceOracle(const Design& design, const Technology&
         if (detail::wireIntersectionPoint(wires[i], wires[j], cross)) {
           tryPt(cross);
         }
+        Point pi_abut;
+        Point pj_abut;
+        int32_t abut_width = 0;
+        if (detail::parallelWireAbutmentBridge(wires[i], wires[j], pi_abut, pj_abut, abut_width)) {
+          const std::size_t ni = getNode(wires[i].layer_id, pi_abut, false);
+          const std::size_t nj = getNode(wires[j].layer_id, pj_abut, false);
+          addUnique(seg_nodes[i], ni);
+          addUnique(seg_nodes[j], nj);
+          if (ni != nj) {
+            bridges.push_back({ni, nj, wires[i].layer_id, wires[i].layer_name, abut_width});
+          }
+        }
       }
     }
 

@@ -32,6 +32,7 @@
 #include "IdbCellMaster.h"
 #include "IdbDesign.h"
 #include "IdbGroup.h"
+#include "IdbHalo.h"
 #include "IdbInstance.h"
 #include "IdbLayout.h"
 #include "IdbOrientTransform.h"
@@ -388,6 +389,93 @@ TEST_F(WrapperPlacementTestInterface, ExtractsGroupFenceMembershipFromParsedDefG
   const auto free_fence = def_wrapper.queryInstFenceRects("u_free");
   ASSERT_TRUE(free_fence.has_value());
   EXPECT_TRUE(free_fence->empty());
+}
+
+TEST_F(WrapperPlacementTestInterface, ExtractsMacroPlacementHalosFromIdbAndParsedDef)
+{
+  auto* macro = _layout.get_cell_master_list()->set_cell_master("SRAM_BLK");
+  macro->set_type(idb::CellMasterType::kBlock);
+  macro->set_width(800);
+  macro->set_height(600);
+
+  auto* hard_inst = _design.get_instance_list()->add_instance("u_sram_hard");
+  hard_inst->set_cell_master(macro);
+  hard_inst->set_orient(idb::IdbOrient::kN_R0);
+  hard_inst->set_status(idb::IdbPlacementStatus::kFixed);
+  hard_inst->set_coodinate(1000, 600, false);
+  hard_inst->set_bounding_box();
+  auto* hard_halo = hard_inst->set_halo();
+  ASSERT_NE(hard_halo, nullptr);
+  hard_halo->set_soft(false);
+  hard_halo->set_extend_lef(200);
+  hard_halo->set_extend_bottom(100);
+  hard_halo->set_extend_right(300);
+  hard_halo->set_extend_top(400);
+
+  auto* soft_inst = _design.get_instance_list()->add_instance("u_sram_soft");
+  soft_inst->set_cell_master(macro);
+  soft_inst->set_orient(idb::IdbOrient::kN_R0);
+  soft_inst->set_status(idb::IdbPlacementStatus::kFixed);
+  soft_inst->set_coodinate(2600, 600, false);
+  soft_inst->set_bounding_box();
+  auto* soft_halo = soft_inst->set_halo();
+  ASSERT_NE(soft_halo, nullptr);
+  soft_halo->set_soft(true);
+  soft_halo->set_extend_lef(100);
+  soft_halo->set_extend_bottom(100);
+  soft_halo->set_extend_right(100);
+  soft_halo->set_extend_top(100);
+
+  for (const bool footprints_only : {false, true}) {
+    const auto env = _wrapper.queryClockPlacementEnvironment(footprints_only);
+    ASSERT_TRUE(env.has_value());
+    if (footprints_only) {
+      ASSERT_EQ(env->footprints.size(), 2U);
+      EXPECT_EQ(env->footprints[0].bounds, (icts::Rect<int>{1000, 600, 1800, 1200}));
+    } else {
+      ASSERT_EQ(env->placed_instances.size(), 2U);
+      EXPECT_EQ(env->placed_instances[0].bounds, (icts::Rect<int>{1000, 600, 1800, 1200}));
+    }
+    ASSERT_EQ(env->blockages.size(), 2U);
+    EXPECT_EQ(env->blockages[0].bounds, (icts::Rect<int>{800, 500, 2100, 1600}));
+    EXPECT_FALSE(env->blockages[0].soft);
+    EXPECT_FALSE(env->blockages[0].max_density.has_value());
+    EXPECT_EQ(env->blockages[1].bounds, (icts::Rect<int>{2500, 500, 3500, 1300}));
+    EXPECT_TRUE(env->blockages[1].soft);
+    EXPECT_FALSE(env->blockages[1].max_density.has_value());
+  }
+
+  const auto def_path = std::filesystem::temp_directory_path() / "icts_wrapper_macro_halo_test.def";
+  {
+    std::ofstream def_file(def_path);
+    def_file << "VERSION 5.8 ;\n"
+                "DESIGN macro_halo_design ;\n"
+                "UNITS DISTANCE MICRONS 1000 ;\n"
+                "DIEAREA ( 0 0 ) ( 4200 2400 ) ;\n"
+                "COMPONENTS 2 ;\n"
+                "- u_sram_hard SRAM_BLK + FIXED ( 1000 600 ) N + HALO 200 100 300 400 ;\n"
+                "- u_sram_soft SRAM_BLK + FIXED ( 2600 600 ) N + HALO SOFT 100 100 100 100 ;\n"
+                "END COMPONENTS\n"
+                "END DESIGN\n";
+  }
+
+  idb::IdbDefService parsed_def(&_layout);
+  idb::DefRead reader(&parsed_def);
+  const bool ok = reader.createDb(def_path.c_str());
+  std::filesystem::remove(def_path);
+  ASSERT_TRUE(ok);
+
+  icts::Wrapper def_wrapper;
+  def_wrapper.set_idb_layout(&_layout);
+  def_wrapper.set_idb_design(parsed_def.get_design());
+
+  const auto def_env = def_wrapper.queryClockPlacementEnvironment();
+  ASSERT_TRUE(def_env.has_value());
+  ASSERT_EQ(def_env->blockages.size(), 2U);
+  EXPECT_EQ(def_env->blockages[0].bounds, (icts::Rect<int>{800, 500, 2100, 1600}));
+  EXPECT_FALSE(def_env->blockages[0].soft);
+  EXPECT_EQ(def_env->blockages[1].bounds, (icts::Rect<int>{2500, 500, 3500, 1300}));
+  EXPECT_TRUE(def_env->blockages[1].soft);
 }
 
 }  // namespace

@@ -106,7 +106,7 @@ bool violatesFixedCutEOL(const Database& db, int32_t net_idx, const PlanarCoord&
   const int32_t reach = std::max(db.get_detection_distance(), fixedCutEOLReach(db.get_cut_layer_list()[cut_layer]));
   const auto query = RTUTIL.convertToBGRectInt(RTUTIL.getEnlargedRect(RTUTIL.getBoundingBox({enclosure, obs}), reach));
   for (auto hit = it->second.qbegin(bgi::intersects(query)); hit != it->second.qend(); ++hit) {
-    env.push_back(RTI.getIDSShape(hit->second.first, hit->second.second->getRealLayerRect(), true));
+    env.push_back(RTI.getIDSShape(hit->second.first, hit->second.second, true));
   }
   if (env.empty()) {
     return false;
@@ -143,16 +143,21 @@ bool DataManager::hasFixedCutObstacleConflict(int32_t net_idx, const PlanarCoord
       for (auto hit = tree.qbegin(bgi::intersects(query)); hit != tree.qend(); ++hit) {
         const auto& box = hit->first;
         const PlanarRect obs(box.min_corner().x(), box.min_corner().y(), box.max_corner().x(), box.max_corner().y());
-        if (test(hit->second.first, obs)) {
+        if (test(hit->second.first, obs, hit->second.second)) {
           return true;
         }
       }
       return false;
     };
-    const auto same_layer = [&](int32_t obs_net, const PlanarRect& obs) {
+    const auto same_layer = [&](int32_t obs_net, const PlanarRect& obs, const EXTLayerRect* obs_ptr) {
       const CutGaps gap(cut, obs);
       if (obs_net == net_idx) {
         return gap.overlap() && cut != obs;
+      }
+      if (obs_net == -1) {
+        if (const Obstacle* def_obs = findObstacle(obs_ptr, false); def_obs != nullptr && def_obs->is_def_blockage()) {
+          return gap.overlap() || (def_obs->get_min_spacing() > 0 && gap.closerThan(def_obs->get_min_spacing()));
+        }
       }
       if (gap.overlap() || hasCutSpacingConflict(cut, obs, same_base)) {
         return true;
@@ -173,7 +178,14 @@ bool DataManager::hasFixedCutObstacleConflict(int32_t net_idx, const PlanarCoord
         return false;
       }
       return conflicts(tree->second, static_cast<int32_t>(std::min<int64_t>(reach, INT32_MAX)),
-                       [&](int32_t obs_net, const PlanarRect& obs) { return obs_net != net_idx && hasCutSpacingConflict(cut, obs, rules); });
+                       [&](int32_t obs_net, const PlanarRect& obs, const EXTLayerRect* obs_ptr) {
+                         if (obs_net == -1) {
+                           if (const Obstacle* def_obs = findObstacle(obs_ptr, false); def_obs != nullptr && def_obs->is_def_blockage()) {
+                             return false;
+                           }
+                         }
+                         return obs_net != net_idx && hasCutSpacingConflict(cut, obs, rules);
+                       });
     };
     if (adjacent(-1) || adjacent(1)) {
       return true;
@@ -1592,6 +1604,7 @@ void DataManager::checkObstacleList()
 {
   Die& die = _database.get_die();
   std::vector<RoutingLayer>& routing_layer_list = _database.get_routing_layer_list();
+  std::vector<CutLayer>& cut_layer_list = _database.get_cut_layer_list();
   std::vector<Obstacle>& routing_obstacle_list = _database.get_routing_obstacle_list();
   std::vector<Obstacle>& cut_obstacle_list = _database.get_cut_obstacle_list();
 
@@ -1611,7 +1624,7 @@ void DataManager::checkObstacleList()
         || die.get_real_ur_y() < obstacle.get_real_ur_y()) {
       // log
       RTLOG.error(Loc::current(), "The obstacle '(", obstacle.get_real_ll_x(), " , ", obstacle.get_real_ll_y(), ") - (", obstacle.get_real_ur_x(), " , ",
-                  obstacle.get_real_ur_y(), ") ", routing_layer_list[obstacle.get_layer_idx()].get_layer_name(), "' is wrong! Die '(", die.get_real_ll_x(),
+                  obstacle.get_real_ur_y(), ") ", cut_layer_list[obstacle.get_layer_idx()].get_layer_name(), "' is wrong! Die '(", die.get_real_ll_x(),
                   " , ", die.get_real_ll_y(), ") - (", die.get_real_ur_x(), " , ", die.get_real_ur_y(), ")'");
     }
   }

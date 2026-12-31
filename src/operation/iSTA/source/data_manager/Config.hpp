@@ -36,7 +36,7 @@ class Config
   bool input_pins = false;  // Show intermediate inputs in text timing paths.
   int32_t output_timing_reports = 1;
   int32_t output_timing_features = 1;
-  bool output_sdf = true;
+  bool output_sdf = false;
   bool output_parasitic_usage = false;
   int32_t timing_path_limit = 20;
   // Legacy configuration inputs; ordinary RC propagation is used for either value.

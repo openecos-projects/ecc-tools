@@ -894,6 +894,27 @@ void IOPlacer::placeIOCell()
 void IOPlacer::placePins(bool from_file)
 {
   auto& db = FPDM.getDatabase();
+  {
+    const auto& masters = db.get_cell_master_map();
+    size_t unplaced_pad_count = 0;
+    std::string first_unplaced_pad;
+    for (const auto& inst : db.get_instance_list()) {
+      if (inst.is_delete_instance() || !inst.is_from_netlist() || inst.get_placed()) {
+        continue;
+      }
+      auto it = masters.find(inst.get_master_name());
+      if (it != masters.end() && (it->second.get_pad() || it->second.get_pad_filler() || it->second.get_corner())) {
+        ++unplaced_pad_count;
+        if (first_unplaced_pad.empty()) {
+          first_unplaced_pad = inst.get_name();
+        }
+      }
+    }
+    if (unplaced_pad_count > 0) {
+      FPLOG.errorWithCode(Logger::kInfeasible, Loc::current(), "Cannot run io_pin placement with ", unplaced_pad_count,
+                          " unplaced netlist CLASS PAD IO cell(s) (e.g. '", first_unplaced_pad, "'); configure io_placer.mode = 'io_cell'.");
+    }
+  }
   std::vector<IOPin*> signals;
   for (auto& pin : db.get_io_pin_list()) {
     if (!pin.get_special_net()) {

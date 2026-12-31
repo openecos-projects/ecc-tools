@@ -93,7 +93,7 @@ void DataManager::readConfig(std::map<std::string, std::any>& config_map)
       throw std::invalid_argument(key + " must be 0 or 1");
     return *value != 0;
   };
-  config.output_sdf = read_switch("-output_sdf", true);
+  config.output_sdf = read_switch("-output_sdf", false);
   config.input_pins = read_switch("-input_pins", false);
   config.output_timing_reports = STAUTIL.getConfigValue<int32_t>(config_map, "-output_timing_reports", 1);
   config.output_timing_features = STAUTIL.getConfigValue<int32_t>(config_map, "-output_timing_features", 1);

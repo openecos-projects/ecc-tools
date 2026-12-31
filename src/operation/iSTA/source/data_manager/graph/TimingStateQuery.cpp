@@ -249,7 +249,7 @@ bool TimingStateQuery::isSequentialClockPin(const std::string& pin_name)
     return false;
   }
   Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
-  return instance.get_is_sequential() && pin_name == instance.get_clock_pin_name();
+  return instance.get_is_sequential() && instance.isClockPin(pin_name);
 }
 
 double TimingStateQuery::getClockArrival(const std::string& pin_name, AnalysisType analysis_type)
@@ -824,7 +824,21 @@ bool TimingStateQuery::isRegisterEndPoint(const std::string& end_point)
     return false;
   }
   Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
-  return instance.get_is_sequential() && hasClockPoint(instance.get_clock_pin_name()) && end_point == instance.get_data_pin_name();
+  if (!instance.get_is_sequential()) {
+    return false;
+  }
+  if (end_point == instance.get_data_pin_name() && hasClockPoint(instance.get_clock_pin_name())) {
+    return true;
+  }
+  for (TimingCheckArc& timing_check_arc : instance.get_check_arc_list()) {
+    if (timing_check_arc.get_data_port() == end_point) {
+      const std::string& clk_pin = timing_check_arc.get_clock_port().empty() ? instance.get_clock_pin_name() : timing_check_arc.get_clock_port();
+      if (hasClockPoint(clk_pin)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 bool TimingStateQuery::isTimingCheckEndPoint(const std::string& end_point)
@@ -837,12 +851,15 @@ bool TimingStateQuery::isTimingCheckEndPoint(const std::string& end_point)
     return false;
   }
   Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
-  if (!instance.get_is_sequential() || !hasClockPoint(instance.get_clock_pin_name())) {
+  if (!instance.get_is_sequential()) {
     return false;
   }
   for (TimingCheckArc& timing_check_arc : instance.get_check_arc_list()) {
     if (timing_check_arc.get_data_port() == end_point) {
-      return true;
+      const std::string& clk_pin = timing_check_arc.get_clock_port().empty() ? instance.get_clock_pin_name() : timing_check_arc.get_clock_port();
+      if (hasClockPoint(clk_pin)) {
+        return true;
+      }
     }
   }
   return false;

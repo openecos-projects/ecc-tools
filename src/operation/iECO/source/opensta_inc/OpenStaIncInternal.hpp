@@ -133,6 +133,7 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
   TimingMetrics evaluateTrialScope(uint64_t scope_id) override;
   TrialTimingResult evaluateTrialScopeDetailed(uint64_t scope_id,
                                                TrialAccuracy accuracy) override;
+  void commitTrialScope(uint64_t scope_id) override;
   void endTrialScope(uint64_t scope_id) override;
 
   // --- Pin & Global Timing Queries ---
@@ -227,16 +228,21 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
  private:
   struct SavedPiElmoreEntry {
     PinId drvr_pin = kInvalidId;
-    int rf_idx = 0;
-    int mm_idx = 0;
+    int rf_idx = 0;  // 0=rise, 1=fall
+    int mm_idx = 0;  // 0=max, 1=min
     float c2 = 0.0f;
     float rpi = 0.0f;
     float c1 = 0.0f;
+    bool is_reduced = false;
     std::vector<std::pair<PinId, float>> load_elmores;
   };
 
+  struct SavedPiElmoreNet {
+    std::vector<SavedPiElmoreEntry> entries;
+  };
   struct SavedRcSnapshot {
     std::shared_ptr<const NetRcTree> rc[2];
+    std::shared_ptr<const SavedPiElmoreNet> pi_elmore[2];
     bool has_rc[2] = {false, false};
     bool was_dirty[2] = {false, false};
     std::shared_ptr<const NetRcTree> spef_net_rc[2];
@@ -254,6 +260,11 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
     PointDbu loc{};
     Orient ori = Orient::kN;
     bool valid = false;
+  };
+
+  struct InstGeomSnap {
+    PointDbu loc;
+    Orient orient = Orient::kN;
   };
 
   struct FastEquivSwapRec {
@@ -275,6 +286,11 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
     std::vector<sta::ArcDelay> delays;
   };
 
+  struct SavedPinSlewState {
+    bool viol = false;
+    std::array<float, 2> late_slew = {opensta_detail::kNegInf, opensta_detail::kNegInf};
+  };
+
   struct TrialFrame {
     uint64_t scope_id = 0;
     uint64_t orig_tx_id = 0;
@@ -284,7 +300,7 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
     std::unordered_set<InstId> touched_insts;
     std::unordered_set<NetId> touched_nets;
     std::unordered_map<NetId, SavedRcSnapshot> saved_rc;
-    std::unordered_map<PinId, bool> saved_slew_viol;
+    std::unordered_map<PinId, SavedPinSlewState> saved_slew_viol;
     std::unordered_map<NetId, bool> saved_cap_viol;
     std::unordered_map<NetId, bool> saved_fo_viol;
     std::vector<PinId> dcalc_drvr_pins;
@@ -304,9 +320,17 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
     size_t orig_inst_slots = 0;
     size_t orig_net_slots = 0;
     size_t orig_pin_slots = 0;
+    uint64_t start_tx_id = 0;
+    size_t start_tx_cmd_count = 0;
+    uint64_t start_commit_count = 0;
+    uint64_t start_rollback_count = 0;
+    std::unordered_map<InstId, InstGeomSnap> start_inst_geom;
+    std::unordered_map<InstId, InstGeomSnap> trial_inst_geom;
     TimingMetrics saved_metrics;
     bool had_structural_mutation = false;
     bool structural_preamble_dirty = false;
+    bool had_design_diff_at_eval = false;
+    bool explicitly_committed = false;
     bool allow_seq_launch_delta = false;
     bool requires_full_timing = false;
     bool used_local_eval = false;
@@ -412,6 +436,7 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
   void syncAllDirtyParasiticsToSta(const std::unordered_set<NetId>& extra_nets,
                                    std::unordered_set<NetId>& rc_changed_nets);
   void applyNetRcTreeToParasitics(NetId nid, int corner_idx, sta::Parasitics* parasitics);
+  void materializeSpefNetIfNeeded(NetId nid);
   void ensureSeparateEarlyParasitics();
   void invalidateStaNet(NetId nid, bool delete_reduced);
   bool applyFastEquivSwapInPlace(InstId iid, sta::Instance* sinst, MasterId target_mid,
@@ -455,13 +480,18 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
   void invalidateGenclksIfNetTouched(const sta::Net* net);
   void ensureTimingUpdated(bool need_requireds) const;
   void runIncrementalUpdateImpl(bool need_requireds);
-  void refreshPinSlewViol(PinId pid);
+  bool refreshPinSlewViol(PinId pid);
   void refreshNetDrvViol(NetId nid);
+  void savePinSlewForTrial(TrialFrame& frame, PinId pid);
+  void refreshDrvSetsIncremental(const std::unordered_set<NetId>& seed_nets,
+                                 const std::unordered_set<InstId>& touched_insts,
+                                 TrialFrame* record_frame);
   void rebuildDrvViolSets();
   void recomputeGlobalMetrics(MeasuredEndpointPins* measured = nullptr);
   void invalidateEndpointCache();
   void eraseCachedEndpointVertex(sta::Vertex* v);
   void refreshClockNetCache();
+  void syncClockNetCacheIfNeeded();
   void readSearchVertexArrivals(sta::Vertex* v, CornerMode mode, float& out_r, float& out_f) const;
   void readSearchVertexRequireds(sta::Vertex* v, CornerMode mode, float& out_r, float& out_f) const;
   PinPathTiming readPinPathTiming(PinId pin, CornerMode mode, const sta::RiseFall* rf) const;
@@ -541,10 +571,14 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
   std::vector<std::vector<PinId>> synced_net_pins_;
   std::vector<sta::Pin*> pin_to_sta_;
   std::vector<NetId> synced_pin_net_;
+  std::vector<uint32_t> synced_pin_net_pos_;
+  std::vector<std::array<float, 2>> cached_pin_late_slew_;
   std::unordered_map<const sta::Pin*, PinId> sta_pin_to_id_;
+  std::unordered_set<PinId> dirty_pins_;
 
   // Parasitic RC trees managed via setNetRcTree / setNetRcTreeForCorner
   std::vector<std::shared_ptr<const NetRcTree>> rc_trees_[2];
+  std::vector<std::shared_ptr<const SavedPiElmoreNet>> pi_elmore_backups_[2];
   std::vector<uint8_t> has_rc_tree_[2];
   std::vector<uint8_t> rc_dirty_[2];
 
@@ -580,6 +614,7 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
 
   // Cached clock-net bitmap refreshed on attach/sync/clock-mode change for O(1) queries
   std::vector<uint8_t> cached_is_clk_net_;
+  uint64_t synced_clk_net_version_ = 0;
   uint64_t reconciled_topo_seq_ = 0;
 
   // Cached O(1) generated-clock protection index rebuilt after timing/Genclks updates
