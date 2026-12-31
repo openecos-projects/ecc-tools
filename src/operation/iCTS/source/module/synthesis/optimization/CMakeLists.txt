@@ -16,6 +16,7 @@ add_library(
   ClockOptPassRunner.cc
   ClockOptPassRunnerPreCp2.cc
   ClockOptPassRunnerSteps.cc
+  ClockGateLeakageRecoveryProduction.cc
   ClockOptTrial.cc
   ClockOptTrialSteps.cc
   ClockOptPass.cc

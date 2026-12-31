@@ -6,6 +6,8 @@ add_library(
   ClockGateResize.cc
   ClockGateResizeHold.cc
   ClockGateResizeRestore.cc
+  ClockGateLeakageRecovery.cc
+  ClockGateLeakageRecovery.hh
   SinkClassifier.cc
 )
 
@@ -19,6 +21,7 @@ target_link_libraries(
   icts_source_data_manager_adapter_fast_sta_liberty
   icts_source_data_manager_config
   icts_source_data_manager_io
+  icts_source_data_manager_policy
   icts_source_module_routing_legalization
   icts_source_module_synthesis_clustering
   icts_source_module_synthesis_realization

@@ -112,7 +112,7 @@ auto acceptClock(Checkpoint, const ClockEvalState&, const ClockEvalState&, doubl
 auto certifyPreDelayGateResize(DataManager&, Design&, ClockLayout&, ClockOptContext&, std::optional<FastStaContextId>, ScopedFastStaContext&,
                                const std::unordered_set<std::string>&, bool&, const RouteLoads*) -> bool;
 auto verifyPlacement(const Design&, const Wrapper&) -> ClockCellPlacementStatus;
-auto makeClockEnvironment(const ClockOptContext&, const ClockEvalState&, std::optional<StageTimingModel>&) -> ClockOptEnv;
+auto makeClockEnvironment(const ClockOptContext&, const ClockEvalState&, std::optional<StageTimingModel>&, bool recovery_pool = false) -> ClockOptEnv;
 auto makeFailureSummary(std::string) -> OptimizationSummary;
 auto repairMaterializedViolations(Design&, ClockLayout&, ClockOptContext&, const std::vector<ClockEvalState>&, bool, std::unordered_set<std::string>&,
                                   std::vector<bool>* = nullptr) -> std::optional<EditCounts>;
@@ -120,6 +120,8 @@ auto runCheckpoint(Checkpoint, ClockTreeModel&, const ClockEvalState&, double, L
                    const ElectricalStallState*) -> void;
 auto areaCeiling(Checkpoint, const ClockEvalState&, const ClockOptEnv&, double) -> double;
 auto ExceedsSkewTarget(const TimingWindow&, double) -> bool;
+auto RunClockGateLeakageRecoveryProduction(DataManager&, std::unique_ptr<Design>&, ClockLayout&, std::optional<std::vector<ClockEvalState>>&,
+                                           std::optional<ClockOptContext>&, ScopedFastStaContext&) -> bool;
 auto runOptimizeClockTree(DataManager&, std::unique_ptr<Design>&, ClockLayout&, bool, ScopedFastStaContext*, ClockPlacementCache*,
                           std::unordered_set<std::string>*, ClockGateResizeBaseline*, std::vector<std::pair<std::string, std::string>>*, ScopedFastStaContext*)
     -> OptimizationSummary;

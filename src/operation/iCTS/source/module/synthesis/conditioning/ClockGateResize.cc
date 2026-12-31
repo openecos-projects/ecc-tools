@@ -64,7 +64,6 @@ auto collectMember(const Design& design, const Wrapper& wrapper, const ClockProp
   const auto action = gate ? InstEditAction::kResizeClockGate : InstEditAction::kResize;
   if (inst == nullptr || arc.input_pin == nullptr || arc.output_pin == nullptr || arc.origin != ClockPropagationOrigin::kTracedInput
       || design.preexisting_clock_edits().inst_edits.contains(inst->get_name()) || inst->get_placement_status() != PlacementStatus::kPlaced
-      || inst->is_size_only()
       || !JudgeInstEdit(
               *inst, action,
               {.constraints_unresolved = !design.edit_constraints_resolved(),

@@ -51,9 +51,27 @@ namespace {
 
 // The externally configurable surface: the values a design owner decides.
 // Unrecognized keys are reported as warnings and ignored.
-constexpr std::array<std::string_view, 16> kSupportedConfigKeys = {
-    "skew_bound", "max_buf_tran",      "root_input_slew", "max_sink_tran", "max_cap",        "max_fanout", "routing_layer",    "buffer_type",
-    "wire_width", "sink_latency_file", "enable_clock_gate_resize", "captab_file",     "itf_file",      "layer_map_file", "rc_corner",  "rc_temperature_c",
+constexpr std::array<std::string_view, 20> kSupportedConfigKeys = {
+    "skew_bound",
+    "max_buf_tran",
+    "root_input_slew",
+    "max_sink_tran",
+    "max_cap",
+    "max_fanout",
+    "routing_layer",
+    "buffer_type",
+    "wire_width",
+    "sink_latency_file",
+    "enable_clock_gate_resize",
+    "captab_file",
+    "itf_file",
+    "layer_map_file",
+    "rc_corner",
+    "rc_temperature_c",
+    "clock_buffer_types",
+    "clock_inverter_types",
+    "clock_gate_types",
+    "vt_class_order",
 };
 
 template <std::size_t N>
@@ -290,8 +308,23 @@ auto ApplyRoutingLayersIfPresent(const nlohmann::json& json, Config& config, con
 auto ApplyBufferTypesIfPresent(const nlohmann::json& json, Config& config) -> void
 {
   if (json.contains("buffer_type")) {
-    config.set_buffer_types(parse_string_list(json.at("buffer_type")));
+    const auto types = parse_string_list(json.at("buffer_type"));
+    config.set_buffer_types(types);
+    config.set_clock_buffer_types(types);
   }
+}
+
+auto ApplyClockCellPolicyConfig(const nlohmann::json& json, Config& config) -> void
+{
+  const auto apply = [&](const char* key, auto setter) -> void {
+    if (json.contains(key)) {
+      (config.*setter)(parse_string_list(json.at(key)));
+    }
+  };
+  apply("clock_buffer_types", &Config::set_clock_buffer_types);
+  apply("clock_inverter_types", &Config::set_clock_inverter_types);
+  apply("clock_gate_types", &Config::set_clock_gate_types);
+  apply("vt_class_order", &Config::set_vt_class_order);
 }
 
 auto ParseRcModelConfig(const nlohmann::json& json, Config& config, const std::string& json_file) -> bool
@@ -404,6 +437,7 @@ auto Config::parse(const std::string& json_file) -> bool
     return false;
   }
   ApplyBufferTypesIfPresent(json, *this);
+  ApplyClockCellPolicyConfig(json, *this);
   if (!ApplyDoubleIfPresent(json, "wire_width", *this, &Config::set_wire_width, json_file)) {
     return false;
   }

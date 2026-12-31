@@ -243,8 +243,8 @@ auto upgradeSharedClockBuffer(Design& design, ClockLayout& layout, const Design&
   for (const auto* net : shared_nets) {
     auto* output = net == nullptr ? nullptr : net->get_driver();
     auto* inst = output == nullptr ? nullptr : output->get_inst();
-    if (inst == nullptr || !inst->is_buffer() || input.findInst(inst->get_name()) != nullptr || cache == nullptr || !inst->get_orientation()
-        || inst->get_placement_status() == PlacementStatus::kFixed || inst->get_placement_status() == PlacementStatus::kCover)
+    if (inst == nullptr || inst->is_dont_touch() || !inst->is_buffer() || input.findInst(inst->get_name()) != nullptr || cache == nullptr
+        || !inst->get_orientation() || inst->get_placement_status() == PlacementStatus::kFixed || inst->get_placement_status() == PlacementStatus::kCover)
       continue;
     const auto key = inst->get_name();
     if (exhausted_buffers.contains(key))

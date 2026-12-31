@@ -109,7 +109,7 @@ struct TrialTransaction
         peers(proposals),
         stall(stalled),
         before(requireRetained(state.retained)[index]),
-        environment(makeClockEnvironment(requireFacts(state.facts), before, clock_timing))
+        environment(makeClockEnvironment(requireFacts(state.facts), before, clock_timing, checkpoint == Checkpoint::kPowerAreaRecovery))
   {
   }
 

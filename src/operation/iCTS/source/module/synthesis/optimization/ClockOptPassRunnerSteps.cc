@@ -46,6 +46,7 @@
 #include "design/Design.hh"
 #include "io/Wrapper.hh"
 #include "routing/legalization/ClockCellPlacement.hh"
+#include "synthesis/conditioning/ClockGateLeakageRecovery.hh"
 #include "synthesis/conditioning/ClockGateResize.hh"
 #include "synthesis/realization/ClockLayoutProjection.hh"
 #include "utility/Utility.hh"
@@ -592,9 +593,8 @@ class PassRunnerTransaction
 
   auto checkBoundaryPadding() -> bool
   {
-    if (!retained_.has_value() || !facts_.has_value()) {
+    if (!retained_.has_value() || !facts_.has_value())
       return false;
-    }
     auto& retained = retained_.value();
     auto& facts = facts_.value();
     for (std::size_t i = 0; i < retained.size(); ++i) {
@@ -610,7 +610,6 @@ class PassRunnerTransaction
     }
     return true;
   }
-
   auto runCheckpointsWithProgress() -> bool
   {
     if (!retained_.has_value() || !facts_.has_value()) {
@@ -627,6 +626,9 @@ class PassRunnerTransaction
         history_.pop_back();
         progress_.pop_back();
       }
+      if (checkpoint == Checkpoint::kPowerAreaRecovery
+          && !RunClockGateLeakageRecoveryProduction(manager_, retained_design_, layout_, retained_, facts_, retained_context_))
+        return false;
     }
     if (before_gate_resizes_)
       before_gate_resizes_->routes.reset();

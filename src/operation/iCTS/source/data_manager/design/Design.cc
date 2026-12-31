@@ -565,7 +565,7 @@ auto Design::stageClockGateResize(const Clock& clock, const PreexistingInstEdit&
       || edit.resize_output != arc->output_pin->get_name() || edit.resize_pin_bindings.empty() || _preexisting_clock_edits.inst_edits.contains(edit.inst_name)
       || !edit.new_orientation || edit.new_orientation != edit.original_orientation || edit.original_master != inst->get_cell_master()
       || edit.original_location != inst->get_location() || edit.placement_only
-      || (inst->get_orientation() && inst->get_orientation() != edit.original_orientation) || edit.original_master == edit.new_master || inst->is_size_only()
+      || (inst->get_orientation() && inst->get_orientation() != edit.original_orientation) || edit.original_master == edit.new_master
       || !JudgeInstEdit(*inst, action, {.constraints_unresolved = !_edit_constraints_resolved}).allowed) {
     return false;
   }

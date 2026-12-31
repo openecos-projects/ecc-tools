@@ -10,7 +10,7 @@
 //
 // THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
 // EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO, NON-INFRINGEMENT,
-// FITNESS FOR A PARTICULAR PURPOSE, OR NONINFRINGEMENT.
+// FITNESS FOR A PARTICULAR PURPOSE.
 //
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
@@ -19,6 +19,16 @@
 #include "Logger.hh"
 
 namespace icts {
+
+auto clockKindName(SdcClockDecl::Kind kind) -> const char*
+{
+  return kind == SdcClockDecl::Kind::kGenerated ? "generated" : "primary";
+}
+
+auto hasTimingConstraints(const SdcClockData& constraints) -> bool
+{
+  return !constraints.clocks.empty() || !constraints.case_analyses.empty() || !constraints.clock_transitions.empty() || !constraints.propagated_clocks.empty();
+}
 
 auto tightenUndecidableClockPeriods(SdcClockData& data, const ClockTraceBuild& trace, std::map<std::string, double>& periods) -> void
 {

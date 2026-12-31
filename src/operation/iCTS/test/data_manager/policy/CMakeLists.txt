@@ -1,0 +1,10 @@
+icts_add_test_executable(
+  icts_test_data_manager_policy
+  SOURCES
+    ${ICTS_TEST}/data_manager/policy/ClockCellPolicyTest.cc
+    ${ICTS_TEST}/data_manager/policy/ClockCellPolicyBlankVTTest.cc
+    ${ICTS_TEST}/data_manager/policy/ClockGateLeakageRecoveryTest.cc
+  LIBS
+    icts_source_data_manager_policy
+    icts_source_data_manager_config
+)
