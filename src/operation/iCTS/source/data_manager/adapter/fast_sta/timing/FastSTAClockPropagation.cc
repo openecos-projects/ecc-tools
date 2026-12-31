@@ -799,14 +799,85 @@ auto propagateReadyQueueParallelNode(FastStaContext& context, FastStaNodeId node
 auto propagateReadyQueueParallelBatch(FastStaContext& context, std::vector<FastStaNodeId>& current_nodes, bool clock_only,
                                       const FastStaDriverResponseMemo::Frame* response_memo) -> void
 {
-  std::vector<std::vector<FastStaNodeId>> next_nodes(current_nodes.size());
-  std::vector<FastStaNodeId> deferred_multi_outputs(current_nodes.size(), kInvalidFastStaNodeId);
+  std::ranges::sort(current_nodes);
+  current_nodes.erase(std::ranges::unique(current_nodes).begin(), current_nodes.end());
+
+  std::vector<FastStaNodeId> parallel_nodes;
+  std::vector<FastStaNodeId> serial_collision_nodes;
+  const bool candidate_parallel = omp_in_parallel() == 0 && current_nodes.size() >= 128U && context.worker_count > 1U;
+  if (candidate_parallel) {
+    parallel_nodes.reserve(current_nodes.size());
+    std::unordered_set<FastStaNodeId> claimed_targets;
+    std::unordered_set<FastStaNetId> claimed_nets;
+    claimed_targets.reserve(current_nodes.size() * 2U);
+    claimed_nets.reserve(current_nodes.size());
+    for (const auto node_id : current_nodes) {
+      if (node_id >= context.nodes.size()) {
+        continue;
+      }
+      const auto& node = context.nodes.at(node_id);
+      if (clock_only && node.domain != FastStaNodeDomain::kClock) {
+        continue;
+      }
+      bool collides = !claimed_targets.insert(node_id).second;
+      if (!collides && node.kind == FastStaNodeKind::kBufferInput) {
+        for (const auto output_node_id : findBufferOutputNodes(context, node_id, node)) {
+          if (output_node_id >= context.nodes.size()) {
+            continue;
+          }
+          const auto multi = context.clock_cell_inputs_by_output.find(output_node_id);
+          if (multi != context.clock_cell_inputs_by_output.end() && multi->second.size() > 1U) {
+            continue;
+          }
+          if (!claimed_targets.insert(output_node_id).second) {
+            collides = true;
+            break;
+          }
+          const auto& output_node = context.nodes.at(output_node_id);
+          if (!output_node.output_net_ids.empty() && output_node.output_net_ids.front() < context.nets.size()
+              && !claimed_nets.insert(output_node.output_net_ids.front()).second) {
+            collides = true;
+            break;
+          }
+        }
+      } else if (!collides) {
+        for (const auto net_id : node.output_net_ids) {
+          if (net_id >= context.nets.size() || (clock_only && context.nets.at(net_id).domain != FastStaNetDomain::kClock)) {
+            continue;
+          }
+          if (!claimed_nets.insert(net_id).second) {
+            collides = true;
+            break;
+          }
+          for (const auto load_id : context.netLoads(context.nets.at(net_id))) {
+            if (!claimed_targets.insert(load_id).second) {
+              collides = true;
+              break;
+            }
+          }
+          if (collides) {
+            break;
+          }
+        }
+      }
+      if (collides) {
+        serial_collision_nodes.push_back(node_id);
+      } else {
+        parallel_nodes.push_back(node_id);
+      }
+    }
+  } else {
+    parallel_nodes = std::move(current_nodes);
+  }
+
+  std::vector<std::vector<FastStaNodeId>> next_nodes(parallel_nodes.size());
+  std::vector<FastStaNodeId> deferred_multi_outputs(parallel_nodes.size(), kInvalidFastStaNodeId);
   std::exception_ptr worker_exception;
 #pragma omp parallel for schedule(static) \
-    num_threads(static_cast<int>(context.worker_count)) if (omp_in_parallel() == 0 && current_nodes.size() >= 128U && context.worker_count > 1U)
-  for (auto index = std::ptrdiff_t{0}; index < std::ssize(current_nodes); ++index) {
+    num_threads(static_cast<int>(context.worker_count)) if (candidate_parallel && parallel_nodes.size() >= 128U)
+  for (auto index = std::ptrdiff_t{0}; index < std::ssize(parallel_nodes); ++index) {
     try {
-      propagateReadyQueueParallelNode(context, current_nodes.at(static_cast<std::size_t>(index)), clock_only, response_memo,
+      propagateReadyQueueParallelNode(context, parallel_nodes.at(static_cast<std::size_t>(index)), clock_only, response_memo,
                                       next_nodes.at(static_cast<std::size_t>(index)), deferred_multi_outputs.at(static_cast<std::size_t>(index)));
     } catch (...) {
 #pragma omp critical
@@ -821,6 +892,13 @@ auto propagateReadyQueueParallelBatch(FastStaContext& context, std::vector<FastS
   current_nodes.clear();
   for (auto& node_ready : next_nodes) {
     current_nodes.insert(current_nodes.end(), std::make_move_iterator(node_ready.begin()), std::make_move_iterator(node_ready.end()));
+  }
+  for (const auto node_id : serial_collision_nodes) {
+    FastStaNodeId deferred_output = kInvalidFastStaNodeId;
+    propagateReadyQueueParallelNode(context, node_id, clock_only, response_memo, current_nodes, deferred_output);
+    if (deferred_output != kInvalidFastStaNodeId) {
+      deferred_multi_outputs.push_back(deferred_output);
+    }
   }
   std::ranges::sort(deferred_multi_outputs);
   deferred_multi_outputs.erase(std::ranges::unique(deferred_multi_outputs).begin(), deferred_multi_outputs.end());
