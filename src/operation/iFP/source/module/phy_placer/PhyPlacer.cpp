@@ -24,6 +24,27 @@
 #include "Utility.hpp"
 
 namespace ifp {
+namespace {
+
+bool legalRowOrientation(const CellMaster& master, PlacementOrientation orient)
+{
+  return orient == PlacementOrientation::kN || (orient == PlacementOrientation::kFS && master.get_symmetry_x())
+         || (orient == PlacementOrientation::kFN && master.get_symmetry_y())
+         || (orient == PlacementOrientation::kS && master.get_symmetry_x() && master.get_symmetry_y());
+}
+
+bool obstructsRail(const CellMaster& master, int32_t rail_half_width)
+{
+  // Allow at least the outer eighth of the row for followpin via landings.
+  const int32_t margin = std::max(rail_half_width, master.get_height() / 8);
+  const auto& obs_shapes = master.get_obs_only_shapes().empty() ? master.get_obstruction_shapes() : master.get_obs_only_shapes();
+  return std::ranges::any_of(obs_shapes, [&](const auto& obs) {
+    const int64_t clearance = margin + int64_t{obs.get_obs_spacing()};
+    return obs.get_ll_y() <= clearance || obs.get_ur_y() >= master.get_height() - clearance;
+  });
+}
+
+}  // namespace
 
 // public
 
@@ -296,11 +317,7 @@ void PhyPlacer::addPhyCell(PPModel& pp_model, PPRegion& pp_region, std::string i
   Database& database = FPDM.getDatabase();
   CellMaster& cell_master = database.get_cell_master_map()[cell_master_name];
   const auto orient = cellOrientation(pp_region, role);
-  // CellMaster exposes only X and Y symmetry. Neither authorizes a quarter turn.
-  const bool legal_orient = orient == PlacementOrientation::kN || (orient == PlacementOrientation::kFS && cell_master.get_symmetry_x())
-                            || (orient == PlacementOrientation::kFN && cell_master.get_symmetry_y())
-                            || (orient == PlacementOrientation::kS && cell_master.get_symmetry_x() && cell_master.get_symmetry_y());
-  if (pp_region.get_orient() == PlacementOrientation::kNone || !legal_orient) {
+  if (pp_region.get_orient() == PlacementOrientation::kNone || !legalRowOrientation(cell_master, orient)) {
     FPLOG.error(Loc::current(), "Physical-cell orientation is not permitted by LEF SYMMETRY for '", cell_master_name, "', role '", role, "'.");
   }
   const int32_t cell_width = cell_master.get_width();
@@ -525,11 +542,35 @@ std::vector<std::string>& PhyPlacer::getBoundaryTapNameList(PPBoundaryType bound
 
 void PhyPlacer::insertEdgeEndcap(PPModel& pp_model, int32_t& endcap_idx)
 {
-  for (PPRegion& boundary_region : pp_model.get_boundary_region_list()) {
-    std::vector<std::string>& endcap_name_list = getEdgeEndcapNameList(boundary_region.get_boundary_type());
-    std::vector<PPRegion> empty_pp_region_list = getEmptyPPRegionList(pp_model, boundary_region);
-    for (PPRegion& empty_region : empty_pp_region_list) {
-      fillEdgeEndcap(pp_model, empty_region, endcap_name_list, endcap_idx);
+  const auto& database = FPDM.getDatabase();
+  const auto& masters = database.get_cell_master_map();
+  int32_t rail_half_width = 0;
+  for (const auto& rail : FPDM.getConfig().pg_rail_list) {
+    rail_half_width = std::max(rail_half_width, FPUTIL.transMicronToDBU(rail.get_width_micron(), database.get_micron_dbu()) / 2);
+  }
+  std::vector<std::string> clean_spacers;
+  for (const auto& [name, master] : masters) {
+    if (master.get_spacer() && !master.get_pad() && !master.get_pad_filler() && master.get_obs_only_shapes().empty()
+        && master.get_obstruction_shapes().empty() && master.get_width() > 0) {
+      clean_spacers.push_back(name);
+    }
+  }
+  for (auto& boundary : pp_model.get_boundary_region_list()) {
+    const auto& names = getEdgeEndcapNameList(boundary.get_boundary_type());
+    std::vector<std::string> compatible;
+    if (std::ranges::all_of(names, [&](const auto& name) { return obstructsRail(masters.at(name), rail_half_width); })) {
+      const auto orient = cellOrientation(boundary, boundary.get_boundary_type() == PPBoundaryType::kTop ? "top" : "bottom");
+      for (const auto& name : clean_spacers) {
+        const auto& master = masters.at(name);
+        if ((master.get_site_name().empty() || master.get_site_name() == boundary.get_site_name())
+            && master.get_height() == boundary.get_site_height() && master.get_width() % boundary.get_site_width() == 0
+            && legalRowOrientation(master, orient)) {
+          compatible.push_back(name);
+        }
+      }
+    }
+    for (auto& empty : getEmptyPPRegionList(pp_model, boundary)) {
+      fillEdgeEndcap(pp_model, empty, names, compatible, endcap_idx);
     }
   }
 }
@@ -542,7 +583,8 @@ std::vector<std::string>& PhyPlacer::getEdgeEndcapNameList(PPBoundaryType bounda
   return FPDM.getConfig().bottom_endcap_name_list;
 }
 
-void PhyPlacer::fillEdgeEndcap(PPModel& pp_model, PPRegion& empty_region, std::vector<std::string>& endcap_name_list, int32_t& endcap_idx)
+void PhyPlacer::fillEdgeEndcap(PPModel& pp_model, PPRegion& empty_region, const std::vector<std::string>& endcap_name_list,
+                               const std::vector<std::string>& spacers, int32_t& endcap_idx)
 {
   const int32_t site = empty_region.get_site_width();
   const int32_t length = empty_region.get_end_coord() - empty_region.get_start_coord();
@@ -550,18 +592,25 @@ void PhyPlacer::fillEdgeEndcap(PPModel& pp_model, PPRegion& empty_region, std::v
     FPLOG.error(Loc::current(), "Endcap interval is not on the row site grid.");
   }
   const int32_t sites = length / site;
-  std::vector<int32_t> cost(sites + 1, INT32_MAX);
+  // Minimize obstructed sites first, then cell count. Configured cells can fill any residual sites.
+  using Cost = std::pair<int32_t, int32_t>;
+  std::vector<Cost> cost(sites + 1, {INT32_MAX, INT32_MAX});
   std::vector<int32_t> choice(sites + 1, -1);
-  cost[0] = 0;
+  auto nameAt = [&](size_t c) -> const std::string& {
+    return c < spacers.size() ? spacers[c] : endcap_name_list[c - spacers.size()];
+  };
+  cost[0] = {0, 0};
   for (int32_t n = 1; n <= sites; ++n) {
-    for (size_t c = 0; c < endcap_name_list.size(); ++c) {
-      auto& master = FPDM.getDatabase().get_cell_master_map().at(endcap_name_list[c]);
+    for (size_t c = 0; c < spacers.size() + endcap_name_list.size(); ++c) {
+      const auto& master = FPDM.getDatabase().get_cell_master_map().at(nameAt(c));
       const int32_t width = master.get_width() / site;
-      if (master.get_width() % site || master.get_height() != empty_region.get_site_height() || width <= 0 || width > n || cost[n - width] == INT32_MAX) {
+      if (master.get_width() % site || master.get_height() != empty_region.get_site_height() || width <= 0 || width > n || cost[n - width].first == INT32_MAX) {
         continue;
       }
-      if (cost[n - width] + 1 < cost[n]) {
-        cost[n] = cost[n - width] + 1;
+      const auto [blocked, count] = cost[n - width];
+      const Cost candidate{blocked + (c < spacers.size() ? 0 : width), count + 1};
+      if (candidate < cost[n]) {
+        cost[n] = candidate;
         choice[n] = c;
       }
     }
@@ -572,7 +621,7 @@ void PhyPlacer::fillEdgeEndcap(PPModel& pp_model, PPRegion& empty_region, std::v
   }
   int32_t x = empty_region.get_start_coord();
   for (int32_t remaining = sites; remaining > 0;) {
-    const auto& name = endcap_name_list[choice[remaining]];
+    const auto& name = nameAt(choice[remaining]);
     auto& master = FPDM.getDatabase().get_cell_master_map().at(name);
     const std::string role = empty_region.get_boundary_type() == PPBoundaryType::kTop ? "top" : "bottom";
     addPhyCell(pp_model, empty_region, "BNDRY_CAP_" + std::to_string(endcap_idx++), name, x, role);
@@ -669,6 +718,7 @@ void PhyPlacer::addPPRegion(PPModel& pp_model, Row& row, int32_t row_idx, int32_
   pp_region.set_start_coord(site_start_coord);
   pp_region.set_end_coord(site_end_coord);
   pp_region.set_site_origin_x(site_origin_x);
+  pp_region.set_site_name(row.get_site_name());
   pp_region.set_site_width(site.get_width());
   pp_region.set_site_height(site.get_height());
   pp_region.set_y_coord(row.get_y());
@@ -733,6 +783,7 @@ void PhyPlacer::addPPBoundaryRegion(PPModel& pp_model, PPRegion& pp_region, int3
   for (int32_t region_idx = 0; region_idx < static_cast<int32_t>(boundary_region_list.size());) {
     PPRegion& boundary_region = boundary_region_list[region_idx];
     if (boundary_region.get_y_coord() != pp_region.get_y_coord() || boundary_region.get_orient() != pp_region.get_orient()
+        || boundary_region.get_site_name() != pp_region.get_site_name()
         || boundary_region.get_site_origin_x() != pp_region.get_site_origin_x() || boundary_region.get_site_width() != pp_region.get_site_width()
         || boundary_region.get_site_height() != pp_region.get_site_height() || boundary_region.get_boundary_type() != boundary_type
         || merged_end_coord < boundary_region.get_start_coord() || boundary_region.get_end_coord() < merged_start_coord) {

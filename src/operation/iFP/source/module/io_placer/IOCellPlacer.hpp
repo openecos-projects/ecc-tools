@@ -303,7 +303,6 @@ class IOCellPlacer
   void validateDefinition(IOCellDefinition& definition);
   void prepareDefinition();
   std::set<std::string> powerGroundIOPinNames() const;
-  void warnUnusedPowerPads() const;
   int32_t micronToDbu(double micron) const;
   double effectivePowerSpacingMicron() const;
   int32_t effectivePowerSpacingDbu() const;
@@ -320,7 +319,7 @@ class IOCellPlacer
   std::array<SideSignalPlan, 4> planSideSignals(const PlanarRect& die, int64_t corner, int64_t single_pkg_span, int64_t spacing) const;
   std::array<int64_t, 4> sizePowerGroups(const std::array<std::vector<AtomicSignalUnit>, 4>& side_units, const std::array<int64_t, 4>& side_line_len,
                                          const std::array<int64_t, 4>& side_sig_width, const std::array<int64_t, 4>& side_sig_count,
-                                         int64_t single_pkg_span, int64_t spacing) const;
+                                         int64_t single_pkg_span, int64_t spacing, const FillerSolver& filler_solver) const;
   std::array<std::vector<SideBlock>, 4> buildSideBlocks(const std::array<SideSignalPlan, 4>& signal_plans,
                                                         const std::array<std::vector<AtomicSignalUnit>, 4>& side_units,
                                                         const std::array<int64_t, 4>& side_line_len, const std::array<int64_t, 4>& side_sig_width,

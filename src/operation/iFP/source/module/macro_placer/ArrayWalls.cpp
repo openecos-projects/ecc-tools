@@ -325,13 +325,15 @@ bool ArrayPerimeter::placeWallArray(int group, int side)
   const int count = ids.size();
   const double low = wall.low + (wall.open_bottom ? 0 : spacing);
   const double high = wall.high - (wall.open_top ? 0 : spacing);
+  const auto horizontal = channels.pitch(bank.w, spacing, false);
+  auto vertical = channels.pitch(bank.h, spacing, true);
   int columns = 1, rows = 0;
   for (; columns <= count; ++columns) {
-    if (columns * bank.w + (columns - 1) * spacing > 0.48 * width + kEps) {
+    if (horizontal.span(columns) > 0.48 * width + kEps) {
       return false;
     }
     rows = (count + columns - 1) / columns;
-    if (rows * bank.h + (rows - 1) * spacing <= high - low + kEps) {
+    if (vertical.span(rows) <= high - low + kEps) {
       break;
     }
   }
@@ -340,26 +342,19 @@ bool ArrayPerimeter::placeWallArray(int group, int side)
   }
   auto ordered = orderArrayIntoRows(group, columns, false);
   const double row_h = opts.row_height_um;
-  double pitch = std::ceil((bank.h + spacing - 1e-9) / row_h) * row_h;
-  if (bank.h + (rows - 1) * pitch > high - low + kEps) {
-    pitch = bank.h + spacing;
+  if (vertical.aligned(row_h).span(rows) <= high - low + kEps) {
+    vertical = vertical.aligned(row_h);
   }
-  const double total_h = bank.h + (rows - 1) * pitch;
+  const double total_h = vertical.span(rows);
   const double start = (low + high - total_h) / 2;
   const double y0 = snapRowNear(start, yl, low, high - total_h, row_h);
-  std::vector<double> xs{side ? xh - bank.w : xl};
-  while (int(xs.size()) < columns) {
-    xs.push_back(side ? xs.back() - spacing - bank.w : xs.back() + bank.w + spacing);
-  }
-  if (side) {
-    std::reverse(xs.begin(), xs.end());
-  }
+  const double x0 = side ? xh - horizontal.span(columns) : xl;
   for (int row = 0; row < rows; ++row) {
     int col = 0;
     for (int idx : ordered[row]) {
       auto& item = items[idx];
-      item.x = xs[col++];
-      item.y = y0 + row * pitch;
+      item.x = x0 + horizontal.offset(col++, columns);
+      item.y = y0 + vertical.offset(row, rows);
       item.orient = orientMacroInward(item, opts.core_um, {}, side == 1);
     }
   }

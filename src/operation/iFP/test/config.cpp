@@ -1357,6 +1357,7 @@ bool testCutObstructionAndResistanceImport()
 
   auto* blk = layout->get_cell_master_list()->set_cell_master("PLL_BLK");
   blk->set_type("BLOCK");
+  blk->set_symmetry_R90(true);
   blk->set_width(20000);
   blk->set_height(10000);
   auto* obs = blk->add_obs();
@@ -1380,6 +1381,7 @@ bool testCutObstructionAndResistanceImport()
   const auto& master = FPDM.getDatabase().get_cell_master_map().at("PLL_BLK");
   bool passed = check(master.get_obstruction_shapes().size() == 1 && master.get_obstruction_shapes().front().get_layer_name() == "MET5",
                       "Routing OBS list must keep routing-only contract");
+  passed = check(master.get_symmetry_r90() && !master.get_symmetry_x() && !master.get_symmetry_y(), "Import must retain R90 alone") && passed;
   passed = check(master.get_cut_obstruction_shapes().size() == 1 && master.get_cut_obstruction_shapes().front().get_layer_name() == "VIA4",
                  "Cut OBS must be imported into CellMaster::get_cut_obstruction_shapes()")
            && passed;
@@ -1832,9 +1834,37 @@ bool testIOCellInlineDefinitionAndLefDiscovery(const std::string& directory)
     ]
   })");
   const std::string config_path = directory + "/io_cell_inline_def_config.json";
+  std::map<std::string, std::any> input_map{{"-config", config_path}};
+  DataManager::initInst();
+  bool modes_ok = true;
+  for (const auto* mode : {"io_pin", "auto"}) {
+    auto invalid = config;
+    invalid["io_placer"]["mode"] = mode;
+    if (std::string_view(mode) == "auto") {
+      invalid["io_placer"].erase("io_cell");
+    }
+    std::ofstream(config_path) << invalid.dump();
+    bool rejected = false;
+    try {
+      FPI.input(input_map);
+    } catch (const std::runtime_error& error) {
+      rejected = std::string(error.what()).find("unplaced CLASS PAD") != std::string::npos;
+    }
+    modes_ok = check(rejected, "Pin placement must reject unplaced pad instances") && modes_ok;
+  }
+  config["io_placer"]["mode"] = "auto";
+  auto discovery = config;
+  discovery["io_placer"]["io_cell"].erase("definition");
+  discovery["pdn_generator"].erase("source_mode");
+  std::ofstream(config_path) << discovery.dump();
+  FPI.input(input_map);
+  modes_ok = check(FPDM.getConfig().io_placer_mode == IOPlacerMode::kIOCell
+                       && FPDM.getConfig().io_cell_definition.at("power_members").size() == 2,
+                   "Auto must discover the two unambiguous core supply pads") && modes_ok;
+  DataManager::destroyInst();
   std::ofstream(config_path) << config.dump();
-
-  FPI.initFP({{"-config", config_path}});
+  FPI.initFP(input_map);
+  modes_ok = check(FPDM.getConfig().io_placer_mode == IOPlacerMode::kIOCell, "Auto must resolve unplaced pads before import") && modes_ok;
   FPI.runFP();
   FPI.destroyFP();
 
@@ -1862,6 +1892,10 @@ bool testIOCellInlineDefinitionAndLefDiscovery(const std::string& directory)
            && passed;
 
   DataManager::initInst();
+  config["io_placer"]["mode"] = "io_pin";
+  std::ofstream(config_path) << config.dump();
+  FPI.input(input_map);
+  passed = check(FPDM.getConfig().io_placer_mode == IOPlacerMode::kIOPin, "Fixed imported pads must permit pin placement") && modes_ok && passed;
   dmInst->set_idb_def_service(previous_def);
   dmInst->set_idb_lef_service(previous_lef);
 

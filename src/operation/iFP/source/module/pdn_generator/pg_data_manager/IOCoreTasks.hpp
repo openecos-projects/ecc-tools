@@ -299,11 +299,11 @@ inline void collectIOCorePortTasks(Database& database, const Config& config, con
         }
       }
       any_layer_reaches |= layer_reaches_core;
-      if ((!has_ring_target || config.pg_io_core_connect.require_each_pin_layer) && !layer_reaches_core) {
+      if (config.pg_io_core_connect.require_each_pin_layer && !layer_reaches_core) {
         return true;
       }
     }
-    if (has_ring_target && !config.pg_io_core_connect.require_each_pin_layer) {
+    if (!config.pg_io_core_connect.require_each_pin_layer) {
       return has_valid_layer && !any_layer_reaches;
     }
     return false;

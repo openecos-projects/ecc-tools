@@ -77,7 +77,8 @@ class PhyPlacer
   void insertEdgeEndcap(PPModel& pp_model, int32_t& endcap_idx);
   std::vector<std::string>& getEdgeEndcapNameList(PPBoundaryType boundary_type);
   std::vector<PPRegion> getEmptyPPRegionList(PPModel& pp_model, PPRegion& boundary_region);
-  void fillEdgeEndcap(PPModel& pp_model, PPRegion& empty_region, std::vector<std::string>& endcap_name_list, int32_t& endcap_idx);
+  void fillEdgeEndcap(PPModel& pp_model, PPRegion& empty_region, const std::vector<std::string>& endcap_name_list,
+                      const std::vector<std::string>& spacers, int32_t& endcap_idx);
 
   std::vector<PlanarRect> _macro_halos;
   std::unordered_map<int32_t, std::vector<size_t>> _occupied_region_indices;

@@ -722,22 +722,7 @@ int32_t PDNGenerator::getMacroTopLayerOrder(Instance& instance)
   if (iter != _macro_top_layer_order.end()) {
     return iter->second;
   }
-  int32_t top_layer_order = -1;
-  auto update_top = [&](const auto& shapes) {
-    for (const auto& shape : shapes) {
-      const auto* layer = findRoutingLayer(shape.get_layer_name());
-      if (layer != nullptr) {
-        top_layer_order = std::max(top_layer_order, layer->get_order());
-      }
-    }
-  };
-  update_top(instance.get_pin_shape_list());
-  const auto& masters = FPDM.getDatabase().get_cell_master_map();
-  const auto master = masters.find(instance.get_master_name());
-  if (master != masters.end()) {
-    update_top(master->second.get_pg_pin_shapes());
-    update_top(master->second.get_obstruction_shapes());
-  }
+  const int32_t top_layer_order = macroTopRoutingOrder(FPDM.getDatabase(), instance);
   _macro_top_layer_order[&instance] = top_layer_order;
   return top_layer_order;
 }

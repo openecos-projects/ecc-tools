@@ -126,18 +126,18 @@ class PDNGenerator
   using RepairObstacles = std::vector<std::pair<int32_t, PlanarRect>>;
   std::vector<PGRepairGroup> buildRepairGroupList(int32_t repair_width, const std::string& repair_layer, const std::vector<bool>& supplied);
   void buildRepairCandidateList(PGRepairGroup& group, const std::string& repair_layer_name, const std::string& top_layer_name, int32_t repair_width,
-                                const SupplyStripes& supplies, const PGGeometryIndex& repair_geometry, const PGCutGeometryIndex& cut_geometry,
-                                const RepairObstacles& obstacles, const std::vector<int32_t>& inherited_x_list = {});
+                                const SupplyStripes& supplies, const PGGeometryIndex& full_geometry, const PGCutGeometryIndex& cut_geometry,
+                                const std::vector<int32_t>& inherited_x_list = {});
   bool isRepairSegmentLegal(const std::string& net_name, const std::string& layer_name, int32_t width, int32_t x, int32_t y1, int32_t y2,
-                            const PGGeometryIndex* repair_geometry = nullptr);
+                            const PGGeometryIndex* full_geometry = nullptr);
   std::vector<std::vector<int32_t>> buildRepairComponentList(const std::vector<PGRepairGroup>& group_list, int32_t spacing);
   bool isRepairRectConflict(const PlanarRect& first, const PlanarRect& second, int32_t spacing);
   bool selectRepairCandidateList(std::vector<PGRepairGroup>& group_list, const std::vector<int32_t>& group_idx_list, int32_t spacing);
   bool isRepairCandidateCompatible(const PGSegment& candidate, const std::vector<PGRepairGroup>& group_list, const std::vector<int32_t>& group_idx_list,
                                    int32_t spacing);
   void splitRepairGroupList(std::vector<PGRepairGroup>& group_list, const std::set<int32_t>& split_group_idx_set, const std::string& repair_layer_name,
-                            const std::string& top_layer_name, int32_t repair_width, const SupplyStripes& supplies, const PGGeometryIndex& repair_geometry,
-                            const PGCutGeometryIndex& cut_geometry, const RepairObstacles& obstacles);
+                            const std::string& top_layer_name, int32_t repair_width, const SupplyStripes& supplies, const PGGeometryIndex& full_geometry,
+                            const PGCutGeometryIndex& cut_geometry);
   void validatePGConnectivity(PGModel& pg_model);
   void validateDedicatedPGConnectivity(PGModel& pg_model);
   std::vector<bool> getSupplyReachability(const PGModel& pg_model, bool single_component_per_net = false);

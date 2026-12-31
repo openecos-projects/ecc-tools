@@ -53,7 +53,6 @@ class MacroPlacer
   void checkMacroInCore();
   void buildMacroHalos(double placement_halo, double routing_halo);
   void cutRowList(const mp::AdaptiveHaloPlan* halo_plan = nullptr);
-  int32_t getMinPGChannelWidth(bool assume_macros = false);
   void checkPlacedCells(const std::vector<Row>& usable_rows);
   void reportMissingRowIntervals(const std::vector<Row>& usable_row_list);
 

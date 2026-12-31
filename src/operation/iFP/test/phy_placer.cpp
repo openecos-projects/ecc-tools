@@ -378,6 +378,40 @@ bool testMacroCutRow(int32_t narrow_width, int32_t expected_side_count)
   return passed;
 }
 
+bool testEdgeSpacerPreference()
+{
+  bool passed = true;
+  for (bool obstructed : {false, true}) {
+    for (bool compatible : {false, true}) {
+      initFixture(1200);
+      auto& config = FPDM.getConfig();
+      config.top_boundary_tap_name_list = config.bottom_boundary_tap_name_list = {"TAP"};
+      auto& db = FPDM.getDatabase();
+      auto& masters = db.get_cell_master_map();
+      auto& edge = masters.at("EDGE");
+      auto& spacer = masters["SPACER_1"];
+      spacer = edge;
+      spacer.set_name("SPACER_1");
+      spacer.set_spacer(true);
+      spacer.set_site_name(compatible ? "SITE" : "OTHER_SITE");
+      auto& obs = edge.get_obs_only_shapes().emplace_back();
+      obs.set_layer_name("RAIL");
+      obs.set_rect(0, 200, 200, obstructed ? 920 : 750);
+      FPPP.place();
+      int filled = 0;
+      for (const auto& cell : db.get_instance_list()) {
+        if (cell.get_master_name() == "EDGE" || cell.get_master_name() == "SPACER_1") {
+          ++filled;
+          passed = check((cell.get_master_name() == "SPACER_1") == (obstructed && compatible),
+                         "Only rail-obstructing edge fill may use a compatible clean spacer") && passed;
+        }
+      }
+      passed = check(filled > 0, "Expected horizontal edge fill between boundary taps") && passed;
+    }
+  }
+  return passed;
+}
+
 bool testWellTapOnly()
 {
   initFixture(1200);
@@ -540,6 +574,7 @@ int main()
   passed = ifp::testMacroCutRow(600, 0) && passed;
   passed = ifp::testMacroCutRow(800, 2) && passed;
   passed = ifp::testWellTapOnly() && passed;
+  passed = ifp::testEdgeSpacerPreference() && passed;
   passed = ifp::testPowerChannel(200, false) && passed;
   passed = ifp::testPowerChannel(1200, false) && passed;
   passed = ifp::testPowerChannel(2000, false) && passed;

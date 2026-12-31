@@ -420,7 +420,9 @@ void FPInterface::wrapConfig(std::map<std::string, std::any>& config_map)
       checkKeys(io_placer_json["io_pin"], {"mode", "file_path", "io_layer_list"}, "io_placer.io_pin");
     }
     const std::string io_mode = io_placer_json.value("mode", "io_pin");
-    const bool legacy_io_pin_schema = io_mode == "auto" || io_mode == "file";
+    config.io_placer_mode_auto = io_mode == "auto";
+    config.io_cell_configured = io_placer_json.contains("io_cell");
+    const bool legacy_io_pin_schema = config.io_placer_mode_auto || io_mode == "file";
     config.io_placer_mode = legacy_io_pin_schema ? IOPlacerMode::kIOPin : GetIOPlacerModeByName()(io_mode);
 
     // Keep the old flat schema working while accepting the independent io_pin/io_cell schema.

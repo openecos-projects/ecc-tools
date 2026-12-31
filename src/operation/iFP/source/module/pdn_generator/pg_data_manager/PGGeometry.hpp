@@ -73,6 +73,33 @@ inline bool rectsConflictWithSpacing(const PlanarRect& a, const PlanarRect& b, i
          && b.get_ll_y() < a.get_ur_y() + spacing;
 }
 
+inline std::vector<PlanarRect> subtractRectFromList(const std::vector<PlanarRect>& pieces, const PlanarRect& cutout);
+
+inline bool clearsPinAperture(const PlanarRect& rect, const PlanarRect& pin, const PlanarRect& obs, int32_t req, bool reject_touch_at_zero = false)
+{
+  if (!rectsPositiveOverlap(rect, pin) || rectsPositiveOverlap(rect, obs)) {
+    return false;
+  }
+  // In a pre-carved notch only metal extending beyond the existing pin adds a spacing boundary.
+  const auto outside = subtractRectFromList({rect}, pin);
+  if (std::none_of(outside.begin(), outside.end(), [&](const PlanarRect& piece) {
+        return (req > 0 || reject_touch_at_zero) ? rectsConflictWithSpacing(piece, obs, req) : rectsPositiveOverlap(piece, obs);
+      })) {
+    return true;
+  }
+  // At a shared cutout edge allow a straight exit only if the wall ends at the pin.
+  if (!rectsTouchOrOverlap(pin, obs) || rectParallelRunLength(pin, obs) == 0) {
+    return false;
+  }
+  const bool inside_x = pin.get_ll_x() <= rect.get_ll_x() && rect.get_ur_x() <= pin.get_ur_x();
+  const bool inside_y = pin.get_ll_y() <= rect.get_ll_y() && rect.get_ur_y() <= pin.get_ur_y();
+  const bool clear_y = (rect.get_ll_y() >= pin.get_ll_y() || obs.get_ll_y() >= pin.get_ll_y())
+                       && (rect.get_ur_y() <= pin.get_ur_y() || obs.get_ur_y() <= pin.get_ur_y());
+  const bool clear_x = (rect.get_ll_x() >= pin.get_ll_x() || obs.get_ll_x() >= pin.get_ll_x())
+                       && (rect.get_ur_x() <= pin.get_ur_x() || obs.get_ur_x() <= pin.get_ur_x());
+  return (inside_x && clear_y) || (inside_y && clear_x);
+}
+
 // A small per-layer spatial index keeps pin-access checks independent of mesh size.
 class PGGeometryIndex
 {
@@ -148,7 +175,8 @@ class PGGeometryIndex
   std::set<int32_t> touchingOwners(const std::string& layer, const PlanarRect& rect, int32_t net) const { return contacts(layer, rect, net); }
 
   bool clear(const std::string& layer, const PlanarRect& rect, int32_t net, int32_t spacing, const PlanarRect* shared_contact = nullptr,
-             int32_t ignore_owner = -1, int32_t* blocking_net = nullptr, bool reject_touch_at_zero = false) const
+             int32_t pin_owner = -1, int32_t* blocking_net = nullptr, bool reject_touch_at_zero = false,
+             const PlanarRect* pin = nullptr) const
   {
     auto layer_it = _layers.find(layer);
     if (layer_it == _layers.end()) {
@@ -170,13 +198,13 @@ class PGGeometryIndex
           continue;
         const auto& box = obstacle.rect;
         const int32_t req = std::max(spacing, obstacle.required_spacing);
-        // Callers may authorize their own OBS on the active pin layer.
-        // Signal pins and foreign PG pins carry no exemptible owner.
-        const bool ignored_obstruction = ignore_owner >= 0 && obstacle.owner == ignore_owner && obstacle.net < 0;
         const auto conflicts = [&](const PlanarRect& a, const PlanarRect& b) {
           return (req > 0 || reject_touch_at_zero) ? rectsConflictWithSpacing(a, b, req) : rectsPositiveOverlap(a, b);
         };
-        if (obstacle.net != net && !ignored_obstruction && conflicts(rect, box)) {
+        if (obstacle.net != net && conflicts(rect, box)) {
+          if (pin && pin_owner >= 0 && obstacle.owner == pin_owner && obstacle.net < 0 && clearsPinAperture(rect, *pin, box, req, reject_touch_at_zero)) {
+            continue;
+          }
           // Independent IO paths may meet inside their destination stripe.
           // An overlapping trunk outside that stripe is still rejected.
           if (shared_contact) {
@@ -619,24 +647,46 @@ inline std::vector<PlanarRect> subtractPinsFromObstruction(const PlanarRect& obs
   return pieces;
 }
 
-inline void indexPlacedInstanceGeometry(PGGeometryIndex& geometry, const Database& database)
+inline int32_t macroTopRoutingOrder(const Database& database, const Instance& instance)
+{
+  int32_t top = -1;
+  auto include_layers = [&](const auto& shapes) {
+    for (const auto& shape : shapes) {
+      const auto it = database.get_routing_layer_name_to_idx_map().find(shape.get_layer_name());
+      if (it != database.get_routing_layer_name_to_idx_map().end()) {
+        top = std::max(top, database.get_routing_layer_list()[it->second].get_order());
+      }
+    }
+  };
+  include_layers(instance.get_pin_shape_list());
+  const auto master = database.get_cell_master_map().find(instance.get_master_name());
+  if (master != database.get_cell_master_map().end()) {
+    include_layers(master->second.get_pg_pin_shapes());
+    include_layers(master->second.get_obstruction_shapes());
+    include_layers(master->second.get_obs_only_shapes());
+    include_layers(master->second.get_signal_pin_shapes());
+  }
+  return top;
+}
+
+inline void indexPlacedInstanceGeometry(PGGeometryIndex& geometry, const Database& database, bool macro_shorts_only = false)
 {
   const auto bindings = pgPinBindings(database);
+  int32_t owner = -1;
   for (const auto& instance : database.get_instance_list()) {
-    if (!instance.get_placed() || instance.is_delete_instance()) {
+    ++owner;
+    if ((macro_shorts_only && !instance.get_macro()) || !instance.get_placed() || instance.is_delete_instance()) {
       continue;
     }
-    std::map<std::string, std::vector<PlanarRect>> own_pg_pins_by_layer;
+    std::map<std::string, std::vector<PlanarRect>> pins_by_layer;
     auto add_pin_shape = [&](const InstancePinShape& shape) {
       const int32_t net = pinNet(bindings, instance, shape);
-      if (shape.get_obs_spacing() > 0) {
+      if (!macro_shorts_only && shape.get_obs_spacing() > 0) {
         geometry.addSpaced(shape.get_layer_name(), shape, net, -1, shape.get_obs_spacing());
       } else {
         geometry.add(shape.get_layer_name(), shape, net);
       }
-      if (net >= 0) {
-        own_pg_pins_by_layer[shape.get_layer_name()].push_back(shape);
-      }
+      pins_by_layer[shape.get_layer_name()].push_back(shape);
     };
     const auto master = database.get_cell_master_map().find(instance.get_master_name());
     if (master == database.get_cell_master_map().end() || instance.get_macro()) {
@@ -648,19 +698,20 @@ inline void indexPlacedInstanceGeometry(PGGeometryIndex& geometry, const Databas
       for (const auto& shape : FPI.getPlacedShapes(instance, master->second.get_pg_pin_shapes())) {
         add_pin_shape(shape);
       }
-      for (const auto& shape : FPI.getPlacedShapes(instance, master->second.get_obstruction_shapes())) {
+      const auto& cell = master->second;
+      for (const auto& shape : FPI.getPlacedShapes(instance, cell.get_signal_pin_shapes())) {
+        add_pin_shape(shape);
+      }
+      // Some in-memory masters only provide the combined pin/OBS list.
+      const auto& obs = cell.get_obs_only_shapes().empty() ? cell.get_obstruction_shapes() : cell.get_obs_only_shapes();
+      for (const auto& shape : FPI.getPlacedShapes(instance, obs)) {
         if (!shape.get_pin_name().empty()) {
           add_pin_shape(shape);
           continue;
         }
-        const int32_t obs_sp = std::max(0, shape.get_obs_spacing());
-        const auto pin_it = own_pg_pins_by_layer.find(shape.get_layer_name());
-        if (pin_it == own_pg_pins_by_layer.end()) {
-          geometry.addSpaced(shape.get_layer_name(), shape, -1, -1, obs_sp);
-        } else {
-          for (const auto& piece : subtractPinsFromObstruction(shape, pin_it->second)) {
-            geometry.addSpaced(shape.get_layer_name(), piece, -1, -1, obs_sp);
-          }
+        const int32_t spacing = macro_shorts_only ? 0 : std::max(0, shape.get_obs_spacing());
+        for (const auto& piece : subtractPinsFromObstruction(shape, pins_by_layer[shape.get_layer_name()])) {
+          geometry.addSpaced(shape.get_layer_name(), piece, -1, owner, spacing);
         }
       }
     }
@@ -828,7 +879,7 @@ inline bool fitVia(PGSegment& via, int32_t width, int32_t height)
 // large, mostly blocked crossing has a bounded path to a single-cut landing.
 template <typename Legal>
 bool retryCrossingVia(PGSegment& via, const PlanarRect& bottom, const PlanarRect& top, const PlanarRect& overlap, int32_t min_w, int32_t min_h,
-                      int32_t grid, const PGCutGeometryIndex& cut_geometry, int32_t net, Legal legal)
+                      int32_t grid, const PGCutGeometryIndex& cut_geometry, int32_t net, Legal legal, const PGGeometryIndex* metal = nullptr)
 {
   constexpr size_t kMaxSizes = 64;
   constexpr size_t kMaxCentersPerAxis = 10;
@@ -903,6 +954,29 @@ bool retryCrossingVia(PGSegment& via, const PlanarRect& bottom, const PlanarRect
       add(std::clamp(FPUTIL.alignDown(std::midpoint(low(overlap), high(overlap)), grid), lo, hi));
       add(lo);
       add(hi);
+      // A narrow rail can have a single clean window between physical cells.
+      // Sample the actual enclosure clearance boundaries on every stack layer.
+      if (metal) {
+        const auto& database = FPDM.getDatabase();
+        for (const auto& shape : shapes) {
+          const auto& layer = shape.get_layer_name();
+          const auto it = database.get_routing_layer_name_to_idx_map().find(layer);
+          if (it == database.get_routing_layer_name_to_idx_map().end()) continue;
+          const auto& routing = database.get_routing_layer_list()[it->second];
+          const int32_t spacing = std::max(routing.get_spacing(), FPI.getRoutingLayerSpacing(layer, std::min(shape.get_width(), shape.get_height()),
+                                                                                           std::max(shape.get_width(), shape.get_height())));
+          const PlanarRect sweep(centers.get_ll_x() + shape.get_ll_x(), centers.get_ll_y() + shape.get_ll_y(),
+                                 centers.get_ur_x() + shape.get_ur_x(), centers.get_ur_y() + shape.get_ur_y());
+          metal->visitNearby(layer, sweep, spacing, [&](const PGGeometryIndex::Obstacle& obs) {
+            const int32_t req = std::max(spacing, obs.required_spacing);
+            if (obs.net != net && rectsConflictWithSpacing(sweep, obs.rect, req)) {
+              add(FPUTIL.alignDown(low(obs.rect) - req - high(shape), grid));
+              add(FPUTIL.alignUp(high(obs.rect) + req - low(shape), grid));
+            }
+            return coords.size() < kMaxCentersPerAxis;
+          });
+        }
+      }
       for (const auto& [layer, boxes] : blockers) {
         auto it = bounds.find(layer);
         if (it == bounds.end())
@@ -958,7 +1032,7 @@ bool retryCrossingVia(PGSegment& via, const PlanarRect& bottom, const PlanarRect
 template <typename Legal>
 std::optional<ContainedViaLanding> legalLayerCrossing(const std::string& bottom, const PlanarRect& bottom_rect, const std::string& top,
                                                        const PlanarRect& top_rect, const PlanarRect& overlap, int32_t grid, bool followpin,
-                                                       const PGCutGeometryIndex& cuts, int32_t net, Legal legal)
+                                                       const PGCutGeometryIndex& cuts, int32_t net, Legal legal, const PGGeometryIndex* metal = nullptr)
 {
   if (overlap.get_width() <= 0 || overlap.get_height() <= 0)
     return std::nullopt;
@@ -989,7 +1063,7 @@ std::optional<ContainedViaLanding> legalLayerCrossing(const std::string& bottom,
   via.set_end_coord(landing->x, landing->y);
   if (legal(via))
     return landing;
-  if (min_w > 0 && min_h > 0 && retryCrossingVia(via, bottom_rect, top_rect, overlap, min_w, min_h, grid, cuts, net, [&] { return legal(via); }))
+  if (min_w > 0 && min_h > 0 && retryCrossingVia(via, bottom_rect, top_rect, overlap, min_w, min_h, grid, cuts, net, [&] { return legal(via); }, followpin ? metal : nullptr))
     return ContainedViaLanding{via.get_start_x(), via.get_start_y(), via.get_via_width(), via.get_via_height()};
   return std::nullopt;
 }
@@ -1070,6 +1144,29 @@ inline std::vector<PlacedIOPinPort> collectSurvivingIOPinPorts(const Database& d
     }
   }
   return result;
+}
+
+inline void indexRetainedRoutingGeometry(PGGeometryIndex& geometry, const Database& database, const std::set<std::string>& replaced)
+{
+  const auto& nets = database.get_pg_net_name_to_idx_map();
+  std::map<std::string, int32_t> io_nets;
+  for (const auto& net : database.get_pg_net_list()) {
+    for (const auto& [pin, direction] : net.get_io_pin_name_to_direction_map()) {
+      io_nets.emplace(pin, nets.at(net.get_name()));
+    }
+  }
+  for (const auto& port : collectSurvivingIOPinPorts(database)) {
+    const auto it = io_nets.find(port.pin_name);
+    geometry.add(port.layer_name, port.rect, it == io_nets.end() ? -1 : it->second);
+  }
+  for (const auto& obs : FPI.getRetainedRoutingObstacles(replaced)) {
+    if (obs.is_cut) {
+      continue;
+    }
+    const auto it = nets.find(obs.net_name);
+    const int32_t net = obs.net_name.empty() || it == nets.end() ? -1 : it->second;
+    geometry.addSpaced(obs.layer_name, {obs.ll_x, obs.ll_y, obs.ur_x, obs.ur_y}, net, -1, obs.min_spacing);
+  }
 }
 
 struct ViaLandingCandidate

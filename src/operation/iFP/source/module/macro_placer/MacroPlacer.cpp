@@ -54,6 +54,20 @@ void MacroPlacer::destroyInst()
   }
 }
 
+void mp::configureMacroSpacing(DrcAwareOptions& opts, const AdaptiveHaloPlan& plan, const Config& config)
+{
+  if (config.macro_adaptive_halo_spacing) {
+    opts.halo_um = plan.nonpin_halo_um;
+    opts.spacing_um = plan.spacing_um;
+    opts.pin_halo_um = plan.pin_halo_ref_um;
+    opts.edge_inset_um = plan.edge_inset_um;
+  } else {
+    opts.halo_um = opts.pin_halo_um = std::max(0.0, config.macro_placement_halo);
+    opts.spacing_um = config.macro_spacing_micron >= 0 ? config.macro_spacing_micron : std::max(plan.row_height_um, 2 * opts.halo_um);
+  }
+  opts.row_height_um = plan.row_height_um;
+}
+
 // Place movable macros from the analytical seed and snap them to the manufacturing grid.
 void MacroPlacer::placeMacros()
 {
@@ -93,6 +107,9 @@ void MacroPlacer::placeMacros()
     macro.h = master.get_height() / dbu;
     macro.pin_side = mp::localPinSide(master);
     macro.pin_count = master.get_signal_pin_count();
+    macro.sym_x = master.get_symmetry_x();
+    macro.sym_y = master.get_symmetry_y();
+    macro.sym_r90 = master.get_symmetry_r90();
   }
   if (macros.empty()) {
     if (!_placed_macro_list.empty()) {
@@ -106,16 +123,7 @@ void MacroPlacer::placeMacros()
 
   opts.core_um = to_um(core);
   const auto plan = mp::deriveAdaptiveHaloAndSpacing(database, config);
-  if (config.macro_adaptive_halo_spacing) {
-    opts.halo_um = plan.nonpin_halo_um;
-    opts.spacing_um = plan.spacing_um;
-    opts.pin_halo_um = plan.pin_halo_ref_um;
-    opts.edge_inset_um = plan.edge_inset_um;
-  } else {
-    opts.halo_um = opts.pin_halo_um = config.macro_placement_halo;
-    opts.spacing_um = config.macro_spacing_micron >= 0 ? config.macro_spacing_micron : std::max(plan.row_height_um, 2 * opts.halo_um);
-  }
-  opts.row_height_um = plan.row_height_um;
+  mp::configureMacroSpacing(opts, plan, config);
   opts.grid = mp::PlacementGrid{database.get_micron_dbu(), std::max(1, database.get_manufacture_grid())};
   opts.spacing_explicit = config.macro_spacing_micron >= 0;
   mp::populateMacroRoutingCapacities(database, config, plan, macros, opts);
@@ -144,7 +152,7 @@ void MacroPlacer::placeMacros()
   opts.connectivity = &conn;
   opts.die_um = conn.boundary_die_um;
   opts.has_die = database.get_die().get_width() > 0 && database.get_die().get_height() > 0;
-  const auto buffer_access = mp::buildBufferAccessContext(database, config, plan, getMinPGChannelWidth(true));
+  const auto buffer_access = mp::buildBufferAccessContext(database, config, plan, mp::minPGChannelWidth(database, config));
   std::string reach_source;
   opts.buffer_reach_um = mp::resolveBufferReach(config, plan, &reach_source);
   opts.buffer_access = buffer_access.get();
@@ -362,7 +370,7 @@ void MacroPlacer::cutRowList(const mp::AdaptiveHaloPlan* halo_plan)
   for (auto* macro : _placed_macro_list) {
     halos.push_back(macro->get_placement_halo_rect());
   }
-  const int32_t min_channel_width = getMinPGChannelWidth();
+  const int32_t min_channel_width = _placed_macro_list.empty() ? 0 : mp::minPGChannelWidth(database, FPDM.getConfig());
   int32_t removed_row_num = 0;
   double removed_area = 0.0;
   std::vector<Row> usable_row_list;
@@ -459,13 +467,8 @@ void MacroPlacer::cutRowList(const mp::AdaptiveHaloPlan* halo_plan)
   }
 }
 
-int32_t MacroPlacer::getMinPGChannelWidth(bool assume_macros)
+int32_t mp::minPGChannelWidth(const Database& database, const Config& config)
 {
-  if (!assume_macros && _placed_macro_list.empty()) {
-    return 0;
-  }
-  Database& database = FPDM.getDatabase();
-  Config& config = FPDM.getConfig();
   int32_t channel_width = INT32_MAX;
   for (const PGStripe& stripe : config.pg_stripe_list) {
     auto layer_iter = database.get_routing_layer_name_to_idx_map().find(stripe.get_layer_name());

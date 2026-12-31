@@ -308,7 +308,9 @@ void PDNGenerator::buildLayerConnect(PGModel& pg_model)
   PGGeometryIndex geometry(10 * database.get_micron_dbu());
   PGCutGeometryIndex cut_geometry(database);
   indexPlacedInstanceGeometry(geometry, database);
-  indexPlacedInstanceCutGeometry(cut_geometry, database);
+  const auto replaced = replacedPGSpecialNetNames(database, FPDM.getConfig(), &pg_model);
+  indexRetainedRoutingGeometry(geometry, database, replaced);
+  indexPlacedInstanceCutGeometry(cut_geometry, database, &replaced);
   for (auto& segment : pg_segments) {
     addPGSegmentGeometry(geometry, database, segment, technology_rules);
     addPGSegmentCutGeometry(cut_geometry, database, segment, technology_rules);
@@ -352,7 +354,7 @@ void PDNGenerator::buildLayerConnect(PGModel& pg_model)
           }
           const int32_t net = database.get_pg_net_name_to_idx_map().at(pg_net.get_name());
           const auto landing = legalLayerCrossing(bottom_name, bottom_rect, top_name, top_rect, overlap_rect, grid, followpin_crossing, cut_geometry, net,
-                                                  [&](PGSegment& via) { return viaClearsGeometry(via, geometry, net, technology_rules, &cut_geometry); });
+                                                  [&](PGSegment& via) { return viaClearsGeometry(via, geometry, net, technology_rules, &cut_geometry); }, &geometry);
           if (!landing) {
             ++_rejected_via_count;
             continue;
@@ -444,8 +446,8 @@ void PDNGenerator::buildMacroConnect(PGModel& pg_model)
   const bool technology_rules = hasTechnologyViaRules();
   std::map<std::string, Instance*> instances;
   std::map<std::string, std::vector<InstancePinShape>> placed_shapes;
-  std::map<std::string, int32_t> instance_owner;
-  int32_t next_owner = 0;
+  indexPlacedInstanceGeometry(geometry, database);
+  indexRetainedRoutingGeometry(geometry, database, replacedPGSpecialNetNames(database, config, &pg_model));
   for (auto& instance : database.get_instance_list()) {
     if (!instance.get_placed() || instance.is_delete_instance()) {
       continue;
@@ -456,8 +458,6 @@ void PDNGenerator::buildMacroConnect(PGModel& pg_model)
       continue;
     }
     instances[instance.get_name()] = &instance;
-    const int32_t owner = next_owner++;
-    instance_owner[instance.get_name()] = owner;
     auto& shapes = placed_shapes[instance.get_name()];
     if (master != nullptr) {
       shapes = FPI.getPlacedShapes(instance, master->get_pg_pin_shapes());
@@ -466,23 +466,16 @@ void PDNGenerator::buildMacroConnect(PGModel& pg_model)
       // without constructing a CellMaster/IDB database.
       shapes = instance.get_pin_shape_list();
     }
-    for (const auto& shape : shapes) {
-      auto binding = bindings.find({instance.get_name(), shape.get_pin_name()});
-      geometry.add(shape.get_layer_name(), shape, binding == bindings.end() ? -1 : binding->second);
-    }
-    if (instance.get_macro() && master != nullptr) {
-      for (const auto& shape : instance.get_pin_shape_list()) {
-        geometry.add(shape.get_layer_name(), shape, pinNet(bindings, instance, shape));
-      }
-    }
-    if (master != nullptr) {
-      for (const auto& shape : FPI.getPlacedShapes(instance, master->get_obstruction_shapes())) {
-        const int32_t obs_owner = shape.get_pin_name().empty() ? owner : -1;
-        const int32_t obs_sp = shape.get_pin_name().empty() ? std::max(0, shape.get_obs_spacing()) : 0;
-        geometry.addSpaced(shape.get_layer_name(), shape, pinNet(bindings, instance, shape), obs_owner, obs_sp);
-      }
-    }
   }
+  auto access_clear = [&](const std::string& layer, const PlanarRect& rect, int32_t net, const InstancePinShape& pin, int32_t owner) {
+    const auto* routing = findRoutingLayer(layer);
+    if (!routing) {
+      return false;
+    }
+    const int32_t spacing = std::max(routing->get_spacing(), FPI.getRoutingLayerSpacing(layer, std::min(rect.get_width(), rect.get_height()),
+                                                                                       std::max(rect.get_width(), rect.get_height())));
+    return geometry.clear(layer, rect, net, spacing, nullptr, owner, nullptr, false, layer == pin.get_layer_name() ? &pin : nullptr);
+  };
   std::map<int32_t, std::vector<PGSegment>> targets;
   // A LEF PORT is internally connected. Abutting ports on the same net/layer
   // carry that connection through IO fillers and corners without redundant straps.
@@ -554,7 +547,7 @@ void PDNGenerator::buildMacroConnect(PGModel& pg_model)
   };
   // For a block-pin connection, when an upper-layer stripe crosses a
   // macro PG pin, drop a via at the crossing instead of routing around the
-  // macro. Only the pin layer's own metal OBS can be ignored.
+  // macro. Check the full enclosure against the pin aperture.
   std::set<std::string> crossing_via_keys;
   int32_t crossing_via_count = 0;
   auto tryCrossingVias = [&](const std::vector<const InstancePinShape*>& shapes, int32_t net_idx, int32_t owner, bool is_macro) {
@@ -595,13 +588,10 @@ void PDNGenerator::buildMacroConnect(PGModel& pg_model)
         }
         return lhs.target < rhs.target;
       });
-      // Connect every crossing on the lowest upper layer.  Climbing to a
-      // higher layer from the same pin would stack vias through metal that may
-      // not cross the pin, and stopping after the first crossing would leave
-      // the macro tied to only one stripe.
-      const int32_t lowest_layer_order = hits.empty() ? -1 : hits.front().layer_order;
+      // Keep all crossings on the first layer with a legal landing.
+      int32_t connected_layer_order = -1;
       for (const Hit& hit : hits) {
-        if (hit.layer_order != lowest_layer_order) {
+        if (connected_layer_order >= 0 && hit.layer_order != connected_layer_order) {
           break;
         }
         const auto& target = targets[net_idx][hit.target];
@@ -637,11 +627,8 @@ void PDNGenerator::buildMacroConnect(PGModel& pg_model)
           const int32_t center_x = std::clamp(snap(overlap.get_ll_x() + overlap.get_width() / 2), min_x, max_x);
           const int32_t center_y = std::clamp(snap(overlap.get_ll_y() + overlap.get_height() / 2), min_y, max_y);
           for (const auto& shape : via_shapes) {
-            const auto* layer = findRoutingLayer(shape.get_layer_name());
             const PlanarRect placed(shape.get_ll_x() + center_x, shape.get_ll_y() + center_y, shape.get_ur_x() + center_x, shape.get_ur_y() + center_y);
-            if (layer == nullptr
-                || !geometry.clear(shape.get_layer_name(), placed, net_idx, std::max(0, layer->get_spacing()), nullptr,
-                                   shape.get_layer_name() == pin->get_layer_name() ? owner : -1)) {
+            if (!access_clear(shape.get_layer_name(), placed, net_idx, *pin, owner)) {
               return false;
             }
           }
@@ -674,6 +661,7 @@ void PDNGenerator::buildMacroConnect(PGModel& pg_model)
         }
         // Deduplicated vias share the same landing geometry and still connect
         // the port, so they count toward the port's connectivity.
+        connected_layer_order = hit.layer_order;
         ++legal_via_count;
       }
     }
@@ -731,7 +719,7 @@ void PDNGenerator::buildMacroConnect(PGModel& pg_model)
         ++connected;
         continue;
       }
-      const int32_t owner = instance_owner.at(terminal.first);
+      const int32_t owner = static_cast<int32_t>(&instance - database.get_instance_list().data());
       // tryCrossingVias already applies every crossing on the lowest upper
       // layer before returning, so any legal via means the port is tied to
       // that layer and the per-port fallback route is unnecessary.
@@ -816,8 +804,7 @@ void PDNGenerator::buildMacroConnect(PGModel& pg_model)
         if (std::find(access_layers.begin(), access_layers.end(), target.get_layer_name()) == access_layers.end()) {
           access_layers.push_back(target.get_layer_name());
         }
-        for (const auto& layer : access_layers) {
-          const int32_t route_width = std::max(candidate.width, FPUTIL.alignUp(findRoutingLayer(layer)->get_min_width(), 2 * grid));
+        auto try_route = [&](const std::string& layer, int32_t route_width) {
           const std::array bends{PlanarCoord(candidate.end.get_x(), candidate.start.get_y()), PlanarCoord(candidate.start.get_x(), candidate.end.get_y())};
           for (const auto& bend : bends) {
             std::vector<PGSegment> path;
@@ -837,8 +824,7 @@ void PDNGenerator::buildMacroConnect(PGModel& pg_model)
             }
             bool legal = true;
             for (const auto& line : path) {
-              if (!geometry.clear(layer, wireRect(line), net_idx, std::max(0, findRoutingLayer(layer)->get_spacing()), nullptr,
-                                  layer == pin_layer ? owner : -1)) {
+              if (!access_clear(layer, wireRect(line), net_idx, *candidate.pin, owner)) {
                 legal = false;
                 break;
               }
@@ -873,10 +859,7 @@ void PDNGenerator::buildMacroConnect(PGModel& pg_model)
                   return false;
               }
               for (const auto& shape : via_shapes) {
-                auto* routing_layer = findRoutingLayer(shape.get_layer_name());
-                if (routing_layer == nullptr
-                    || !geometry.clear(shape.get_layer_name(), shape, net_idx, std::max(0, routing_layer->get_spacing()), nullptr,
-                                       shape.get_layer_name() == pin_layer ? owner : -1)) {
+                if (!access_clear(shape.get_layer_name(), shape, net_idx, *candidate.pin, owner)) {
                   return false;
                 }
               }
@@ -892,9 +875,15 @@ void PDNGenerator::buildMacroConnect(PGModel& pg_model)
               database.get_pg_segment_list().push_back(segment);
               index_segment(segment);
             }
-            success = true;
-            break;
+            return true;
           }
+          return false;
+        };
+        for (const auto& layer : access_layers) {
+          const int32_t min_route_width = FPUTIL.alignUp(findRoutingLayer(layer)->get_min_width(), 2 * grid);
+          const int32_t preferred_width = std::max(candidate.width, min_route_width);
+          success = try_route(layer, preferred_width)
+                    || (min_route_width > 0 && min_route_width < preferred_width && try_route(layer, min_route_width));
           if (success) {
             break;
           }
@@ -1082,7 +1071,12 @@ struct DedicatedDRCContext
           own_pins_by_layer[shape.get_layer_name()].push_back(shape);
           record_layer_order(shape.get_layer_name());
         }
-        for (const auto& shape : FPI.getPlacedShapes(instance, master->get_obs_only_shapes())) {
+        const auto& obs = master->get_obs_only_shapes().empty() ? master->get_obstruction_shapes() : master->get_obs_only_shapes();
+        for (const auto& shape : FPI.getPlacedShapes(instance, obs)) {
+          if (!shape.get_pin_name().empty()) {
+            base_metal.addSpaced(shape.get_layer_name(), shape, -1, -1, rectOwnRequiredSpacing(shape.get_layer_name(), shape));
+            continue;
+          }
           record_layer_order(shape.get_layer_name());
           const auto it = own_pins_by_layer.find(shape.get_layer_name());
           if (it == own_pins_by_layer.end()) {
@@ -1216,23 +1210,16 @@ struct DedicatedDRCContext
         if (obs.net == net_idx) {
           return true;
         }
-        // Narrowly allow straight continuation/containment against the authorized
-        // terminal's own cell OBS (which already had pin rects subtracted),
-        // requiring zero positive-area overlap while enforcing full spacing to
-        // every other pin, cell, wire, and cut OBS.
-        if (authorized_pin != nullptr && authorized_owner >= 0 && obs.net < 0 && obs.owner == authorized_owner) {
-          if (rectsPositiveOverlap(rect, obs.rect)) {
-            clear = false;
-            return false;
-          }
+        const int32_t req = metalPairSpacing(layer, rect, obs);
+        if (!rectsConflictWithSpacing(rect, obs.rect, req)) {
           return true;
         }
-        const int32_t req = metalPairSpacing(layer, rect, obs);
-        if (rectsConflictWithSpacing(rect, obs.rect, req)) {
-          clear = false;
-          return false;
+        if (authorized_pin && authorized_owner >= 0 && obs.net < 0 && obs.owner == authorized_owner
+            && clearsPinAperture(rect, *authorized_pin, obs.rect, req, true)) {
+          return true;
         }
-        return true;
+        clear = false;
+        return false;
       });
       return clear;
     };
@@ -1334,7 +1321,7 @@ struct DedicatedDRCContext
         return false;
       }
       if (!isMetalClear(shape.get_layer_name(), shape, net_idx, on_auth_bottom ? authorized_bottom_pin : nullptr, on_auth_bottom ? authorized_owner : -1,
-                        check_halos)) {
+                        check_halos, authorized_owner)) {
         return false;
       }
     }
@@ -1627,7 +1614,7 @@ void PDNGenerator::buildDedicatedPGConnect(PGModel& pg_model)
     return;
   }
   Monitor monitor;
-  FPLOG.info(Loc::current(), "Starting dedicated PG routing for ", connections.size(), " net(s)...");
+  FPLOG.info(Loc::current(), "Starting dedicated PG routing for ", connections.size(), " branch(es)...");
 
   Database& database = FPDM.getDatabase();
   const Config& config = FPDM.getConfig();
@@ -1707,6 +1694,9 @@ void PDNGenerator::buildDedicatedPGConnect(PGModel& pg_model)
     std::vector<const RoutingLayer*> allowed_layers;
     int32_t initial_macro_exit_count = 0;
     int32_t initial_pad_exit_count = 0;
+    std::string failure;
+    bool tree_at_pad = false;
+    bool tree_at_macro = false;
   };
 
   auto get_placed_pin_shapes = [&](const Instance& inst, const std::string& pin_name) -> std::vector<InstancePinShape> {
@@ -1743,7 +1733,6 @@ void PDNGenerator::buildDedicatedPGConnect(PGModel& pg_model)
 
   auto build_macro_exits = [&](const TaskSpec& task) -> std::vector<DedicatedAccessPoint> {
     std::vector<DedicatedAccessPoint> exits;
-    const PlanarRect& mbox = task.macro_inst->get_bounding_rect();
     const PlanarRect halo = compute_macro_routing_halo(*task.macro_inst);
     const int32_t w = task.nominal_width;
     const int32_t hw = w / 2;
@@ -1755,11 +1744,6 @@ void PDNGenerator::buildDedicatedPGConnect(PGModel& pg_model)
       }
       const int32_t pin_w = pin.get_width();
       const int32_t pin_h = pin.get_height();
-      const bool touches_west = std::abs(pin.get_ll_x() - mbox.get_ll_x()) <= grid;
-      const bool touches_east = std::abs(pin.get_ur_x() - mbox.get_ur_x()) <= grid;
-      const bool touches_south = std::abs(pin.get_ll_y() - mbox.get_ll_y()) <= grid;
-      const bool touches_north = std::abs(pin.get_ur_y() - mbox.get_ur_y()) <= grid;
-
       auto try_horizontal_exit = [&](bool west_side) {
         if (pin_h < w) {
           return;
@@ -1834,10 +1818,38 @@ void PDNGenerator::buildDedicatedPGConnect(PGModel& pg_model)
         }
       };
 
-      if (touches_west) try_horizontal_exit(true);
-      if (touches_east) try_horizontal_exit(false);
-      if (touches_south) try_vertical_exit(true);
-      if (touches_north) try_vertical_exit(false);
+      try_horizontal_exit(true);
+      try_horizontal_exit(false);
+      try_vertical_exit(true);
+      try_vertical_exit(false);
+
+      // Escape above a guard ring with the bottom enclosure entirely on the pin.
+      // A square landing on the upper layer lets the search leave in any direction.
+      const int32_t cx = snap((pin.get_ll_x() + pin.get_ur_x()) / 2);
+      const int32_t cy = snap((pin.get_ll_y() + pin.get_ur_y()) / 2);
+      const PlanarRect landing(cx - hw, cy - hw, cx + hw, cy + hw);
+      for (const auto* upper : task.allowed_layers) {
+        if (upper->get_order() <= rl->get_order()) {
+          continue;
+        }
+        const auto candidates = enumerateContainedViaLandings(pin.get_layer_name(), pin, upper->get_name(), landing, getOverlapRect(pin, landing), grid);
+        for (const auto& candidate : candidates) {
+          PGSegment via;
+          via.set_net_name(task.conn.net_name);
+          via.set_type(PGSegmentType::kVia);
+          via.set_bottom_layer_name(pin.get_layer_name());
+          via.set_top_layer_name(upper->get_name());
+          via.set_start_coord(candidate.x, candidate.y);
+          via.set_end_coord(candidate.x, candidate.y);
+          via.set_via_width(candidate.width);
+          via.set_via_height(candidate.height);
+          via.set_generated(true);
+          if (drc.isViaClear(via, task.conn.net_idx, &pin, task.macro_owner)) {
+            exits.push_back({upper->get_name(), cx, cy, pin, task.macro_owner, 1.0, true, {via}});
+            break;
+          }
+        }
+      }
     }
     return exits;
   };
@@ -2029,21 +2041,20 @@ void PDNGenerator::buildDedicatedPGConnect(PGModel& pg_model)
   // Assemble TaskSpec for every classified dedicated net.
   std::vector<TaskSpec> tasks;
   for (const auto& conn : connections) {
+    auto& spec = tasks.emplace_back();
+    spec.conn = conn;
     const auto pad_it = database.get_instance_name_to_idx_map().find(conn.pad_instance);
     const auto macro_it = database.get_instance_name_to_idx_map().find(conn.macro_instance);
     if (pad_it == database.get_instance_name_to_idx_map().end() || macro_it == database.get_instance_name_to_idx_map().end()) {
-      FPLOG.error(Loc::current(), "Dedicated PG net '", conn.net_name, "' references unknown instance '", conn.pad_instance, "' or '", conn.macro_instance,
-                  "'.");
-      return;
+      spec.failure = "UNKNOWN_INSTANCE";
+      continue;
     }
     const Instance& pad_inst = database.get_instance_list()[pad_it->second];
     const Instance& macro_inst = database.get_instance_list()[macro_it->second];
     if (!pad_inst.get_placed() || pad_inst.is_delete_instance() || !macro_inst.get_placed() || macro_inst.is_delete_instance()) {
-      FPLOG.error(Loc::current(), "Dedicated PG net '", conn.net_name, "' has unplaced terminal '", conn.pad_instance, "' or '", conn.macro_instance, "'.");
-      return;
+      spec.failure = "UNPLACED_TERMINAL";
+      continue;
     }
-    TaskSpec spec;
-    spec.conn = conn;
     spec.pad_inst = &pad_inst;
     spec.macro_inst = &macro_inst;
     spec.pad_owner = drc.instance_owner.contains(pad_inst.get_name()) ? drc.instance_owner.at(pad_inst.get_name()) : -1;
@@ -2052,38 +2063,25 @@ void PDNGenerator::buildDedicatedPGConnect(PGModel& pg_model)
     spec.pad_shapes = get_placed_pin_shapes(pad_inst, conn.pad_pin);
     spec.macro_shapes = get_placed_pin_shapes(macro_inst, conn.macro_pin);
     if (spec.pad_shapes.empty() || spec.macro_shapes.empty()) {
-      FPLOG.error(Loc::current(), "Dedicated PG net '", conn.net_name, "' has no routing geometry on '", conn.pad_instance, "/", conn.pad_pin, "' or '",
-                  conn.macro_instance, "/", conn.macro_pin, "'.");
-      return;
+      spec.failure = "NO_TERMINAL_GEOMETRY";
+      continue;
     }
 
-    // Derive nominal width from exposed macro pin transverse width, aligned to 2*grid.
+    // Use a common width so a narrower reachable port can still be selected.
     int32_t derived_width = 0;
     int32_t macro_min_order = INT32_MAX;
-    const PlanarRect& mbox = macro_inst.get_bounding_rect();
-    for (const auto& s : spec.macro_shapes) {
-      const RoutingLayer* rl = findRoutingLayer(s.get_layer_name());
-      if (rl == nullptr) {
-        continue;
-      }
-      macro_min_order = std::min(macro_min_order, rl->get_order());
-      const bool touches_edge = std::abs(s.get_ll_x() - mbox.get_ll_x()) <= grid || std::abs(s.get_ur_x() - mbox.get_ur_x()) <= grid
-                                || std::abs(s.get_ll_y() - mbox.get_ll_y()) <= grid || std::abs(s.get_ur_y() - mbox.get_ur_y()) <= grid;
-      const int32_t span = std::min(s.get_width(), s.get_height());
-      if (touches_edge && span > derived_width) {
-        derived_width = span;
-      }
-    }
-    if (derived_width <= 0) {
-      for (const auto& s : spec.macro_shapes) {
-        derived_width = std::max(derived_width, std::min(s.get_width(), s.get_height()));
+    for (const auto& shape : spec.macro_shapes) {
+      const auto* layer = findRoutingLayer(shape.get_layer_name());
+      const int32_t span = std::min(shape.get_width(), shape.get_height());
+      if (layer && span >= layer->get_min_width() && span > 0) {
+        macro_min_order = std::min(macro_min_order, layer->get_order());
+        derived_width = derived_width == 0 ? span : std::min(derived_width, span);
       }
     }
     derived_width = FPUTIL.alignDown(derived_width, 2 * grid);
     if (derived_width <= 0) {
-      FPLOG.error(Loc::current(), "Dedicated PG net '", conn.net_name, "' cannot derive a valid wire width from macro terminal '", conn.macro_instance, "/",
-                  conn.macro_pin, "'.");
-      return;
+      spec.failure = "INVALID_WIRE_WIDTH";
+      continue;
     }
     spec.nominal_width = derived_width;
 
@@ -2117,22 +2115,33 @@ void PDNGenerator::buildDedicatedPGConnect(PGModel& pg_model)
       spec.allowed_layers.push_back(rl);
     }
     if (spec.allowed_layers.empty()) {
-      FPLOG.error(Loc::current(), "Dedicated PG net '", conn.net_name, "' has no feasible routing layers at width ", derived_width, ".");
-      return;
+      spec.failure = "NO_ROUTING_LAYER";
+      continue;
     }
 
     spec.initial_macro_exit_count = static_cast<int32_t>(build_macro_exits(spec).size());
     spec.initial_pad_exit_count = static_cast<int32_t>(build_pad_exits(spec).size());
-    tasks.push_back(std::move(spec));
   }
 
-  // Deterministic constrained-first initial ordering.
-  std::vector<size_t> base_order(tasks.size());
-  std::iota(base_order.begin(), base_order.end(), size_t{0});
-  std::sort(base_order.begin(), base_order.end(), [&](size_t a, size_t b) {
-    return std::tie(tasks[a].initial_macro_exit_count, tasks[a].initial_pad_exit_count, tasks[a].conn.net_name)
-           < std::tie(tasks[b].initial_macro_exit_count, tasks[b].initial_pad_exit_count, tasks[b].conn.net_name);
-  });
+  // Group by net before ordering. Keep the seed pair first within each net.
+  std::map<int32_t, std::vector<size_t>> branches;
+  std::vector<int32_t> base_order;
+  for (size_t i = 0; i < tasks.size(); ++i) {
+    auto& group = branches[tasks[i].conn.net_idx];
+    if (group.empty()) {
+      base_order.push_back(tasks[i].conn.net_idx);
+    } else {
+      const auto& seed = tasks[group.front()].conn;
+      tasks[i].tree_at_pad = seed.pad_instance == tasks[i].conn.pad_instance && seed.pad_pin == tasks[i].conn.pad_pin;
+      tasks[i].tree_at_macro = !tasks[i].tree_at_pad;
+    }
+    group.push_back(i);
+  }
+  auto priority = [&](int32_t net) {
+    const auto& first = tasks[branches.at(net).front()];
+    return std::tie(first.initial_macro_exit_count, first.initial_pad_exit_count, first.conn.net_name);
+  };
+  std::sort(base_order.begin(), base_order.end(), [&](int32_t a, int32_t b) { return priority(a) < priority(b); });
 
   struct RouteSolution
   {
@@ -2214,6 +2223,13 @@ void PDNGenerator::buildDedicatedPGConnect(PGModel& pg_model)
           }
           metal_by_layer[vs.get_layer_name()].push_back(vs);
           if (vs.get_layer_name() == seg.get_bottom_layer_name()) {
+            for (const auto& mp : task.macro_shapes) {
+              if (mp.get_layer_name() == vs.get_layer_name() && rectContains(mp, vs)) {
+                auth_bot = &mp;
+                auth_owner = task.macro_owner;
+                break;
+              }
+            }
             for (const auto& pp : task.pad_shapes) {
               if (pp.get_layer_name() == vs.get_layer_name() && rectContains(pp, vs)) {
                 auth_bot = &pp;
@@ -2263,8 +2279,8 @@ void PDNGenerator::buildDedicatedPGConnect(PGModel& pg_model)
       }
     }
 
-    // 5. Require at least one cross-layer via pair (iLVS supply-reference compatibility).
-    if (via_layer_orders.size() < 2) {
+    // The first branch establishes the cross-layer supply reference.
+    if (!task.tree_at_pad && !task.tree_at_macro && via_layer_orders.size() < 2) {
       reason = "NO_CROSS_LAYER_SUPPLY_REF_VIA";
       return false;
     }
@@ -2327,10 +2343,36 @@ void PDNGenerator::buildDedicatedPGConnect(PGModel& pg_model)
     return true;
   };
 
-  auto route_single_task = [&](const TaskSpec& task, const std::vector<PGSegment>& accepted_overlay) -> RouteSolution {
+  auto route_single_task = [&](TaskSpec task, const std::vector<PGSegment>& accepted_overlay) -> RouteSolution {
     RouteSolution sol;
-    const auto pad_exits = build_pad_exits(task);
-    const auto macro_exits = build_macro_exits(task);
+    auto pad_exits = task.tree_at_pad ? std::vector<DedicatedAccessPoint>{} : build_pad_exits(task);
+    auto macro_exits = task.tree_at_macro ? std::vector<DedicatedAccessPoint>{} : build_macro_exits(task);
+    if (task.tree_at_pad || task.tree_at_macro) {
+      // The existing tree is one connected conductor. Use real wire interiors
+      // as attachment points and require positive overlap during validation.
+      auto& exits = task.tree_at_pad ? pad_exits : macro_exits;
+      auto& shapes = task.tree_at_pad ? task.pad_shapes : task.macro_shapes;
+      shapes.clear();
+      (task.tree_at_pad ? task.pad_owner : task.macro_owner) = -1;
+      for (const auto& segment : accepted_overlay) {
+        if (!segment.is_line() || segment.get_net_name() != task.conn.net_name) {
+          continue;
+        }
+        const auto rect = wireRect(segment);
+        auto& shape = shapes.emplace_back();
+        shape.set_layer_name(segment.get_layer_name());
+        shape.set_rect(rect.get_ll_x(), rect.get_ll_y(), rect.get_ur_x(), rect.get_ur_y());
+        const bool vertical = segment.is_vertical();
+        const int32_t lo = vertical ? rect.get_ll_y() : rect.get_ll_x();
+        const int32_t hi = vertical ? rect.get_ur_y() : rect.get_ur_x();
+        const int32_t inset = std::min(segment.get_width(), hi - lo) / 2;
+        for (int32_t pos : {lo + inset, (lo + hi) / 2, hi - inset}) {
+          const int32_t x = vertical ? segment.get_start_x() : snap(pos);
+          const int32_t y = vertical ? snap(pos) : segment.get_start_y();
+          exits.push_back({segment.get_layer_name(), x, y, rect, -1, 0.0, true, {}});
+        }
+      }
+    }
     if (pad_exits.empty()) {
       sol.failure_reason = "NO_LEGAL_PAD_EXIT";
       return sol;
@@ -2686,8 +2728,8 @@ void PDNGenerator::buildDedicatedPGConnect(PGModel& pg_model)
         continue;
       }
 
-      if (has_via) {
-        if (const auto g_it = goal_map.find({li, ix, iy}); g_it != goal_map.end()) {
+      if (const auto g_it = goal_map.find({li, ix, iy}); g_it != goal_map.end()) {
+        if (has_via || macro_exits[g_it->second].includes_via) {
           const double total = cur_g + macro_exits[g_it->second].access_cost;
           if (total < best_total_cost) {
             best_total_cost = total;
@@ -2824,57 +2866,72 @@ void PDNGenerator::buildDedicatedPGConnect(PGModel& pg_model)
     return sol;
   };
 
-  // Try deterministic orderings (base constrained-first order, then permutations up to 24).
-  std::vector<std::vector<size_t>> orderings{base_order};
-  if (tasks.size() > 1) {
-    std::vector<size_t> perm = base_order;
-    std::sort(perm.begin(), perm.end());
-    do {
-      if (perm != base_order) {
-        orderings.push_back(perm);
-      }
-    } while (orderings.size() < 24 && std::next_permutation(perm.begin(), perm.end()));
-  }
-
-  std::vector<RouteSolution> final_solutions(tasks.size());
+  // Retry competing nets in deterministic orders. A failed branch rolls
+  // back its entire net before another net sees the provisional geometry.
+  std::vector<RouteSolution> final_solutions;
   std::vector<std::string> last_failures(tasks.size());
-  bool has_impossible_task = false;
-  for (size_t i = 0; i < tasks.size(); ++i) {
-    if (tasks[i].initial_pad_exit_count == 0) {
-      last_failures[i] = "NO_LEGAL_PAD_EXIT";
-      has_impossible_task = true;
-    } else if (tasks[i].initial_macro_exit_count == 0) {
-      last_failures[i] = "NO_LEGAL_MACRO_EXIT";
-      has_impossible_task = true;
+  size_t best_count = 0;
+  std::vector<std::vector<int32_t>> orderings{base_order};
+  auto permutation = base_order;
+  std::sort(permutation.begin(), permutation.end());
+  do {
+    if (permutation != base_order) {
+      orderings.push_back(permutation);
     }
-  }
-  bool solved_all = false;
+  } while (orderings.size() < 24 && std::next_permutation(permutation.begin(), permutation.end()));
   for (const auto& order : orderings) {
-    if (has_impossible_task) {
-      break;
-    }
     drc.clearOverlay();
     std::vector<PGSegment> accepted_overlay;
     std::vector<RouteSolution> attempt(tasks.size());
-    bool ok = true;
-    bool failed_empty_overlay = false;
-    for (size_t idx : order) {
-      attempt[idx] = route_single_task(tasks[idx], accepted_overlay);
-      if (attempt[idx].segments.empty()) {
-        last_failures[idx] = attempt[idx].failure_reason;
-        ok = false;
-        failed_empty_overlay = accepted_overlay.empty();
-        break;
+    std::vector<std::string> failures(tasks.size());
+    std::vector<size_t> accepted;
+    size_t solved = 0;
+    bool retry_order = false;
+    for (const int32_t net : order) {
+      const auto& group = branches.at(net);
+      const size_t checkpoint = accepted_overlay.size();
+      std::string failure;
+      for (size_t idx : group) {
+        const auto& task = tasks[idx];
+        failure = task.failure;
+        if (!failure.empty()) {
+          break;
+        }
+        attempt[idx] = route_single_task(task, accepted_overlay);
+        if (attempt[idx].segments.empty()) {
+          failure = attempt[idx].failure_reason;
+          if (failure.empty()) {
+            failure = "UNROUTED";
+          }
+          retry_order |= checkpoint > 0 && task.initial_pad_exit_count > 0 && task.initial_macro_exit_count > 0;
+          break;
+        }
+        drc.addOverlaySegments(net, attempt[idx].segments);
+        accepted_overlay.insert(accepted_overlay.end(), attempt[idx].segments.begin(), attempt[idx].segments.end());
       }
-      drc.addOverlaySegments(tasks[idx].conn.net_idx, attempt[idx].segments);
-      accepted_overlay.insert(accepted_overlay.end(), attempt[idx].segments.begin(), attempt[idx].segments.end());
+      if (failure.empty()) {
+        ++solved;
+        accepted.insert(accepted.end(), group.begin(), group.end());
+      } else {
+        for (size_t idx : group) {
+          attempt[idx] = {};
+          failures[idx] = failure;
+        }
+        if (accepted_overlay.size() != checkpoint) {
+          accepted_overlay.resize(checkpoint);
+          drc.clearOverlay();
+          for (size_t idx : accepted) {
+            drc.addOverlaySegments(tasks[idx].conn.net_idx, attempt[idx].segments);
+          }
+        }
+      }
     }
-    if (ok) {
+    if (final_solutions.empty() || solved > best_count) {
+      best_count = solved;
       final_solutions = std::move(attempt);
-      solved_all = true;
-      break;
+      last_failures = std::move(failures);
     }
-    if (failed_empty_overlay) {
+    if (!retry_order || solved == branches.size()) {
       break;
     }
   }
@@ -2884,7 +2941,7 @@ void PDNGenerator::buildDedicatedPGConnect(PGModel& pg_model)
   report_block << "[dedicated_pg]\n";
   for (size_t i = 0; i < tasks.size(); ++i) {
     const auto& task = tasks[i];
-    if (solved_all) {
+    if (!final_solutions[i].segments.empty()) {
       const auto& sol = final_solutions[i];
       report_block << task.conn.net_name << " " << task.conn.pad_instance << "/" << task.conn.pad_pin << " <-> " << task.conn.macro_instance << "/"
                    << task.conn.macro_pin << " width_um=" << std::fixed << std::setprecision(3) << (static_cast<double>(task.nominal_width) / dbu)
@@ -2906,22 +2963,19 @@ void PDNGenerator::buildDedicatedPGConnect(PGModel& pg_model)
     report << report_block.str();
   }
 
-  if (!solved_all) {
-    // Atomic rollback: commit zero segments on failure.
-    std::string summary;
-    for (size_t i = 0; i < tasks.size(); ++i) {
-      if (!last_failures[i].empty()) {
-        if (!summary.empty()) summary += ", ";
-        summary += tasks[i].conn.net_name + "(" + last_failures[i] + ")";
-      }
+  std::string summary;
+  for (const auto& [net, group] : branches) {
+    const size_t first = group.front();
+    if (!last_failures[first].empty()) {
+      if (!summary.empty()) summary += ", ";
+      summary += tasks[first].conn.net_name + "(" + last_failures[first] + ")";
     }
-    FPLOG.error(Loc::current(), "Dedicated PG routing failed; committed 0 dedicated nets: ", summary, ". See pg_connectivity.rpt.");
-    return;
   }
-
-  // Atomically commit all validated dedicated routes together.
   size_t committed_segments = 0;
   for (size_t i = 0; i < tasks.size(); ++i) {
+    if (final_solutions[i].segments.empty()) {
+      continue;
+    }
     for (auto& seg : final_solutions[i].segments) {
       database.get_pg_segment_list().push_back(std::move(seg));
       ++committed_segments;
@@ -2932,7 +2986,10 @@ void PDNGenerator::buildDedicatedPGConnect(PGModel& pg_model)
                " ohm.");
   }
 
-  FPLOG.info(Loc::current(), "Committed ", committed_segments, " dedicated PG segments across ", tasks.size(), " net(s)", monitor.getStatsInfo());
+  FPLOG.info(Loc::current(), "Committed ", committed_segments, " dedicated PG segments across ", best_count, " net(s)", monitor.getStatsInfo());
+  if (!summary.empty()) {
+    FPLOG.error(Loc::current(), "Dedicated PG routing failed for ", summary, ". See pg_connectivity.rpt.");
+  }
 }
 
 }  // namespace ifp
