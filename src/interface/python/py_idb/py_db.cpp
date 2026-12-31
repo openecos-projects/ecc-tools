@@ -202,9 +202,9 @@ std::size_t canonicalizeNetNames()
 }
 
 bool saveNetList(const std::filesystem::path& netlist_path, std::set<std::string> exclude_cell_names /* = {} */,
-                 bool is_add_space_for_escape_name, bool lec_clean, const std::vector<std::string>& liberty_files)
+                 bool is_add_space_for_escape_name, bool lec_clean)
 {
-  dmInst->saveVerilog(netlist_path.string(), std::move(exclude_cell_names), is_add_space_for_escape_name, lec_clean, liberty_files);
+  dmInst->saveVerilog(netlist_path.string(), std::move(exclude_cell_names), is_add_space_for_escape_name, lec_clean);
   return true;
 }
 

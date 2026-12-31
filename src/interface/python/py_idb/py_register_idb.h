@@ -48,8 +48,7 @@ void register_idb(py::module& m)
   m.def("canonicalize_net_names", canonicalizeNetNames);
   m.def("netlist_save", saveNetList, py::arg("netlist_path"), py::arg("exclude_cell_names") = std::set<std::string>{},
         py::arg("is_add_space_for_escape_name") = false, py::kw_only(), py::arg("lec_clean") = false,
-        py::arg("liberty_files") = std::vector<std::string>{},
-        "LEC mode omits open ports and cell-specific pg_pin connections declared in liberty_files. "
+        "LEC mode omits open ports and instance ports marked POWER or GROUND in LEF. "
         "Use exclude_cell_names for physical-only cells.");
   m.def("gds_save", saveGDSII, py::arg("gds_name"), py::arg("layer_map_path"));
   m.def("json_save", saveJson, py::arg("path"));

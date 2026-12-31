@@ -76,7 +76,7 @@ void openBus(const Files& files, bool lec_clean)
   {
     std::set<std::string> excluded;
     idb::VerilogWriter writer(saved.c_str(), excluded, *original.get_design(), true);
-    writer.writeModule({lec_clean, {}});
+    writer.writeModule(lec_clean);
   }
   idb::IdbDefService reloaded(&layout);
   require(idb::VerilogRead(&reloaded).createDbAutoTop(saved.string()), "open bus roundtrip failed");
@@ -147,7 +147,7 @@ void lecExport(const Files& files)
     master->add_term("NC")->set_direction(idb::IdbConnectDirection::kOutput);
     auto* supply = master->add_term("VDD");
     supply->set_direction(idb::IdbConnectDirection::kInOut);
-    supply->set_type(idb::IdbConnectType::kPower);
+    supply->set_type(std::string(name) == "IO" ? idb::IdbConnectType::kSignal : idb::IdbConnectType::kPower);
   }
   const auto input = files.directory / "lec.v";
   {
@@ -158,22 +158,20 @@ void lecExport(const Files& files)
   require(idb::VerilogRead(&service).createDbAutoTop(input.string()), "LEC fixture failed");
   const auto saved = files.directory / "lec_saved.v";
   idb::VerilogWriter writer(saved.c_str(), {"FILL"}, *service.get_design(), false);
-  auto save = [&](const idb::VerilogLecOptions& options) {
-    writer.writeModule(options);
+  auto save = [&](bool lec_clean) {
+    writer.writeModule(lec_clean);
     require(bool(idb::verilog::readFile(saved.string())), "invalid LEC Verilog");
     std::ifstream file(saved);
     return std::string(std::istreambuf_iterator<char>(file), {});
   };
-  const auto original = save({});
+  const auto original = save(false);
   require(original.find(".NC()") != std::string::npos, "default export lost open pin");
-  const auto no_lib = save({true, {}});
-  require(no_lib.find(".NC(") == std::string::npos && no_lib.find("BUF b (.VDD(p))") != std::string::npos,
-          "without Liberty only open pins should be removed");
-  const auto clean = save({true, {{"BUF", "VDD"}}});
+  const auto clean = save(true);
+  require(clean.find(".NC(") == std::string::npos, "LEC export retained open pin");
   require(clean.find("BUF b ()") != std::string::npos && clean.find("IO i (.VDD(p))") != std::string::npos,
-          "supply filtering must be scoped to the Liberty cell");
+          "filter supplies by LEF use, not pin name");
   require(clean.find("FILL") == std::string::npos, "excluded physical cell exported");
-  require(save({}) == original, "LEC export changed the default netlist");
+  require(save(false) == original, "LEC export changed the default netlist");
 }
 void outputError(const Files& files)
 {

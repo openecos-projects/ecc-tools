@@ -76,8 +76,8 @@ struct ExportPort
 class Serializer
 {
  public:
-  Serializer(IdbDesign& design, const std::set<std::string>& excluded, const VerilogLecOptions& lec)
-      : _design(design), _excluded(excluded), _lec(lec)
+  Serializer(IdbDesign& design, const std::set<std::string>& excluded, bool lec_clean)
+      : _design(design), _excluded(excluded), _lec_clean(lec_clean)
   {
   }
   void run(Output& out)
@@ -180,10 +180,6 @@ class Serializer
         ports.push_back({term->get_name(),
                          {term->get_name()},
                          term->get_type() == IdbConnectType::kPower || term->get_type() == IdbConnectType::kGround});
-    // Resolve Liberty supply pins once per master. LEF POWER/GROUND alone is insufficient.
-    if (_lec.enabled) {
-      std::erase_if(ports, [&](const ExportPort& port) { return _lec.pg_pins.contains({master.get_name(), port.name}); });
-    }
     std::sort(ports.begin(), ports.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
     return _interfaces.emplace(&master, std::move(ports)).first->second;
   }
@@ -193,6 +189,8 @@ class Serializer
     // Entirely open ports use .P(), preserving disconnection without a constant driver.
     std::string connections;
     for (const auto& port : ports(*instance.get_cell_master())) {
+      if (_lec_clean && port.power)
+        continue;
       std::vector<IdbNet*> nets;
       bool connected = false;
       for (const auto& name : port.pins) {
@@ -201,8 +199,7 @@ class Serializer
         nets.push_back(net);
         connected |= net != nullptr;
       }
-      // Preserve explicit signal-net connections even on LEF POWER/GROUND terms.
-      if (!connected && (port.power || _lec.enabled))
+      if (!connected && (port.power || _lec_clean))
         continue;
       if (!connections.empty())
         connections += ", ";
@@ -231,7 +228,7 @@ class Serializer
   }
   IdbDesign& _design;
   const std::set<std::string>& _excluded;
-  const VerilogLecOptions& _lec;
+  bool _lec_clean;
   std::vector<IdbPin*> _ports;
   std::unordered_map<IdbCellMaster*, std::vector<ExportPort>> _interfaces;
   std::unordered_set<std::string> _port_names;
@@ -242,12 +239,12 @@ VerilogWriter::VerilogWriter(const char* file_name, const std::set<std::string>&
     : _file_name(file_name ? file_name : ""), _exclude_cell_names(excluded), _design(design)
 {
 }
-void VerilogWriter::writeModule(const VerilogLecOptions& lec)
+void VerilogWriter::writeModule(bool lec_clean)
 {
   std::string error;
   try {
     Output output(_file_name);
-    Serializer(_design, _exclude_cell_names, lec).run(output);
+    Serializer(_design, _exclude_cell_names, lec_clean).run(output);
     output.finish();
   } catch (const std::exception& exception) {
     error = exception.what();
