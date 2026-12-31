@@ -4930,12 +4930,22 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
               }
               if (old_nid < synced_net_pins_.size()) {
                 auto& vec = synced_net_pins_[old_nid];
-                auto it = std::find(vec.begin(), vec.end(), pid);
-                if (it != vec.end()) {
-                  *it = vec.back();
+                uint32_t idx = (pid < synced_pin_net_pos_.size()) ? synced_pin_net_pos_[pid] : kInvalidId;
+                if (idx >= vec.size() || vec[idx] != pid) {
+                  auto it = std::find(vec.begin(), vec.end(), pid);
+                  idx = (it != vec.end()) ? static_cast<uint32_t>(std::distance(vec.begin(), it)) : kInvalidId;
+                }
+                if (idx != kInvalidId) {
+                  const uint32_t last = static_cast<uint32_t>(vec.size() - 1);
+                  if (idx != last) {
+                    const PinId moved = vec[last];
+                    vec[idx] = moved;
+                    if (moved < synced_pin_net_pos_.size()) synced_pin_net_pos_[moved] = idx;
+                  }
                   vec.pop_back();
                 }
               }
+              if (pid < synced_pin_net_pos_.size()) synced_pin_net_pos_[pid] = kInvalidId;
               synced_pin_net_[pid] = kInvalidId;
             }
           }
