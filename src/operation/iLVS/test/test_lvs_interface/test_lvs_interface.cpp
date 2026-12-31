@@ -519,6 +519,42 @@ void checkPassiveOverlays()
     assert(marker.is_obstacle_short() && graph.get_obs_instance_name(marker.obs_instance_id) == "U2");
   }
   {
+    // A passive overlay bridging a signal net to an unconnected pin must emit a matching marker.
+    idb::IdbDesign design(&layout);
+    place(design, "U1", signal, 100, "a");
+    place(design, "U2", upper_pad, 100);
+    place(design, "B1", single, 100);
+    const auto& graph = check(design, 1, 0, 0);
+    assert(graph.get_short_component_id_list().size() == 1);
+    const auto& marker = graph.get_short_marker_list().front();
+    assert(marker.first_net_id == graph.getNetId("a") && marker.is_obstacle_short());
+    assert(graph.get_obs_instance_name(marker.obs_instance_id) == "U2");
+    assert(marker.bounds.get_layer_idx() == top->get_id());
+  }
+  {
+    // A passive overlay bridging a supply net to an unconnected pin counts as a supply short.
+    idb::IdbDesign design(&layout);
+    place(design, "U1", power, 100, "VDD");
+    place(design, "U2", upper_pad, 100);
+    place(design, "B1", single, 100);
+    const auto& graph = check(design, 0, 1, 0);
+    assert(graph.get_short_component_id_list().size() == 1);
+    const auto& marker = graph.get_short_marker_list().front();
+    assert(marker.first_net_id == graph.getNetId("VDD") && marker.is_obstacle_short());
+    assert(graph.get_obs_instance_name(marker.obs_instance_id) == "U2");
+    assert(marker.bounds.get_layer_idx() == top->get_id());
+  }
+  {
+    // A passive overlay touching only unconnected pins (no real net) reports zero shorts.
+    idb::IdbDesign design(&layout);
+    place(design, "U1", signal, 100);
+    place(design, "U2", upper_pad, 100);
+    place(design, "B1", single, 100);
+    const auto& graph = check(design, 0, 0, 0);
+    assert(graph.get_short_component_id_list().empty());
+    assert(graph.get_short_marker_list().empty());
+  }
+  {
     idb::IdbDesign design(&layout);
     place(design, "U1", power, 100, "VDD");
     place(design, "U2", ground, 100, "VSS");

@@ -385,27 +385,47 @@ void joinOverlayContacts(const std::vector<PhysicalGraphBuildNode>& nodes, const
   // Group by the floating metal stack before joining it to any net. Two openings on one
   // master can be independent, and a supply mesh can touch many unrelated stacks.
   std::map<int32_t, std::map<int32_t, OverlayContact>> landings;
+  std::map<int32_t, std::map<int32_t, OverlayContact>> unconnected_landings;
   for (const auto& contact : contacts) {
     const auto& other = nodes[contact.other_idx];
-    if (!other.unconnected) {
-      landings[graph.find(contact.overlay_idx)].try_emplace(other.net_id, contact);
+    const int32_t root = graph.find(contact.overlay_idx);
+    if (other.unconnected) {
+      if (other.owner_id >= 0) {
+        unconnected_landings[root].try_emplace(other.owner_id, contact);
+      }
+    } else {
+      landings[root].try_emplace(other.net_id, contact);
     }
   }
   for (const auto& contact : contacts) {
     graph.unite(contact.overlay_idx, contact.other_idx);
   }
 
-  // The reporter counts physical markers. Locate each bridged net pair at a real landing.
+  auto emit = [&](const OverlayContact& contact, int32_t first_net, int32_t second_net, int32_t owner) {
+    const Shape& a = nodes[contact.overlay_idx].shape;
+    const Shape& b = nodes[contact.other_idx].shape;
+    const int32_t ll_x = std::max(a.get_ll_x(), b.get_ll_x());
+    const int32_t ll_y = std::max(a.get_ll_y(), b.get_ll_y());
+    const int32_t ur_x = std::min(a.get_ur_x(), b.get_ur_x());
+    const int32_t ur_y = std::min(a.get_ur_y(), b.get_ur_y());
+    if (ll_x <= ur_x && ll_y <= ur_y) {
+      overlaps[contact.layer_work_idx].push_back({first_net, second_net, owner, makeOverlapShape(a.get_layer_idx(), ll_x, ll_y, ur_x, ur_y)});
+    }
+  };
+
+  // The reporter counts physical markers. Locate each bridged pair at a real landing.
   for (const auto& [root, nets] : landings) {
     for (auto second = nets.begin(); second != nets.end(); ++second) {
-      const auto& contact = second->second;
-      const Shape& a = nodes[contact.overlay_idx].shape;
-      const Shape& b = nodes[contact.other_idx].shape;
       for (auto first = nets.begin(); first != second; ++first) {
-        overlaps[contact.layer_work_idx].push_back(
-            {first->first, second->first, -1,
-             makeOverlapShape(a.get_layer_idx(), std::max(a.get_ll_x(), b.get_ll_x()), std::max(a.get_ll_y(), b.get_ll_y()),
-                              std::min(a.get_ur_x(), b.get_ur_x()), std::min(a.get_ur_y(), b.get_ur_y()))});
+        emit(second->second, first->first, second->first, -1);
+      }
+    }
+    if (auto iter = unconnected_landings.find(root); iter != unconnected_landings.end()) {
+      for (const auto& [net_id, net_contact] : nets) {
+        (void) net_contact;
+        for (const auto& [owner_id, unconnected_contact] : iter->second) {
+          emit(unconnected_contact, net_id, -1, owner_id);
+        }
       }
     }
   }
