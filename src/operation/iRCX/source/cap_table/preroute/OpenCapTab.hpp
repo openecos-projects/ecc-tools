@@ -80,6 +80,7 @@ class OpenCapTab {
 
   static OpenCapTab load(std::istream& in) {
     OpenCapTab tab;
+    bool has_temp = false;
     std::string section;
     std::string cur_layer;
     // layer -> plate -> width -> (inv_s -> CapEntry)
@@ -129,6 +130,7 @@ class OpenCapTab {
           if (!(ss >> t_tok)) throw std::runtime_error("OpenCapTab: missing TEMP_C value");
           rejectTrailingTokens(ss, "TEMP_C");
           tab._corner_temp_c = parseStrictFiniteDouble(t_tok, "TEMP_C");
+          has_temp = true;
         } else {
           throw std::runtime_error("OpenCapTab: unknown header keyword: " + tok);
         }
@@ -227,6 +229,9 @@ class OpenCapTab {
     }
     if (tab._process.empty()) {
       throw std::runtime_error("OpenCapTab: missing PROCESS header");
+    }
+    if (!has_temp) {
+      throw std::runtime_error("OpenCapTab: missing TEMP_C header");
     }
     if (tab._metals.empty() || raw.empty()) {
       throw std::runtime_error("OpenCapTab: missing LAYER_RC metals or PREROUTE_CAP_TABLE");

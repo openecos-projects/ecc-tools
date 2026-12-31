@@ -33,6 +33,13 @@ jobs:
           cmake --build build --target ircx_process_parser_test ircx_process_evaluator_test --parallel 2
           ctest --test-dir build -R '^ircx_process_(parser|evaluator)_test$' --output-on-failure --no-tests=error
 
+      - name: Run pre-route RC and ExactEgr regressions
+        env:
+          SCCACHE_GHA_ENABLED: "true"
+        run: |
+          cmake --build build --target ircx_open_captab_test ircx_preroute_rc_test ircx_preroute_rc_bridge_test test_exact_egr --parallel 2
+          ctest --test-dir build -R '^(ircx_(open_captab|preroute_rc(_bridge)?)_test|test_exact_egr)$' --output-on-failure --no-tests=error
+
       - name: Run iMJ regressions
         env:
           SCCACHE_GHA_ENABLED: "true"

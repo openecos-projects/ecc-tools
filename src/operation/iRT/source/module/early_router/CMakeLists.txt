@@ -18,6 +18,7 @@ target_link_libraries(irt_early_router
     irt_data_manager
     irt_module
     irt_toolkit
+    preroute_rc_types
     OpenMP::OpenMP_CXX
     PRIVATE
     idm

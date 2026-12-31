@@ -1,6 +1,9 @@
 add_library(power_dataset INTERFACE)
 target_include_directories(power_dataset INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/power_dataset)
 
+add_library(preroute_rc_types INTERFACE)
+target_include_directories(preroute_rc_types INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/iRCX/source/module/preroute_rc/types)
+
 add_subdirectory(iDRC)
 add_subdirectory(iFP)
 add_subdirectory(iPW)

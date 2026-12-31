@@ -27,8 +27,27 @@ function(ircx_test_case name target labels)
   set_tests_properties(${name} PROPERTIES LABELS "ircx;${labels}" TIMEOUT 120 WORKING_DIRECTORY "${work_dir}")
 endfunction()
 
-# The reader suite also runs with just the standalone ITF library.
 find_package(Threads REQUIRED)
+if(TARGET ircx_preroute_rc)
+  ircx_test_target(ircx_preroute_rc_test SOURCES RCXPreRouteRCTest.cpp LIBRARIES ircx_preroute_rc)
+  if(TARGET ircx_preroute_rc_context)
+    target_link_libraries(ircx_preroute_rc_test PRIVATE ircx_preroute_rc_context idb geometry_db)
+    target_include_directories(ircx_preroute_rc_test SYSTEM PRIVATE $<TARGET_PROPERTY:idb,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_compile_definitions(ircx_preroute_rc_test PRIVATE IRCX_HAS_PREROUTE_RC_CONTEXT)
+  endif()
+  ircx_test_case(ircx_preroute_rc_test ircx_preroute_rc_test "preroute;unit")
+endif()
+
+if(TARGET ircx_preroute_rc_context AND TARGET irt_early_router)
+  # Use only the ExactEgr archive member and its direct dependencies. The full
+  # router interface would also import unrelated analysis modules.
+  ircx_test_target(ircx_preroute_rc_bridge_test SOURCES RCXExactEgrBridgeTest.cpp
+    LIBRARIES ircx_preroute_rc_context $<TARGET_FILE:irt_early_router> flute idm geometry_db OpenMP::OpenMP_CXX Threads::Threads)
+  target_include_directories(ircx_preroute_rc_bridge_test PRIVATE $<TARGET_PROPERTY:irt_early_router,SOURCE_DIR>)
+  ircx_test_case(ircx_preroute_rc_bridge_test ircx_preroute_rc_bridge_test "preroute;unit")
+endif()
+
+# The reader suite also runs with just the standalone ITF library.
 ircx_test_target(ircx_process_parser_test SOURCES RCXProcessParserTest.cpp
   LIBRARIES ircx_itf_parser Threads::Threads)
 ircx_test_case(ircx_process_parser_test ircx_process_parser_test "process;unit")

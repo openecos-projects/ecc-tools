@@ -25,8 +25,10 @@
 #include <numeric>
 #include <random>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "ExactEgr.hpp"
@@ -595,6 +597,162 @@ void testMaxRoutableSignalFanoutExclusionAndPostSplitRouting()
   std::printf("[PASS] testMaxRoutableSignalFanoutExclusionAndPostSplitRouting\n");
 }
 
+void test3DPinLocalTreeAndJogFlow()
+{
+  auto spec = makeBaseSpec(14000, 14000);
+  // Use vertical M2 and horizontal M3 for the active pair.
+  for (int layer : {1, 2}) {
+    spec.layers[layer].horizontal = spec.layers[layer].track_grids.front().horizontal = layer == 2;
+  }
+  auto addNet = [&](const char* name, std::vector<ExactEgrPinSpec> pins) {
+    auto& net = spec.nets.emplace_back();
+    net.net_id = static_cast<int32_t>(spec.nets.size()) - 1;
+    net.name = name;
+    net.pins = std::move(pins);
+  };
+  addNet("local", {{"driver", 500, 6100, 1, true}, {"bend", 500, 7100, 2}, {"sink", 1500, 7100, 2}});
+  addNet("bus", {{"driver", 1000, 1000, 2, true}, {"anchor", 1000, 1000, 2}, {"tap", 1800, 1100, 2}, {"sink", 6400, 1000, 2}});
+  addNet("jog", {{"driver", 9400, 600, 1, true}, {"tap", 9800, 1000, 1}, {"anchor", 9400, 600, 1}, {"sink", 9400, 4000, 1}});
+  auto& tap = spec.nets[1].pins[2];
+  tap.has_access_box = true;
+  tap.access_box = {1700, 980, 1900, 1220};
+
+  ExactEgrConfig cfg;
+  cfg.top_routing_layer = "M3";
+  cfg.max_bottom_layer_wrong_way_pitches = 2;
+  auto session = ExactEgrSession::fromSpec(spec, cfg);
+  const auto summary = session->buildInitial();
+  check(session->gridInfo().top_active_layer == 2 && summary.single_gcell_nets == 1, "expected one local net and M3 as the top layer");
+
+  auto validate = [&spec](const ExactEgrNetRouteView& route) {
+    check(route.status == ExactEgrNetStatus::kRouted, "expected a routed net");
+    check(route.pins.size() == spec.nets.at(route.net_id).pins.size(), "every input pin must appear in the tree");
+    assertValidTree(route, 5, true);
+    for (int i = 0; i < route.num_vertices; ++i) {
+      check(route.vertices[i].layer >= 1 && route.vertices[i].layer <= 2, "route escaped the active layer pair");
+    }
+    for (const auto& pin : route.pins) {
+      const auto& v = route.vertices[pin.vertex_idx];
+      check(v.x_dbu == pin.x_dbu && v.y_dbu == pin.y_dbu, "pin must attach at the fitted coordinates");
+    }
+  };
+  auto hasWire = [](const ExactEgrNetRouteView& route, int layer, int xl, int yl, int xh, int yh) {
+    for (int i = 0; i < route.num_edges; ++i) {
+      const auto& edge = route.edges[i];
+      const auto& a = route.vertices[edge.from];
+      const auto& b = route.vertices[edge.to];
+      if (edge.kind == 0 && a.layer == layer && std::min(a.x_dbu, b.x_dbu) == xl && std::max(a.x_dbu, b.x_dbu) == xh && std::min(a.y_dbu, b.y_dbu) == yl
+          && std::max(a.y_dbu, b.y_dbu) == yh) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const auto local = session->getNetRoute(0);
+  validate(local);
+  check(local.num_edges == 3 && hasWire(local, 1, 500, 6100, 500, 7100) && hasWire(local, 2, 500, 7100, 1500, 7100),
+        "single-GCell tree must join its preferred-direction legs with one via");
+  const auto bus = session->getNetRoute(1);
+  validate(bus);
+  check(bus.pins[2].x_dbu == 1800 && bus.pins[2].y_dbu == 1000, "tap must align to the trunk inside the access box");
+  check(bus.num_edges == 2 && hasWire(bus, 2, 1000, 1000, 1800, 1000) && hasWire(bus, 2, 1800, 1000, 6400, 1000),
+        "the copper tap must split the trunk without a stub");
+  const auto jog = session->getNetRoute(2);
+  validate(jog);
+  check(hasWire(jog, 1, 9400, 600, 9400, 1000) && hasWire(jog, 1, 9400, 1000, 9400, 4000), "the projected tap must split the vertical trunk at its junction");
+  check(hasWire(jog, 1, 9400, 1000, 9800, 1000), "two-pitch branch should reach the vertical trunk on M2");
+  const auto usage = session->usageSnapshot();
+
+  auto disabled = cfg;
+  disabled.max_bottom_layer_wrong_way_pitches = 0;
+  auto preferred = ExactEgrSession::fromSpec(spec, disabled);
+  preferred->buildInitial();
+  const auto lifted = preferred->getNetRoute(2);
+  validate(lifted);
+  check(hasWire(lifted, 2, 9400, 1000, 9800, 1000) && preferred->usageSnapshot() == usage, "disabling jogs must lift the branch without changing demand");
+
+  // Move the tap one DBU past the pitch limit while keeping its GCell.
+  auto& net = spec.nets[2];
+  net.pins[1].x_dbu = 9801;
+  ExactEgrNetUpdate update;
+  update.net_id = net.net_id;
+  update.name = net.name;
+  update.pins = net.pins;
+  const auto stats = session->applyChanges({}, {update});
+  check(stats.same_gcell_fastpath_hits == 1 && session->usageSnapshot() == usage && session->verifyUsageZeroDrift(), "local refit changed grid demand");
+  auto fresh = ExactEgrSession::fromSpec(spec, cfg);
+  fresh->buildInitial();
+  const auto refit = session->getNetRoute(2);
+  const auto expected = fresh->getNetRoute(2);
+  validate(refit);
+  validate(expected);
+  check(hasWire(refit, 2, 9400, 1000, 9801, 1000), "over-limit branch must move to M3");
+  check(fresh->usageSnapshot() == usage && refit.num_vertices == expected.num_vertices && refit.num_edges == expected.num_edges
+            && refit.pins.size() == expected.pins.size(),
+        "refit and fresh routing disagree on demand or tree size");
+  for (int i = 0; i < refit.num_vertices; ++i) {
+    const auto& a = refit.vertices[i];
+    const auto& b = expected.vertices[i];
+    check(std::tie(a.x_dbu, a.y_dbu, a.layer) == std::tie(b.x_dbu, b.y_dbu, b.layer), "refit vertex differs from fresh routing");
+  }
+  for (int i = 0; i < refit.num_edges; ++i) {
+    const auto& a = refit.edges[i];
+    const auto& b = expected.edges[i];
+    check(std::tie(a.from, a.to, a.kind) == std::tie(b.from, b.to, b.kind), "refit edge differs from fresh routing");
+  }
+  for (size_t i = 0; i < refit.pins.size(); ++i) {
+    check(refit.pins[i].vertex_idx == expected.pins[i].vertex_idx, "refit pin attachment differs from fresh routing");
+  }
+  std::printf("[PASS] test3DPinLocalTreeAndJogFlow\n");
+}
+
+void testUtilizationSamplingFlow()
+{
+  const auto spec = makeBaseSpec(28000, 28000);
+  ExactEgrConfig cfg;
+  cfg.global_supply_scale = .5;
+  auto session = ExactEgrSession::fromSpec(spec, cfg);
+  session->buildInitial();
+  auto sample = [](const ExactEgrUtilizationSampler& sampler) { return sampler.sampleSegment(1, 2000, 6000, 22000, 6000); };
+  auto empty = [](ieda::routing::Utilization u) { return u.same == 0 && u.below == 0 && u.above == 0; };
+  check(empty(sample(session->makeUtilizationSampler())), "supply derating must leave an empty chip unoccupied");
+
+  ExactEgrNetUpdate wire;
+  wire.net_id = 0;
+  wire.name = "signal";
+  wire.min_layer = wire.max_layer = 1;
+  wire.pins = {{"driver", 2000, 6000, 0, true}, {"sink", 22000, 6000, 0}};
+  session->applyChanges({}, {wire});
+  const auto sampler = session->makeUtilizationSampler();
+  const auto occupied = sample(sampler);
+  check(occupied.same > 0 && occupied.below == 0, "committed wire must occupy the bottom active layer");
+  check(empty(sample(session->makeUtilizationSampler(0))), "excluding the only net must remove all signal demand");
+
+  // Cross the occupied row and compare the piecewise integral with the segment average.
+  double length = 0, filled = 0, integral = 0;
+  sampler.visitSegment(1, 6000, 0, 6000, 28000, [&](double um, auto u) {
+    check(um > 0, "each visited interval must have positive length");
+    length += um;
+    if (u.same > 0) {
+      filled += um;
+    }
+    integral += um * u.same;
+  });
+  check(std::abs(length - 28) < 1e-12 && filled > 0 && filled < length, "traversal must cover both empty and occupied cells");
+  const auto mean = sampler.sampleSegment(1, 6000, 0, 6000, 28000);
+  check(std::abs(integral - length * mean.same) < 1e-12, "piecewise utilization must conserve the segment integral");
+
+  session->applyChanges({0}, {});
+  try {
+    (void) sample(sampler);
+    check(false, "a sampler must expire when grid demand changes");
+  } catch (const std::logic_error&) {
+  }
+  check(empty(sample(session->makeUtilizationSampler())) && session->verifyUsageZeroDrift(), "removing the wire must restore an empty grid");
+  std::printf("[PASS] testUtilizationSamplingFlow\n");
+}
+
 }  // namespace
 
 int main()
@@ -603,6 +761,8 @@ int main()
   testDeterminismAndFullFlowStress();
   testIncrementalChecksumOverflowJournalAndSameGCellRefit();
   testMaxRoutableSignalFanoutExclusionAndPostSplitRouting();
+  test3DPinLocalTreeAndJogFlow();
+  testUtilizationSamplingFlow();
   std::printf("ALL ExactEgr C++ UNIT TESTS PASSED!\n");
   return 0;
 }
