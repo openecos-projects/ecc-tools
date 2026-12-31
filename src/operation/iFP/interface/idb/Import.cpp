@@ -207,7 +207,8 @@ void FPInterface::input(std::map<std::string, std::any>& config_map)
   if (config.io_placer_mode == IOPlacerMode::kIOPin && instances) {
     for (auto* inst : instances->get_instance_list()) {
       auto* master = inst ? inst->get_cell_master() : nullptr;
-      if (!master || (inst->has_placed() && !inst->is_unplaced()) || !(master->is_pad() || master->is_pad_filler())) {
+      if (!master || inst->is_physical() || (inst->has_placed() && !inst->is_unplaced())
+          || !(master->is_pad() || master->is_pad_filler() || isCornerMaster(*master))) {
         continue;
       }
       if (config.io_placer_mode_auto && config.io_cell_configured && !hasIOCellDefinition(config)) {
