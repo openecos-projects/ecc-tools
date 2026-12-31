@@ -138,7 +138,6 @@ void checkRandomContacts(uint32_t seed, int max_width, int max_height)
   struct Node
   {
     int net = 0;
-    bool is_terminal = false;
     ilvs::Shape rect;
   };
   struct Overlap
@@ -173,7 +172,7 @@ void checkRandomContacts(uint32_t seed, int max_width, int max_height)
     auto& routing = graph().getOrCreateNetRoutingGraph(name);
     const auto& shapes = routing.get_routing_shape_list();
     for (int i = 0; i < static_cast<int>(shapes.size()); ++i) {
-      nodes.push_back({net, i < terminal_num, shapes[i].get_shape()});
+      nodes.push_back({net, shapes[i].get_shape()});
     }
     for (int i = random(3); i > 0; --i) {
       const int last = static_cast<int>(shapes.size()) - 1;
@@ -228,7 +227,7 @@ void checkRandomContacts(uint32_t seed, int max_width, int max_height)
     }
     for (const auto& obstacle : graph().get_obstacle_shape_list()) {
       const auto rect = overlap(obstacle.shape, b.rect);
-      if (!b.is_terminal && obstacle.shape.get_layer_idx() == b.rect.get_layer_idx() && rect[0] < rect[2] && rect[1] < rect[3]) {
+      if (obstacle.shape.get_layer_idx() == b.rect.get_layer_idx() && rect[0] < rect[2] && rect[1] < rect[3]) {
         overlaps.push_back({{b.rect.get_layer_idx(), b.net, -1, obstacle.obs_instance_id}, rect});
       }
     }
@@ -317,6 +316,111 @@ int main()
   ilvs::Logger::initInst();
   ilvs::DataManager::initInst();
   const std::vector<std::pair<std::string, std::function<void()>>> tests = {
+      {"weak_driver_uses_one_common_component",
+       [] {
+         pin("bus", "U1/Y", shape(0, 0, 0, 10, 10));
+         pin("bus", "U1/Y", shape(0, 100, 0, 110, 10));
+         pin("bus", "U2/A", shape(0, 110, 0, 120, 10));
+         graph().getNetRoutingGraph("bus")->getOrCreateTerminalPorts("U1/Y").groups = {{0}, {1}};
+         checkRouting(0);
+         check(0);
+         pin("bus", "U3/A", shape(0, 10, 0, 20, 10));
+         check(0, 1);
+         wire("foreign", shape(0, 20, 2, 100, 3));
+         check(1, 1);
+         wire("bus", shape(0, 20, 4, 100, 5));
+         check(1);
+       }},
+      {"weak_sink_is_not_a_feedthrough",
+       [] {
+         pin("bus", "U1/Y", shape(0, 0, 0, 10, 10));
+         pin("bus", "U2/A", shape(0, 100, 0, 110, 10));
+         pin("bus", "U2/A", shape(0, 10, 0, 20, 10));
+         auto& ports = graph().getNetRoutingGraph("bus")->getOrCreateTerminalPorts("U2/A");
+         ports.groups = {{1}, {2}};
+         check(0);
+         ports.must_join_all_ports = true;
+         check(0, 1);
+         checkRouting(0, 1);
+         ports.must_join_all_ports = false;
+         pin("bus", "U3/A", shape(0, 110, 0, 120, 10));
+         check(0, 1);
+         const auto& opens = LVSDM.getDatabase().get_summary().rc_summary.violation_list;
+         expect(opens.front().get_terminal_name_list() == std::vector<std::string>{"U3/A"}, "wrong weak sink open");
+       }},
+      {"owner_aware_obstacle_contacts",
+       [] {
+         int id = graph().getOrCreateObsInstanceId("path/U1");
+         graph().addObstacleShape(shape(1, 0, 0, 100, 100).get_shape(), id);
+         pin("own", "path/U1/A", shape(1, 10, 10, 20, 20));
+         pin("flush", "U2/A", shape(1, 100, 0, 120, 10));
+         check(0);
+         pin("foreign", "U3/A", shape(1, 50, 50, 60, 60));
+         wire("foreign", shape(1, 70, 70, 80, 80));
+         check(1);
+         expectShortNets({{"foreign"}});
+         expect(graph().get_short_marker_list().size() == 2, "expected two obstacle sites");
+       }},
+      {"unconnected_pin_bridges_only_foreign_contacts",
+       [] {
+         const int owner = graph().getOrCreateObsInstanceId("U1");
+         const int id = graph().addUnconnectedPin(owner);
+         auto* floating = graph().getNetRoutingGraph(id);
+         floating->get_routing_shape_list() = {shape(1, 10, 10, 20, 20), shape(1, 40, 10, 50, 20)};
+         floating->get_terminal_shape_idx_map()["U1/NC"] = {0, 1};
+         floating->set_terminal_routing_shape_num(2);
+         pin("own", "U1/A", shape(1, 12, 20, 14, 30));
+         pin("first", "U2/A", shape(1, 0, 0, 10, 10));
+         wire("second", shape(1, 50, 10, 60, 20));
+         check(1);
+         expectShortNets({{"first", "second"}});
+         const auto& markers = graph().get_short_marker_list();
+         expect(markers.size() == 2, "missing edge or corner contact");
+         for (const auto& marker : markers) {
+           expect(marker.second_net_id < 0 && marker.obs_instance_id == owner, "unconnected pin leaked as a net");
+         }
+         floating->getOrCreateTerminalPorts("U1/NC").groups = {{0}, {1}};
+         check(2);
+         expectShortNets({{"first"}, {"second"}});
+       }},
+      {"dense_local_sweep_matches_physical_components",
+       [] {
+         std::mt19937 random(17);
+         for (int iteration = 0; iteration < 5; ++iteration) {
+           LVSDM.getDatabase().reset();
+           // A distant outlier leaves all other rectangles in one strip.
+           for (int i = 0; i < 1200; ++i) {
+             int x = random() % 250, y = random() % 250;
+             pin("dense", "U" + std::to_string(i) + "/A", shape(1, x, y, x + random() % 15, y + random() % 15));
+           }
+           pin("dense", "OUTLIER/A", shape(1, 100, 10000, 101, 10001));
+           checkRouting(0, 1);
+           const auto fallback = routingViolations();
+           check(0, 1);
+           expect(routingViolations() == fallback, "dense sweep and full graph disagree");
+         }
+       }},
+      {"coincident_shapes_in_one_strip",
+       [] {
+         pin("dense", "U1/Y", shape(1, 0, 0, 10, 0));
+         pin("dense", "U2/A", shape(1, 20, 0, 30, 0));
+         for (int i = 0; i < 20000; ++i) {
+           wire("dense", shape(1, 10, 0, 20, 0));
+         }
+         checkRouting(0);
+       }},
+      {"large_shorted_net_uses_local_strip_sweep",
+       [] {
+         pin("fanout", "U1/Y", shape(1, 0, -10000, 2, -9999));
+         pin("fanout", "U2/A", shape(1, 100, 9999, 101, 10000));
+         for (int y = -10000; y <= 10000; y += 4) {
+           wire("fanout", shape(1, 2, y, 100, y + 1));
+         }
+         wire("foreign", shape(1, 10, -10000, 11, 10000));
+         check(1, 1);
+         wire("fanout", shape(1, 50, -10000, 51, 10000));
+         check(1);
+       }},
       {"random_contacts_match_the_pairwise_check",
        [] {
          for (uint32_t seed = 0; seed < 4; ++seed) {
@@ -464,14 +568,14 @@ int main()
          check(1);
          expectShortNets({{"first", "second", "third", "victim"}});
        }},
-      {"mdu_three_reported_contacts",
+      {"three_disjoint_wire_to_pin_edge_contacts",
        [] {
-         pin("u_core/n319", "u_core/U819/A0", shape(0, 1212625, 1558655, 1212925, 1558745));
-         wire("u_core/n1247", shape(0, 1212900, 1558744, 1212925, 1558745));
-         pin("u_core/n1248", "u_core/U746/A0", shape(0, 1209425, 1558655, 1209725, 1558745));
-         wire("u_core/n1441", shape(0, 1209700, 1558744, 1209725, 1558745));
-         pin("u_core/n1504", "u_core/U713/Y", shape(0, 1309170, 1607405, 1309545, 1607495));
-         wire("u_core/n3223", shape(0, 1309170, 1607470, 1309175, 1607495));
+         pin("net_a0", "U1/A", shape(0, 100, 100, 400, 190));
+         wire("net_b0", shape(0, 375, 189, 400, 190));
+         pin("net_a1", "U2/A", shape(0, 600, 100, 900, 190));
+         wire("net_b1", shape(0, 875, 189, 900, 190));
+         pin("net_a2", "U3/Y", shape(0, 1100, 300, 1475, 390));
+         wire("net_b2", shape(0, 1100, 365, 1105, 390));
          check(3);
          std::set<std::vector<std::string>> pairs;
          for (auto id : graph().get_short_component_id_list()) {
@@ -479,9 +583,8 @@ int main()
            std::sort(names.begin(), names.end());
            pairs.insert(names);
          }
-         expect(
-             pairs == std::set<std::vector<std::string>>{{"u_core/n1247", "u_core/n319"}, {"u_core/n1248", "u_core/n1441"}, {"u_core/n1504", "u_core/n3223"}},
-             "wrong short net ownership");
+         expect(pairs == std::set<std::vector<std::string>>{{"net_a0", "net_b0"}, {"net_a1", "net_b1"}, {"net_a2", "net_b2"}},
+                "wrong short net ownership");
        }},
       {"same_net_wire_pin_is_connected",
        [] {

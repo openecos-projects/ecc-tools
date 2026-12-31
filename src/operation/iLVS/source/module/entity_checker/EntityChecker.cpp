@@ -81,13 +81,18 @@ EntityChecker::ECModel EntityChecker::initECModel()
   NetlistData& netlist_data = database.get_netlist_data();
   DefData& def_data = database.get_def_data();
 
+  database.reconcileSupplies();
   ECModel ec_model;
   ec_model.netlist_io_name_list = getComparedIONameList(netlist_data);
   ec_model.def_io_name_list = getComparedIONameList(def_data);
   ec_model.netlist_instance_name_list
       = LVSUTIL.getSortedUniqueList(std::vector<std::string>(netlist_data.get_instance_name_set().begin(), netlist_data.get_instance_name_set().end()));
-  ec_model.def_instance_name_list
-      = LVSUTIL.getSortedUniqueList(std::vector<std::string>(def_data.get_instance_name_set().begin(), def_data.get_instance_name_set().end()));
+  for (const auto& name : def_data.get_instance_name_set()) {
+    if (!def_data.get_physical_only_instance_name_set().contains(name) || netlist_data.get_instance_name_set().contains(name)) {
+      ec_model.def_instance_name_list.push_back(name);
+    }
+  }
+  std::sort(ec_model.def_instance_name_list.begin(), ec_model.def_instance_name_list.end());
   ec_model.netlist_net_name_list = LVSUTIL.getSortedKeyNameList(netlist_data.get_net_map());
   ec_model.def_net_name_list = LVSUTIL.getSortedKeyNameList(def_data.get_net_map());
   return ec_model;

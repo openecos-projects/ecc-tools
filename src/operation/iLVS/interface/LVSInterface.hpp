@@ -25,6 +25,7 @@
 
 namespace idb {
 class IdbBusBitChars;
+class IdbCellMaster;
 class IdbDesign;
 class IdbInstance;
 class IdbLayer;
@@ -33,6 +34,7 @@ class IdbPin;
 class IdbPins;
 class IdbRect;
 class IdbSpecialNet;
+class IdbTerm;
 class IdbRegularWireSegment;
 class IdbVia;
 }  // namespace idb
@@ -66,9 +68,23 @@ class LVSInterface
   DefData wrapDefData(idb::IdbDesign* idb_design, const idb::IdbBusBitChars* bus_bit_chars = nullptr);
 
  private:
+  struct DesignNameNormalizer;
   struct WrapConnectivityCache
   {
-    explicit WrapConnectivityCache(idb::IdbDesign* design);
+    WrapConnectivityCache(idb::IdbDesign* design, const DesignNameNormalizer& names);
+    const DesignNameNormalizer& names;
+    // Non-routing layers can share the same local layer ID.
+    mutable std::unordered_map<idb::IdbLayer*, int32_t> opening_layer_ids;
+    int32_t openingLayerId(idb::IdbLayer* layer) const;
+    mutable std::unordered_map<idb::IdbCellMaster*, bool> physical_only_masters;
+    idb::IdbSpecialNet* getSpecialNet(idb::IdbPin* pin) const;
+    bool isPhysicalOnlyInstance(idb::IdbInstance* instance) const;
+    bool isInternalSupplyPadFeedthrough(idb::IdbPin* pin, bool is_pg_net, const std::string& net_name) const;
+    std::string getTerminalName(idb::IdbPin* pin) const;
+    std::string getNormalizedDesignName(const std::string& design_name) const;
+    const std::string& getNormalizedInstanceName(const std::string& instance_name) const;
+    std::string getNormalizedIOPinName(const std::string& io_pin_name) const;
+    std::string getNormalizedNetName(const std::string& net_name) const;
 
     std::unordered_map<idb::IdbNet*, ConnectType> regular_net_connect_types;
     std::unordered_map<idb::IdbSpecialNet*, std::vector<idb::IdbPin*>> wildcard_pins_by_special_net;
@@ -78,42 +94,32 @@ class LVSInterface
   Database wrapDatabase();
   void wrapDie(idb::IdbDesign* idb_design, DefData& def_data);
   void wrapDesignData(idb::IdbDesign* idb_design, DesignData& design_data, const WrapConnectivityCache& cache);
-  void wrapInstanceList(idb::IdbDesign* idb_design, DesignData& design_data);
-  void wrapInstance(idb::IdbInstance* idb_instance, DesignData& design_data);
-  void wrapIOPinList(idb::IdbDesign* idb_design, DesignData& design_data);
-  std::string wrapDesignTerminal(idb::IdbPin* idb_pin);
+  void wrapInstanceList(idb::IdbDesign* idb_design, DesignData& design_data, const WrapConnectivityCache& cache);
+  void wrapInstance(idb::IdbInstance* idb_instance, DesignData& design_data, const WrapConnectivityCache& cache);
+  void wrapIOPinList(idb::IdbDesign* idb_design, DesignData& design_data, const WrapConnectivityCache& cache);
   void wrapNetList(idb::IdbDesign* idb_design, DesignData& design_data, const WrapConnectivityCache& cache);
-  void wrapNetPinList(idb::IdbPins* idb_pin_list, Net& net);
+  void wrapNetPinList(idb::IdbPins* idb_pin_list, Net& net, DesignData& design_data, const WrapConnectivityCache& cache);
   bool isVerilogConstantSupplyNet(idb::IdbNet* idb_net);
   void wrapPowerGroundTerminal(idb::IdbDesign* idb_design, DesignData& design_data, const WrapConnectivityCache& cache);
   void wrapPowerGroundPin(idb::IdbPin* idb_pin, DesignData& design_data, const std::string& net_name, ConnectType connect_type,
-                          std::unordered_set<idb::IdbPin*>& idb_pin_set);
+                          std::unordered_set<idb::IdbPin*>& idb_pin_set, const WrapConnectivityCache& cache);
   void wrapDefRoutingData(idb::IdbDesign* idb_design, DefData& def_data, const WrapConnectivityCache& cache);
   void wrapNetTerminalData(idb::IdbDesign* idb_design, DefData& def_data, const WrapConnectivityCache& cache);
+  static bool isSupplyTerm(idb::IdbTerm* term);
   bool isExternalPadSignalPin(idb::IdbPin* idb_pin);
-  void wrapNetWireData(idb::IdbDesign* idb_design, DefData& def_data);
-  void wrapNetViaData(idb::IdbDesign* idb_design, DefData& def_data);
+  void wrapNetWireData(idb::IdbDesign* idb_design, DefData& def_data, const WrapConnectivityCache& cache);
+  void wrapNetViaData(idb::IdbDesign* idb_design, DefData& def_data, const WrapConnectivityCache& cache);
   void wrapRoutingDataPin(const std::string& net_name, int32_t net_id, const std::string& terminal_name, idb::IdbPin* idb_pin, bool is_power_net,
-                          bool is_ground_net, DefData& def_data);
+                          bool is_ground_net, DefData& def_data, const WrapConnectivityCache& cache);
   RoutingShape wrapRoutingDataShape(idb::IdbLayer* idb_layer, const idb::IdbRect& idb_rect);
   int32_t appendRoutingShape(NetRoutingGraph& net_routing_graph, RoutingShape routing_shape);
   void wrapRoutingDataVia(idb::IdbVia* idb_via, NetRoutingGraph& net_routing_graph, std::vector<int32_t>* shape_idx_sink = nullptr);
   void wrapSpecialNetTerminalData(idb::IdbDesign* idb_design, DefData& def_data, const WrapConnectivityCache& cache);
-  void wrapSpecialNetWireData(idb::IdbDesign* idb_design, DefData& def_data);
-  void wrapSpecialNetViaData(idb::IdbDesign* idb_design, DefData& def_data);
-  void wrapObstacleData(idb::IdbDesign* idb_design, DefData& def_data, bool has_wildcard_pins);
+  void wrapSpecialNetWireData(idb::IdbDesign* idb_design, DefData& def_data, const WrapConnectivityCache& cache);
+  void wrapSpecialNetViaData(idb::IdbDesign* idb_design, DefData& def_data, const WrapConnectivityCache& cache);
+  void wrapObstacleData(idb::IdbDesign* idb_design, DefData& def_data, const WrapConnectivityCache& cache);
   Shape wrapShape(int32_t layer_idx, idb::IdbRect idb_rect);
   idb::IdbRect getPhysicalSegmentRect(idb::IdbRegularWireSegment* idb_segment);
-  std::string getTerminalName(idb::IdbPin* idb_pin);
-  struct DesignNameNormalizer;
-
-  static LVSInterface* _lvs_interface_instance;
-  DesignNameNormalizer* _active_name_normalizer = nullptr;
-
-  std::string getNormalizedDesignName(const std::string& design_name) const;
-  std::string getNormalizedInstanceName(const std::string& instance_name) const;
-  std::string getNormalizedIOPinName(const std::string& io_pin_name) const;
-  std::string getNormalizedNetName(const std::string& net_name) const;
 
   LVSInterface() = default;
   LVSInterface(const LVSInterface& other) = delete;

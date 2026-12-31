@@ -208,23 +208,22 @@ void test_io_supply_ring_waiver(ilvs::Database& database)
 
   physical_graph.get_power_instance_pin_net_map()["U1/VDD"] = "VDD";
   physical_graph.get_power_instance_pin_net_map()["U2/VDD"] = "VDD";
-  physical_graph.get_power_instance_pin_net_map()["IO_POWER_vddio_left_0/VDDIO"] = "VDDIO";
-  physical_graph.get_power_instance_pin_net_map()["g_iocell_x/VDDIO"] = "VDDIO";
+  physical_graph.get_power_instance_pin_net_map()["IO1/VDDIO"] = "VDDIO";
+  physical_graph.get_power_instance_pin_net_map()["IO2/VDDIO"] = "VDDIO";
   physical_graph.get_ground_instance_pin_net_map()["U1/VSS"] = "VSS";
   physical_graph.get_ground_instance_pin_net_map()["U2/VSS"] = "VSS";
-  physical_graph.get_ground_instance_pin_net_map()["IO_POWER_vssio_left_0/VSSIO"] = "VSSIO";
-  physical_graph.get_ground_instance_pin_net_map()["IO_POWER_vssio_right_0/VSSIO"] = "VSSIO";
-  physical_graph.get_io_supply_terminal_set()
-      = {"IO_POWER_vddio_left_0/VDDIO", "g_iocell_x/VDDIO", "IO_POWER_vssio_left_0/VSSIO", "IO_POWER_vssio_right_0/VSSIO"};
+  physical_graph.get_ground_instance_pin_net_map()["IO1/VSSIO"] = "VSSIO";
+  physical_graph.get_ground_instance_pin_net_map()["IO2/VSSIO"] = "VSSIO";
+  physical_graph.get_io_supply_terminal_set() = {"IO1/VDDIO", "IO2/VDDIO", "IO1/VSSIO", "IO2/VSSIO"};
 
   physical_graph.get_terminal_component_map()["U1/VDD"] = 100;
   physical_graph.get_terminal_component_map()["U2/VDD"] = 101;
-  physical_graph.get_terminal_component_map()["IO_POWER_vddio_left_0/VDDIO"] = 400;
-  physical_graph.get_terminal_component_map()["g_iocell_x/VDDIO"] = 400;
+  physical_graph.get_terminal_component_map()["IO1/VDDIO"] = 400;
+  physical_graph.get_terminal_component_map()["IO2/VDDIO"] = 400;
   physical_graph.get_terminal_component_map()["U1/VSS"] = 200;
   physical_graph.get_terminal_component_map()["U2/VSS"] = 201;
-  physical_graph.get_terminal_component_map()["IO_POWER_vssio_left_0/VSSIO"] = 500;
-  physical_graph.get_terminal_component_map()["IO_POWER_vssio_right_0/VSSIO"] = 501;
+  physical_graph.get_terminal_component_map()["IO1/VSSIO"] = 500;
+  physical_graph.get_terminal_component_map()["IO2/VSSIO"] = 501;
 
   buildPGComponentFixture(physical_graph);
   database.set_def_data(std::move(def_data));
@@ -360,6 +359,129 @@ int test_pg_connectivity()
   ilvs::PDNChecker::initInst();
   ilvs::LVSReporter::initInst();
   const std::vector<std::pair<std::string, std::function<void()>>> tests = {
+      {"single_layer_strap_and_disconnected_island",
+       [] {
+         graph().get_power_net_name_set().insert("AVDD");
+         terminal("AVDD", "U1/P", makeRoutingShape(1, 10, 10, 20, 20));
+         terminal("AVDD", "U2/P", makeRoutingShape(1, 60, 10, 70, 20));
+         terminal("AVDD", "U3/P", makeRoutingShape(1, 490, 490, 510, 510));
+         wire("AVDD", makeRoutingShape(1, 20, 10, 60, 20));
+         check(1, 0, 0);
+         expectOpenGroups({{"AVDD", {"U3/P"}}});
+         wire("AVDD", makeRoutingShape(1, 70, 20, 490, 490));
+         check(0, 0, 0);
+       }},
+      {"single_layer_area_then_distance",
+       [] {
+         terminal("VSS", "A/G", makeRoutingShape(2, 10, 10, 20, 20));
+         terminal("VSS", "B/G", makeRoutingShape(2, 500, 500, 510, 510));
+         wire("VSS", makeRoutingShape(2, 20, 10, 70, 20));
+         wire("VSS", makeRoutingShape(2, 510, 500, 530, 510));
+         check(0, 1, 0);
+         expectOpenGroups({{"VSS", {"B/G"}}});
+         wire("VSS", makeRoutingShape(2, 530, 500, 560, 510));
+         check(0, 1, 0);
+         expectOpenGroups({{"VSS", {"A/G"}}});
+       }},
+      {"explicit_supply_ports_select_one_reference",
+       [] {
+         terminal("VDD", "U1/P", makeRoutingShape(9, 10, 10, 20, 20));
+         terminal("VDD", "U2/P", makeRoutingShape(9, 20, 10, 30, 20));
+         terminal("VDD", "U3/P", makeRoutingShape(9, 490, 490, 510, 510));
+         auto& routing = *graph().getNetRoutingGraph("VDD");
+         routing.get_terminal_shape_idx_map()["PIN/POWER"] = {wire("VDD", makeRoutingShape(9, 0, 10, 10, 20))};
+         supplies();
+         check(1, 0, 0);
+         expectOpenGroups({{"VDD", {"U3/P"}}});
+         routing.get_terminal_shape_idx_map()["PIN/OTHER"] = {wire("VDD", makeRoutingShape(9, 510, 490, 515, 500))};
+         check(1, 0, 0);
+         expectOpenGroups({{"VDD", {"U3/P"}}});
+       }},
+      {"multi_port_supply_source_requires_external_join",
+       [] {
+         terminal("VDD", "LOAD/P", makeRoutingShape(1, 0, 0, 10, 10));
+         auto& routing = *graph().getNetRoutingGraph("VDD");
+         int first = wire("VDD", makeRoutingShape(1, 10, 0, 20, 10));
+         int second = wire("VDD", makeRoutingShape(1, 100, 0, 110, 10));
+         routing.get_terminal_shape_idx_map()["PIN/P"] = {first, second};
+         routing.getOrCreateTerminalPorts("PIN/P") = {{{first}, {second}}, true};
+         routing.set_terminal_routing_shape_num(3);
+         check(0, 0, 0);
+         expectOpenGroups({{"VDD", {"PIN/P"}}});
+         expectReport("Power VDD", 0, 0, 1, 1);
+         const auto& open = LVSDM.getDatabase().get_summary().pc_summary.violation_list.front();
+         const auto& ids = *graph().getNetRoutingShapeComponentIdList(graph().getNetId("VDD"));
+         expect(open.get_component_id_list() == std::vector<int32_t>{ids[second]}, "wrong detached supply port");
+         wire("VDD", makeRoutingShape(1, 20, 0, 100, 10));
+         check(0, 0, 0);
+         expectOpenGroups({});
+       }},
+      {"split_ground_source_does_not_inflate_instance_opens",
+       [] {
+         int first = wire("VSS", makeRoutingShape(1, 0, 0, 10, 10));
+         int second = wire("VSS", makeRoutingShape(1, 100, 0, 110, 10));
+         auto& routing = *graph().getNetRoutingGraph("VSS");
+         routing.get_terminal_shape_idx_map()["PIN/G"] = {first, second};
+         routing.getOrCreateTerminalPorts("PIN/G") = {{{first}, {second}}, true};
+         routing.set_terminal_routing_shape_num(2);
+         check(0, 0, 0);
+         expectOpenGroups({{"VSS", {"PIN/G"}}});
+         expectReport("Power VSS", 0, 0, 0, 0);
+         terminal("VSS", "LOAD/G", makeRoutingShape(1, 40, 0, 50, 10));
+         check(0, 1, 0);
+         expectOpenGroups({{"VSS", {"PIN/G"}}, {"VSS", {"LOAD/G"}}});
+         expectReport("Power VSS", 1, 0, 0, 1);
+       }},
+      {"dominant_mesh_beats_isolated_high_via",
+       [] {
+         terminal("VDD", "MACRO_A/P", makeRoutingShape(9, 490, 490, 510, 510));
+         for (int i = 0; i < 8; ++i) {
+           terminal("VDD", "U" + std::to_string(i) + "/P", makeRoutingShape(1, i * 10, 0, i * 10 + 10, 10));
+         }
+         via("VDD", 1, 2, 0, 0, 10, 10);
+         supplies();
+         check(1, 0, 0);
+         expectOpenGroups({{"VDD", {"MACRO_A/P"}}});
+       }},
+      {"pin_only_ring_without_core_reference",
+       [] {
+         terminal("VDD", "IO1/P", makeRoutingShape(1, 0, 0, 10, 10), true);
+         terminal("VDD", "IO2/P", makeRoutingShape(1, 10, 0, 20, 10), true);
+         check(0, 0, 0);
+         terminal("VDD", "IO3/P", makeRoutingShape(1, 30, 0, 40, 10), true);
+         check(3, 0, 0);
+       }},
+      {"weak_pg_port_cannot_power_an_island",
+       [] {
+         terminal("VDD", "MACRO_A/P", makeRoutingShape(9, 10, 10, 20, 20));
+         terminal("VDD", "MACRO_A/P", makeRoutingShape(9, 490, 490, 510, 510));
+         terminal("VDD", "LOAD/P", makeRoutingShape(9, 20, 10, 30, 20));
+         auto& ports = graph().getNetRoutingGraph("VDD")->getOrCreateTerminalPorts("MACRO_A/P");
+         ports.groups = {{0}, {1}};
+         supplies();
+         check(1, 0, 0);
+         expectOpenGroups({{"VDD", {"LOAD/P"}}});
+         ports.must_join_all_ports = true;
+         check(2, 0, 0);
+         wire("VDD", makeRoutingShape(9, 30, 20, 490, 490));
+         check(0, 0, 0);
+       }},
+      {"repeated_markers_on_two_signals",
+       [] {
+         auto& nets = LVSDM.getDatabase().get_def_data().get_net_map();
+         for (auto* name : {"a", "b", "clean", "also_clean"}) {
+           nets[name] = makeNet({});
+         }
+         wire("a", makeRoutingShape(1, 0, 0, 500, 2));
+         for (int x = 0; x < 500; x += 10) {
+           wire("b", makeRoutingShape(1, x, 1, x + 2, 4));
+         }
+         check(0, 0, 1);
+         expectReport("Routing", 0, 50, 2, 4);
+         nets["b"] = makeNet({"U1/Y", "U2/A"});
+         check(0, 0, 1);
+         expectReport("Routing", 1, 50, 2, 4);
+       }},
       {"power_domains_select_their_own_supply_layers",
        [] {
          graph().get_power_net_name_set().insert({"VDD1", "VDD2"});
@@ -536,7 +658,7 @@ int test_pg_connectivity()
          supplies();
          wire("VSS", makeRoutingShape(9, 105, 499, 530, 501));
          check(1, 0, 1);
-         expectReport("Power VDD", 1, 2, 0, 3);
+         expectReport("Power VDD", 1, 2, 1, 3);
          expectReport("Power VSS", 0, 2, 0, 1);
          auto report = nlohmann::json::parse(getFileContent(std::filesystem::current_path() / "test_lvs_flow_output" / "pg_connectivity" / "ilvs.json"));
          auto open = std::find_if(report.at("violations").begin(), report.at("violations").end(),
@@ -644,9 +766,9 @@ int test_pg_connectivity()
          graph().addObstacleShape(makeShape(1, 300, 112, 320, 130), flush_obs_id);
          wire("sig_obs", makeRoutingShape(1, 305, 108, 315, 112));
 
-         check(0, 0, 2);
+         check(0, 0, 3);
          expectReport("Routing", 0, 3, 2, 5);
-         expectReport("Power VDD", 0, 4, 0, 4);
+         expectReport("Power VDD", 0, 4, 3, 4);
          expectReport("Power VSS", 0, 0, 1, 1);
 
          auto report = nlohmann::json::parse(getFileContent(std::filesystem::current_path() / "test_lvs_flow_output" / "pg_connectivity" / "ilvs.json"));

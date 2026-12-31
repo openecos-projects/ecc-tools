@@ -54,6 +54,8 @@ class PDNChecker
   PCModel initPCModel();
   void buildSupplyPoint(PCModel& pc_model);
   std::vector<SupplyPoint> getSupplyPointList();
+  int32_t selectStrapComponent(const std::vector<RoutingShape>& shapes, const std::vector<int32_t>& ids, const std::set<int32_t>& sources,
+                               const std::unordered_map<int32_t, int64_t>& terms, int32_t center_x, int32_t center_y);
   int32_t getCenterSupplyComponent(const NetRoutingGraph& routing_graph, const std::vector<int32_t>& component_ids, int32_t center_x, int32_t center_y);
   int32_t getTopRoutingShapeIdx(const NetRoutingGraph& routing_graph, const std::pair<int32_t, int32_t>& via_shape_idx_pair, int32_t top_layer_order,
                                 int32_t second_top_layer_order);

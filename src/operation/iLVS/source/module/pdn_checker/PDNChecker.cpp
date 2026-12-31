@@ -32,6 +32,38 @@
 
 namespace ilvs {
 
+namespace {
+
+// The primary ID keeps the single-port path and directly supplied component
+// maps inexpensive. Only multi-port terminals need the per-shape index.
+template <class Visit>
+void visitPGComponents(const PhysicalGraph& graph, int32_t net_id, const std::string& terminal, const Visit& visit)
+{
+  const auto* routing = graph.getNetRoutingGraph(net_id);
+  const auto* ports = routing ? routing->findTerminalPorts(terminal) : nullptr;
+  if (!ports) {
+    const auto& ids = graph.get_pg_terminal_component_map();
+    auto it = ids.find(terminal);
+    visit(it == ids.end() ? -1 : it->second);
+    return;
+  }
+  const auto* ids = graph.getPGNetRoutingShapeComponentIdList(net_id);
+  std::set<int32_t> components;
+  for (const auto& group : ports->groups) {
+    const int32_t idx = ids ? NetRoutingGraph::getFirstValidShapeIdx(group, ids->size()) : -1;
+    components.insert(idx < 0 ? -1 : (*ids)[idx]);
+  }
+  if (ports->must_join_all_ports && components.size() != 1) {
+    visit(-1);
+    return;
+  }
+  for (int32_t component : components) {
+    visit(component);
+  }
+}
+
+}  // namespace
+
 struct PDNChecker::SupplyPoint
 {
   // Component within the supply net, independent of global shorts.
@@ -104,14 +136,21 @@ std::vector<PDNChecker::SupplyPoint> PDNChecker::getSupplyPointList()
   std::vector<SupplyPoint> supply_point_list;
   const DefData& def_data = LVSDM.getDatabase().get_def_data();
   const Die& die = def_data.get_die();
-  if (die.get_real_ll_x() >= die.get_real_ur_x() || die.get_real_ll_y() >= die.get_real_ur_y()) {
-    return supply_point_list;
-  }
   int32_t center_x = static_cast<int32_t>((static_cast<int64_t>(die.get_real_ll_x()) + die.get_real_ur_x()) / 2);
   int32_t center_y = static_cast<int32_t>((static_cast<int64_t>(die.get_real_ll_y()) + die.get_real_ur_y()) / 2);
   const PhysicalGraph& physical_graph = def_data.get_physical_graph();
   for (ConnectType connect_type : {ConnectType::kPower, ConnectType::kGround}) {
     const auto& net_names = connect_type == ConnectType::kPower ? physical_graph.get_power_net_name_set() : physical_graph.get_ground_net_name_set();
+    const auto& pins = connect_type == ConnectType::kPower ? physical_graph.get_power_instance_pin_net_map() : physical_graph.get_ground_instance_pin_net_map();
+    std::unordered_map<int32_t, std::unordered_map<int32_t, int64_t>> counts;
+    for (const auto& [terminal, name] : pins) {
+      const int32_t id = physical_graph.getNetId(name);
+      visitPGComponents(physical_graph, id, terminal, [&](int32_t component) {
+        if (component >= 0) {
+          ++counts[id][component];
+        }
+      });
+    }
     for (const auto& net_name : net_names) {
       const int32_t net_id = physical_graph.getNetId(net_name);
       const auto* routing_graph = physical_graph.getNetRoutingGraph(net_id);
@@ -119,13 +158,89 @@ std::vector<PDNChecker::SupplyPoint> PDNChecker::getSupplyPointList()
       if (routing_graph == nullptr || component_ids == nullptr) {
         continue;
       }
-      const int32_t component_id = getCenterSupplyComponent(*routing_graph, *component_ids, center_x, center_y);
+      auto& terms = counts[net_id];
+      std::set<int32_t> explicit_sources;
+      for (const auto& [terminal, indices] : routing_graph->get_terminal_shape_idx_map()) {
+        if (Utility::isIOName(terminal)) {
+          for (int32_t idx : indices) {
+            if (idx >= 0 && static_cast<size_t>(idx) < component_ids->size() && (*component_ids)[idx] >= 0) {
+              explicit_sources.insert((*component_ids)[idx]);
+            }
+          }
+        }
+      }
+
+      int32_t component_id = -1;
+      if (explicit_sources.size() == 1) {
+        component_id = *explicit_sources.begin();
+      } else if (explicit_sources.empty()) {
+        component_id = getCenterSupplyComponent(*routing_graph, *component_ids, center_x, center_y);
+      }
+      if (component_id >= 0 && explicit_sources.empty()) {
+        // A tall internal via must not displace a heavily populated mesh.
+        const auto via_count = terms[component_id];
+        for (const auto& [id, count] : terms) {
+          if (count >= 8 && count > 4 * via_count && std::pair{count, -id} > std::pair{terms.at(component_id), -component_id}) {
+            component_id = id;
+          }
+        }
+      } else if (component_id < 0) {
+        const auto& shapes = routing_graph->get_routing_shape_list();
+        // Abutting pin metal alone does not constitute a supply strap.
+        // Complete pin-only IO rings are checked separately.
+        if (explicit_sources.empty() && shapes.size() <= static_cast<size_t>(routing_graph->get_terminal_routing_shape_num())) {
+          continue;
+        }
+        component_id = selectStrapComponent(shapes, *component_ids, explicit_sources, terms, center_x, center_y);
+      }
       if (component_id >= 0) {
         supply_point_list.push_back({component_id, net_id, connect_type});
       }
     }
   }
   return supply_point_list;
+}
+
+int32_t PDNChecker::selectStrapComponent(const std::vector<RoutingShape>& shapes, const std::vector<int32_t>& ids, const std::set<int32_t>& sources,
+                                         const std::unordered_map<int32_t, int64_t>& terms, int32_t center_x, int32_t center_y)
+{
+  struct Candidate
+  {
+    long double top_area = 0;
+    int64_t distance = INT64_MAX;
+  };
+  const size_t size = std::min(shapes.size(), ids.size());
+  auto eligible = [&](size_t idx) { return ids[idx] >= 0 && (sources.empty() || sources.contains(ids[idx])); };
+  int32_t top_order = INT32_MIN;
+  for (size_t idx = 0; idx < size; ++idx) {
+    if (eligible(idx)) {
+      top_order = std::max(top_order, shapes[idx].get_layer_order());
+    }
+  }
+  std::unordered_map<int32_t, Candidate> candidates;
+  for (size_t idx = 0; idx < size; ++idx) {
+    if (!eligible(idx)) {
+      continue;
+    }
+    auto& candidate = candidates[ids[idx]];
+    const auto& rect = shapes[idx].get_shape();
+    if (shapes[idx].get_layer_order() == top_order) {
+      candidate.top_area += (static_cast<long double>(rect.get_ur_x()) - rect.get_ll_x()) * (static_cast<long double>(rect.get_ur_y()) - rect.get_ll_y());
+    }
+    candidate.distance = std::min(candidate.distance, getShapeCenterDistance(rect, center_x, center_y));
+  }
+  int32_t best = -1;
+  auto score = [&](int32_t id) {
+    const auto& candidate = candidates.at(id);
+    const auto it = terms.find(id);
+    return std::tuple{it == terms.end() ? 0 : it->second, candidate.top_area, -candidate.distance, -id};
+  };
+  for (const auto& [id, candidate] : candidates) {
+    if (best < 0 || score(id) > score(best)) {
+      best = id;
+    }
+  }
+  return best;
 }
 
 int32_t PDNChecker::getCenterSupplyComponent(const NetRoutingGraph& routing_graph, const std::vector<int32_t>& component_ids, int32_t center_x,
@@ -203,9 +318,6 @@ void PDNChecker::checkSupplyConnectivity(PCModel& pc_model, const ConnectType co
   PhysicalGraph& physical_graph = LVSDM.getDatabase().get_def_data().get_physical_graph();
   std::unordered_map<std::string, std::string>& instance_pin_net_map
       = connect_type == ConnectType::kPower ? physical_graph.get_power_instance_pin_net_map() : physical_graph.get_ground_instance_pin_net_map();
-  if (instance_pin_net_map.empty()) {
-    return;
-  }
 
   std::unordered_map<int32_t, std::set<int32_t>> net_supply_component_map;
   for (const SupplyPoint& supply_point : supply_point_list) {
@@ -214,52 +326,71 @@ void PDNChecker::checkSupplyConnectivity(PCModel& pc_model, const ConnectType co
     }
   }
 
-  std::unordered_map<std::string, std::vector<std::string>> net_terminal_map;
-  net_terminal_map.reserve(instance_pin_net_map.size());
-  for (const auto& [terminal_name, net_name] : instance_pin_net_map) {
-    net_terminal_map[net_name].push_back(terminal_name);
-  }
-  std::unordered_set<std::string> waived_io_nets;
-  const auto& terminal_component_map = physical_graph.get_pg_terminal_component_map();
-  const auto& io_supply_terminals = physical_graph.get_io_supply_terminal_set();
-  for (const auto& [net_name, terminal_name_list] : net_terminal_map) {
-    // Independent IO rails need a complete ring, not a connection to the core
-    // supply reference. Classify every terminal from LEF, never from its name.
-    if (net_supply_component_map.empty() || net_supply_component_map.contains(physical_graph.getNetId(net_name))
-        || !std::all_of(terminal_name_list.begin(), terminal_name_list.end(),
-                        [&](const std::string& terminal) { return io_supply_terminals.contains(terminal); })) {
+  // A pin-only IO rail is complete when all terminals can use one
+  // common component, even when no other rail has a supply reference.
+  struct Ring
+  {
+    size_t terminal_count = 0;
+    bool io_only = true;
+    std::unordered_map<int32_t, size_t> reachable;
+  };
+  std::unordered_map<std::string, Ring> rings;
+  for (const auto& [terminal, name] : instance_pin_net_map) {
+    const int32_t id = physical_graph.getNetId(name);
+    if (net_supply_component_map.contains(id)) {
       continue;
     }
-    std::set<int32_t> component_id_set;
-    bool complete = true;
-    for (const std::string& terminal_name : terminal_name_list) {
-      auto component_iter = terminal_component_map.find(terminal_name);
-      if (component_iter == terminal_component_map.end() || component_iter->second < 0) {
-        complete = false;
-        break;
-      }
-      component_id_set.insert(component_iter->second);
+    auto& ring = rings[name];
+    ++ring.terminal_count;
+    ring.io_only &= physical_graph.get_io_supply_terminal_set().contains(terminal);
+    if (ring.io_only) {
+      visitPGComponents(physical_graph, id, terminal, [&](int32_t component) {
+        if (component >= 0) {
+          ++ring.reachable[component];
+        }
+      });
     }
-    if (complete && component_id_set.size() == 1) {
-      waived_io_nets.insert(net_name);
+  }
+  std::unordered_set<std::string> waived_io_nets;
+  for (const auto& [name, ring] : rings) {
+    if (ring.io_only && std::any_of(ring.reachable.begin(), ring.reachable.end(), [&](const auto& entry) { return entry.second == ring.terminal_count; })) {
+      waived_io_nets.insert(name);
     }
   }
 
   std::map<std::pair<std::string, int32_t>, std::vector<std::string>> disconnected_terminal_map;
-  for (auto& [terminal_name, net_name] : instance_pin_net_map) {
-    if (waived_io_nets.find(net_name) != waived_io_nets.end()) {
-      continue;
+  auto check_terminal = [&](const std::string& terminal_name, const std::string& net_name) {
+    if (waived_io_nets.contains(net_name)) {
+      return;
     }
-    auto component_iter = terminal_component_map.find(terminal_name);
+    const int32_t id = physical_graph.getNetId(net_name);
+    auto supply = net_supply_component_map.find(id);
     int32_t component_id = -1;
-    if (component_iter != terminal_component_map.end()) {
-      component_id = component_iter->second;
+    bool connected = false;
+    visitPGComponents(physical_graph, id, terminal_name, [&](int32_t component) {
+      if (component_id < 0) {
+        component_id = component;
+      }
+      connected |= supply != net_supply_component_map.end() && supply->second.contains(component);
+    });
+    if (!connected) {
+      disconnected_terminal_map[{net_name, component_id}].push_back(terminal_name);
     }
-    auto supply_iter = net_supply_component_map.find(physical_graph.getNetId(net_name));
-    if (component_id >= 0 && supply_iter != net_supply_component_map.end() && LVSUTIL.exist(supply_iter->second, component_id)) {
-      continue;
+  };
+  for (const auto& [terminal, name] : instance_pin_net_map) {
+    check_terminal(terminal, name);
+  }
+  // Supply ports are sources, outside the instance-pin totals. A split
+  // multi-port source still needs an open diagnostic for its unjoined ports.
+  const auto& nets = connect_type == ConnectType::kPower ? physical_graph.get_power_net_name_set() : physical_graph.get_ground_net_name_set();
+  for (const auto& name : nets) {
+    if (const auto* routing = physical_graph.getNetRoutingGraph(name)) {
+      for (const auto& [terminal, ports] : routing->get_terminal_ports()) {
+        if (ports.must_join_all_ports && Utility::isIOName(terminal) && !instance_pin_net_map.contains(terminal)) {
+          check_terminal(terminal, name);
+        }
+      }
     }
-    disconnected_terminal_map[{net_name, component_id}].push_back(terminal_name);
   }
 
   for (auto& [key, terminal_name_list] : disconnected_terminal_map) {
@@ -268,7 +399,21 @@ void PDNChecker::checkSupplyConnectivity(PCModel& pc_model, const ConnectType co
     violation.set_violation_type(connect_type == ConnectType::kPower ? ViolationType::kPowerOpenVDD : ViolationType::kPowerOpenVSS);
     violation.set_net_name(key.first);
     int32_t net_id = physical_graph.getNetId(key.first);
+    const auto* routing = physical_graph.getNetRoutingGraph(net_id);
+    const auto* local = physical_graph.getPGNetRoutingShapeComponentIdList(net_id);
+    const auto* global = physical_graph.getNetRoutingShapeComponentIdList(net_id);
+    const auto supply = net_supply_component_map.find(net_id);
     for (const std::string& terminal_name : terminal_name_list) {
+      const auto* ports = routing ? routing->findTerminalPorts(terminal_name) : nullptr;
+      if (ports && local && global) {
+        for (const auto& group : ports->groups) {
+          const auto idx = NetRoutingGraph::getFirstValidShapeIdx(group, std::min(local->size(), global->size()));
+          if (idx >= 0 && (*global)[idx] >= 0 && (supply == net_supply_component_map.end() || !supply->second.contains((*local)[idx]))) {
+            violation.get_component_id_list().push_back((*global)[idx]);
+          }
+        }
+        continue;
+      }
       int32_t component_id = physical_graph.findTerminalComponentId(net_id, terminal_name);
       if (component_id >= 0) {
         violation.get_component_id_list().push_back(component_id);
@@ -282,18 +427,20 @@ void PDNChecker::checkSupplyConnectivity(PCModel& pc_model, const ConnectType co
 
 void PDNChecker::updateSummary(PCModel& pc_model)
 {
-  PCSummary& pc_summary = LVSDM.getDatabase().get_summary().pc_summary;
+  auto& database = LVSDM.getDatabase();
+  const auto& graph = database.get_def_data().get_physical_graph();
+  PCSummary& pc_summary = database.get_summary().pc_summary;
   pc_summary.reset();
 
-  std::vector<Violation>& violation_list = pc_model.violation_list;
-  for (Violation& violation : violation_list) {
-    if (violation.get_violation_type() == ViolationType::kPowerOpenVDD) {
-      pc_summary.open_vdd_num += violation.get_terminal_name_list().size();
-    } else if (violation.get_violation_type() == ViolationType::kPowerOpenVSS) {
-      pc_summary.open_vss_num += violation.get_terminal_name_list().size();
-    }
+  // Retain source diagnostics, but count only the instance pins used by the report.
+  for (const auto& violation : pc_model.violation_list) {
+    const bool power = violation.get_violation_type() == ViolationType::kPowerOpenVDD;
+    const auto& pins = power ? graph.get_power_instance_pin_net_map() : graph.get_ground_instance_pin_net_map();
+    const auto& terminals = violation.get_terminal_name_list();
+    auto& count = power ? pc_summary.open_vdd_num : pc_summary.open_vss_num;
+    count += std::count_if(terminals.begin(), terminals.end(), [&](const std::string& name) { return pins.contains(name); });
   }
-  pc_summary.violation_list = std::move(violation_list);
+  pc_summary.violation_list = std::move(pc_model.violation_list);
 }
 
 // private
