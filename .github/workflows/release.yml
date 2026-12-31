@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Tag to release (e.g., v0.2.0-alpha.1)'
+        description: 'Tag to release (e.g., v0.2.0-alpha.2)'
         required: true
-        default: 'v0.2.0-alpha.1'
+        default: 'v0.2.0-alpha.2'
       publish_target:
         description: 'Artifacts to publish'
         required: true
