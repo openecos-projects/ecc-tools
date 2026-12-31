@@ -18,6 +18,7 @@
 
 #include "FieldStackAdapter.hpp"
 #include "signoff/CapLibraryIO.hpp"
+#include "signoff/PatternGrid.hpp"
 #include "Corner.hpp"
 #include "CornerData.hpp"
 #include "Logger.hpp"
@@ -182,6 +183,7 @@ std::vector<CornerData> DataManager::buildCornerDataList()
   std::vector<CornerData> result;
   std::map<std::string, std::shared_ptr<const itf::Technology>> sources;
   std::map<std::string, std::shared_ptr<const signoff::CapLibrary>> libraries;
+  std::map<std::string, std::shared_ptr<const pattern::PatternGrid>> legacy_grids;
   for (Corner& corner : _config.corner_list) {
     const auto path = std::filesystem::weakly_canonical(corner.get_process_file_path()).string();
     auto& model = sources[path];
@@ -201,27 +203,36 @@ std::vector<CornerData> DataManager::buildCornerDataList()
     CornerData prototype;
     prototype.set_process_technology(model);
     const auto table_path = std::filesystem::weakly_canonical(corner.get_captab_file_path()).string();
-    auto& library = libraries[table_path];
-    if (!library) {
-      library = std::make_shared<const signoff::CapLibrary>(signoff::readCapLibraryFile(table_path));
-    }
-    // Even cache hits must match this corner's process.
-    const auto stack = field_solver::FieldStackAdapter::build(*model);
-    if (library->header.process_fingerprint != field_solver::FieldStackAdapter::processFingerprint(stack)
-        || library->header.half_node_scale != stack.geometry_scale || library->header.background_er != stack.background_er
-        || library->layers.size() != stack.routing_layers.size()) {
-      RCXLOG.error(Loc::current(), "Signoff captab process fingerprint mismatch for ", table_path, " and ", path);
-    }
-    for (std::size_t i = 0; i < library->layers.size(); ++i) {
-      const auto& layer = library->layers[i];
-      const auto& expected = stack.routing_layers[i];
-      if (layer.name != expected.process_name || layer.z0_um != expected.z0 || layer.z1_um != expected.z1
-          || layer.wmin_um != expected.wmin || layer.smin_um != expected.smin || layer.side_tangent != expected.side_tangent
-          || layer.nominal_width_um != expected.nominal_width) {
-        RCXLOG.error(Loc::current(), "Signoff captab layer mismatch for ", expected.process_name, " in ", table_path);
+    if (legacy_grids.contains(table_path) || (!libraries.contains(table_path) && pattern::isLegacyPatternGridFile(table_path))) {
+      auto& legacy_grid = legacy_grids[table_path];
+      if (!legacy_grid) {
+        legacy_grid = std::make_shared<const pattern::PatternGrid>(table_path);
+        RCXLOG.warn(Loc::current(), "Using legacy text PatternGrid compatibility mode for ", table_path);
       }
+      prototype.set_legacy_pattern_grid(legacy_grid);
+    } else {
+      auto& library = libraries[table_path];
+      if (!library) {
+        library = std::make_shared<const signoff::CapLibrary>(signoff::readCapLibraryFile(table_path));
+      }
+      // Even cache hits must match this corner's process.
+      const auto stack = field_solver::FieldStackAdapter::build(*model);
+      if (library->header.process_fingerprint != field_solver::FieldStackAdapter::processFingerprint(stack)
+          || library->header.half_node_scale != stack.geometry_scale || library->header.background_er != stack.background_er
+          || library->layers.size() != stack.routing_layers.size()) {
+        RCXLOG.error(Loc::current(), "Signoff captab process fingerprint mismatch for ", table_path, " and ", path);
+      }
+      for (std::size_t i = 0; i < library->layers.size(); ++i) {
+        const auto& layer = library->layers[i];
+        const auto& expected = stack.routing_layers[i];
+        if (layer.name != expected.process_name || layer.z0_um != expected.z0 || layer.z1_um != expected.z1
+            || layer.wmin_um != expected.wmin || layer.smin_um != expected.smin || layer.side_tangent != expected.side_tangent
+            || layer.nominal_width_um != expected.nominal_width) {
+          RCXLOG.error(Loc::current(), "Signoff captab layer mismatch for ", expected.process_name, " in ", table_path);
+        }
+      }
+      prototype.set_cap_library(library);
     }
-    prototype.set_cap_library(library);
     for (double temperature : corner.get_tmpr_list()) {
       auto data = prototype;
       data.set_corner_name(getTmprCornerName(corner.get_corner_name(), temperature));

@@ -38,6 +38,8 @@
 #include "PatchCoverage.hpp"
 #include "RCXInterface.hpp"
 #include "ReciprocalCap.hpp"
+#include "SpefParser.hh"
+#include "json.hpp"
 #include "signoff/CapLibraryIO.hpp"
 #include "Utility.hpp"
 #include "support/SignoffFixture.hpp"
@@ -162,23 +164,18 @@ void testProcessEdgeUnclampedMonotonicity()
   assert(mc_cbest < mc_typ && mc_typ < mc_cworst);
 }
 
-void testSignoffEndToEnd()
+void setParallelWires(int layer_count = 1)
 {
   struct ParallelWires final : ircx::RCXDesignSource
   {
+    int layer_count = 1;
     void wrapDatabase(ircx::Database& db) override
     {
       db.get_layer_table().register_design_layer(0, "SUBSTRATE");
-      db.get_layer_table().register_design_layer(1, "M1");
       auto& layout = db.get_layout_data();
       layout.set_design_name("interface_test");
       layout.set_dbu_per_micron(1000);
       layout.set_die_shape(GTLRectInt(0, 0, 4000, 4000));
-      auto& layer = layout.get_routing_layer_map()[1];
-      layer.set_layer_idx(1);
-      layer.set_layer_name("M1");
-      layer.set_layer_width(200);
-      layer.set_is_prefer_horizontal(true);
       TrackInfo tracks;
       tracks.set_x_origin(0);
       tracks.set_y_origin(0);
@@ -186,7 +183,16 @@ void testSignoffEndToEnd()
       tracks.set_y_step(200);
       tracks.set_x_count(21);
       tracks.set_y_count(21);
-      layer.set_track_info(tracks);
+      for (int lid = 1; lid <= layer_count; ++lid) {
+        const auto name = "M" + std::to_string(lid);
+        db.get_layer_table().register_design_layer(lid, name);
+        auto& layer = layout.get_routing_layer_map()[lid];
+        layer.set_layer_idx(lid);
+        layer.set_layer_name(name);
+        layer.set_layer_width(200);
+        layer.set_is_prefer_horizontal(lid == 1);
+        layer.set_track_info(tracks);
+      }
 
       // Two 200 nm wires with a 200 nm gap.
       for (int32_t index : {0, 1}) {
@@ -204,7 +210,26 @@ void testSignoffEndToEnd()
       }
     }
   };
-  RCXI.setDesignSource(std::make_shared<ParallelWires>());
+  auto source = std::make_shared<ParallelWires>();
+  source->layer_count = layer_count;
+  RCXI.setDesignSource(source);
+}
+
+void expectRejection(const auto& operation, const std::string& diagnostic)
+{
+  std::string caught;
+  try {
+    operation();
+  } catch (const std::exception& error) {
+    caught = error.what();
+  }
+  RCXI.abortRCX();
+  test::require(caught.find(diagnostic) != std::string::npos, "expected " + diagnostic + ", got: " + caught);
+}
+
+void testSignoffEndToEnd()
+{
+  setParallelWires();
   const test::TemporaryDirectory temp("ircx-signoff");
   const auto& fdir = temp.path();
   std::ofstream(fdir / "mapping.map") << "conducting_layers\nM1 metal1\nvia_layers\nmarker_layers\nremove_layers\nPO\nCT\n";
@@ -226,19 +251,10 @@ void testSignoffEndToEnd()
       {"-threads", std::string("8")},
   });
   const auto cfg_signoff = fdir / "unified_signoff.json";
-  std::ofstream(cfg_signoff) << "{\n"
-                                "  \"thread_num\": 2,\n"
-                                "  \"output\": \"out_signoff\",\n"
-                                "  \"mapping_file\": \"mapping.map\",\n"
-                                "  \"corners\": [{\n"
-                                "    \"name\": \"TYP\",\n"
-                                "    \"temperature\": [25.0],\n"
-                                "    \"process_file\": \"signoff_1m.itf\",\n"
-                                "    \"captab_file\": \""
-                             << signoff_path.string()
-                             << "\"\n"
-                                "  }]\n"
-                                "}\n";
+  nlohmann::json config = {{"thread_num", 2}, {"output", "out_signoff"}, {"mapping_file", "mapping.map"}};
+  config["corners"] = {{{"name", "TYP"}, {"temperature", {25.0}}, {"process_file", "signoff_1m.itf"},
+                        {"captab_file", signoff_path.string()}}};
+  std::ofstream(cfg_signoff) << config;
 
   RCXI.initRCX({{"-config", cfg_signoff.string()}});
   const auto& corners = RCXDM.getDatabase().get_corner_data_list();
@@ -256,16 +272,8 @@ void testSignoffEndToEnd()
   assert(spef_text.find("nan") == std::string::npos && spef_text.find("inf") == std::string::npos);
 
   // Expect both ground and explicit lateral coupling between n0 and n1.
-  auto& rc_data = RCXDM.getDatabase().get_rc_data();
-  assert(!rc_data.get_merged_coupling_capacitance_map().empty());
-  bool found_pos_cpl = false;
-  for (const auto& [k, vals] : rc_data.get_merged_coupling_capacitance_map()) {
-    (void) k;
-    for (double c : vals) {
-      if (c > 1e-4) found_pos_cpl = true;
-    }
-  }
-  assert(found_pos_cpl);
+  const auto& pairs = RCXDM.getDatabase().get_rc_data().get_merged_coupling_capacitance_map();
+  assert(pairs.size() == 1 && pairs.at(CouplingKey(0, 1)).at(0) > 1e-4);
 
   // Process mismatch check: pairing the signoff library against a different thickness ITF must throw.
   const auto bad_itf = fdir / "signoff_mismatch.itf";
@@ -275,30 +283,126 @@ void testSignoffEndToEnd()
                             "CONDUCTOR metal1 { THICKNESS=0.45 WMIN=0.10 SMIN=0.10 RPSQ=0.12 }\n"
                             "DIELECTRIC ILD0 { THICKNESS=0.50 ER=4.0 }\n";
   const auto cfg_bad = fdir / "unified_signoff_bad.json";
-  std::ofstream(cfg_bad) << "{\n"
-                            "  \"thread_num\": 1,\n"
-                            "  \"output\": \"out_bad\",\n"
-                            "  \"mapping_file\": \"mapping.map\",\n"
-                            "  \"corners\": [{\n"
-                            "    \"name\": \"TYP\",\n"
-                            "    \"temperature\": [25.0],\n"
-                            "    \"process_file\": \"signoff_mismatch.itf\",\n"
-                            "    \"captab_file\": \""
-                         << signoff_path.string()
-                         << "\"\n"
-                            "  }]\n"
-                            "}\n";
+  config["thread_num"] = 1;
+  config["output"] = "out_bad";
+  config["corners"][0]["process_file"] = bad_itf.filename().string();
+  std::ofstream(cfg_bad) << config;
   RCXI.destroyRCX();
-  bool threw = false;
-  try {
-    RCXI.initRCX({{"-config", cfg_bad.string()}});
-  } catch (const std::exception& error) {
-    threw = std::string(error.what()).find("fingerprint mismatch") != std::string::npos;
-  }
-  RCXI.abortRCX();
+  expectRejection([&] { RCXI.initRCX({{"-config", cfg_bad.string()}}); }, "fingerprint mismatch");
   RCXInterface::destroyInst();
   Utility::destroyInst();
-  assert(threw);
+}
+
+void writeLegacyGrid(const std::filesystem::path& path, const std::string& master)
+{
+  std::ofstream table(path);
+  table << "\n  # Layout microns and fF/um\n";
+  // Both width and each present gap require interpolation at the drawn .2 um.
+  const auto side = [](double gap) { return gap < 0 ? 0.0 : 7.0 - 10.0 * gap; };
+  for (double width : {.1, .3}) {
+    table << "P\t" << master << " SUBSTRATE - " << width << '\n';
+    for (double left : {-1., .1, .3}) {
+      for (double right : {-1., .1, .3}) {
+        table << left << ' ' << right << ' ' << 20.0 * width << ' ' << side(left) << ' ' << side(right) << '\n';
+      }
+    }
+  }
+}
+
+void testCaptabCompatibility(const std::string& scenario)
+{
+  using nlohmann::json;
+  const bool scaled = scenario == "legacy_text_scaled";
+  const bool partial = scenario == "legacy_missing_layer";
+  const bool mixed = scenario == "mixed_corners";
+  setParallelWires(partial ? 2 : 1);
+  const test::TemporaryDirectory temp("ircx-captab");
+  const auto& dir = temp.path();
+  std::ofstream(dir / "mapping.map") << "M1 metal1\nM2 metal2\n";
+  std::string process = scaled ? "HALF_NODE_SCALE_FACTOR=.9\n" : "";
+  process += "CONDUCTOR metal1 { THICKNESS=.1 RPSQ=.12 }\n";
+  if (partial) process += "CONDUCTOR metal2 { THICKNESS=.1 RPSQ=.12 }\n";
+  test::writeSignoffFixture(dir / "process.itf", dir / "binary.captab", process);
+  const auto table = dir / "legacy.captab";
+  writeLegacyGrid(table, partial ? "M2" : scaled ? "M1" : "metal1");
+
+  const json legacy = {{"name", "LEGACY"}, {"temperature", {25}}, {"process_file", "process.itf"},
+                       {"captab_file", "legacy.captab"}, {"spef_file", json::array({{{"25", "./TYP.spef"}}})}};
+  json corners = json::array({legacy});
+  const auto init = [&] {
+    const auto config = dir / "rcx.json";
+    std::ofstream(config) << json{{"thread_num", 2}, {"output", "output"}, {"mapping_file", "mapping.map"}, {"corners", corners}};
+    RCXI.initRCX({{"-config", config.string()}});
+  };
+
+  if (scenario == "reject_spef_file") {
+    auto& spef = corners[0]["spef_file"];
+    spef = 42;
+    expectRejection(init, "spef_file must be a string, array or object");
+    for (const auto& entry : json::array({false, {{"25", 42}}, {{"25", "a"}, {"125", "b"}}})) {
+      spef = json::array({entry});
+      expectRejection(init, "spef_file array entries");
+    }
+    spef = json::array({{{"25C", "a"}}});
+    expectRejection(init, "spef_file temperature must be numeric and finite");
+  } else if (scenario == "reject_text") {
+    std::ofstream(table) << "arbitrary non-captab text\n";
+    expectRejection(init, "magic");
+    std::ofstream(table) << "P M1 SUBSTRATE - .2\n-1 -1 0 0 0\n";
+    expectRejection(init, "incomplete Cartesian grid");
+  } else if (partial) {
+    init();
+    expectRejection([] { RCXI.runRCX(); }, "invalid signoff wire context");
+  } else {
+    if (mixed) {
+      corners[0] = {{"name", "BINARY"}, {"temperature", {25}}, {"process_file", "process.itf"}, {"captab_file", "binary.captab"}};
+      auto alias = corners[0];
+      alias["name"] = "BINARY_ALIAS";
+      alias["captab_file"] = "./binary.captab";
+      corners.push_back(alias);
+      corners.push_back(legacy);
+    } else if (!scaled) {
+      const json variants = {{"STRING", "a.spef"}, {"ARRAY", {"b.spef"}}, {"MAP", {{"25", "c.spef"}}}};
+      for (const auto& [name, value] : variants.items()) {
+        auto alias = legacy;
+        alias["name"] = name;
+        alias["spef_file"] = value;
+        alias["captab_file"] = "./legacy.captab";
+        corners.push_back(alias);
+      }
+    }
+    init();
+    auto& db = RCXDM.getDatabase();
+    const auto& loaded = db.get_corner_data_list();
+    assert(loaded.size() == corners.size());
+    RCXI.runRCX();
+    auto& rc = db.get_rc_data();
+    const auto& pairs = rc.get_merged_coupling_capacitance_map();
+    assert(pairs.size() == 1);
+    for (std::size_t c = 0; c < loaded.size(); ++c) {
+      const bool grid = !mixed || c == loaded.size() - 1;
+      if (grid) {
+        assert(!loaded[c].get_cap_library() && loaded[c].get_legacy_pattern_grid());
+        assert(loaded[c].get_legacy_pattern_grid() == loaded.back().get_legacy_pattern_grid());
+      } else {
+        assert(loaded[c].get_cap_library() && !loaded[c].get_legacy_pattern_grid());
+        assert(loaded[c].get_cap_library() == loaded.front().get_cap_library());
+      }
+      // Interpolated legacy capacitances use the full 1.2 layout microns, even at scale .9.
+      for (int net : {0, 1}) {
+        const auto& ground = rc.get_corner_net_ground_capacitance_list({static_cast<int>(c), net});
+        assert(ground.size() == 1);
+        test::requireNear(ground.front(), grid ? 4.8 : 3.3);
+      }
+      test::requireNear(pairs.at(CouplingKey(0, 1)).at(c), grid ? 6.0 : 3.6);
+      spef::SpefReader reader;
+      const auto path = dir / "output/spef_writer" / ("interface_test_" + corners[c]["name"].get<std::string>() + "_25C.spef");
+      test::require(reader.read(path.string()) && reader.getSpefFile()->nets.size() == 2, "unreadable " + path.string());
+    }
+    RCXI.destroyRCX();
+  }
+  RCXInterface::destroyInst();
+  Utility::destroyInst();
 }
 
 void testCrossLayerGroundDebit()
@@ -581,6 +685,9 @@ int main(int argc, char** argv)
   }
   if (scenario == "all" || scenario == "end_to_end") {
     testSignoffEndToEnd();
+  }
+  for (const auto* name : {"legacy_text", "legacy_text_scaled", "mixed_corners", "legacy_missing_layer", "reject_spef_file", "reject_text"}) {
+    if (scenario == "all" || scenario == name) testCaptabCompatibility(name);
   }
   if (scenario == "all" || scenario == "cross_layer_debit") testCrossLayerGroundDebit();
   if (scenario == "all" || scenario == "topology_and_shielding") {

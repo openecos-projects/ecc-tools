@@ -100,6 +100,7 @@ ircx_test_case(ircx_field_solver_test ircx_field_solver_test integration)
 ircx_test_target(ircx_signoff_cap_engine_test
   SOURCES RCXSignoffCapEngineTest.cpp
   LIBRARIES ircx_cap_extractor ircx_interface ircx_aux ircx_module ircx_data_manager ircx_utility spef)
-foreach(scenario exact_cross_coverage process_edge_unclamped end_to_end cross_layer_debit topology_and_shielding)
+foreach(scenario exact_cross_coverage process_edge_unclamped end_to_end cross_layer_debit topology_and_shielding
+    legacy_text legacy_text_scaled mixed_corners legacy_missing_layer reject_spef_file reject_text)
   ircx_test_case(ircx_signoff_cap_engine_${scenario} ircx_signoff_cap_engine_test unit ${scenario})
 endforeach()
