@@ -844,6 +844,7 @@ void RTInterface::destroyInst()
 
 void RTInterface::initRT(std::map<std::string, std::any> config_map)
 {
+  ecc::replay::invalidateRoutingCache();
   _eco_dirty_nets_enabled = false;
   _eco_routing_succeeded = false;
   _eco_dirty_nets.clear();
@@ -1501,6 +1502,7 @@ void RTInterface::destroyRT()
 
 void RTInterface::destroyRT(bool write_result)
 {
+  ecc::replay::invalidateRoutingCache();
   _rt_initialized = false;
   if (!DataManager::hasInst()) {
     return;
