@@ -566,9 +566,11 @@ auto DescribeClockWireCoupling(const ClockWireTechnology& technology, std::size_
   const auto spacing = layer.spacing_dbu.value_or(0);
   const auto height = layer.height_dbu.value_or(0);
   const auto thickness = layer.thickness_dbu.value_or(0);
-  const auto sidewall = height > 0 && thickness > 0 && spacing > 0 ? layer.area_capacitance_pf_per_um2 * (static_cast<double>(height) / technology.dbu_per_um)
-                                                                         * (static_cast<double>(thickness) / spacing)
-                                                                   : layer.edge_capacitance_pf_per_um;
+  const auto legacy_sidewall
+      = height > 0 && thickness > 0 && spacing > 0
+            ? layer.area_capacitance_pf_per_um2 * (static_cast<double>(height) / technology.dbu_per_um) * (static_cast<double>(thickness) / spacing)
+            : layer.edge_capacitance_pf_per_um;
+  const auto sidewall = layer.sidewall_capacitance_pf_per_um.value_or(legacy_sidewall);
   return {.area_capacitance_pf_per_um2 = layer.area_capacitance_pf_per_um2,
           .edge_capacitance_pf_per_um = layer.edge_capacitance_pf_per_um,
           .sidewall_capacitance_pf_per_um = sidewall,

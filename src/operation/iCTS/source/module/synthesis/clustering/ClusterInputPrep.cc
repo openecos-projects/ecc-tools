@@ -109,7 +109,7 @@ auto ClusterSynthesizer::prepare(Wrapper& wrapper, const Config& config, Net& ro
     if (layers.empty()) {
       return fail("wire RC: no configured routing layers");
     }
-    const auto technology = wrapper.queryClockWireTechnology(static_cast<int>(layers.front()), layers);
+    const auto technology = wrapper.queryClockWireTechnology(static_cast<int>(layers.front()), layers, &config);
     ClockRouteSegmentRc route_rc;
     try {
       route_rc = wrapper.queryConfiguredClockRouteSegmentRcAffine(config, technology ? &*technology : nullptr);

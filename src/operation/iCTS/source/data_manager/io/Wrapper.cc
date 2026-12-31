@@ -102,6 +102,7 @@ auto Wrapper::reset() -> void
   _requested_clock_replacement_masters.clear();
   _liberty_generation.reset();
   _clock_liberty_generation.reset();
+  _rc_model_options.reset();
   {
     std::scoped_lock lock(_lef_capacitance_warning_log.mutex);
     _lef_capacitance_warning_log.reported.clear();

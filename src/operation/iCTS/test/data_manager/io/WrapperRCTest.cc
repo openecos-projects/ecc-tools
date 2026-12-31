@@ -26,6 +26,8 @@
 
 #include <stdint.h>
 
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <string>
@@ -195,6 +197,36 @@ TEST_F(WrapperRcTestInterface, ExplicitWireWidthOverridesLayerWidth)
   const double doubled_width_um = 2.0 * kWidthUm;
   const double resistance = _wrapper.queryRequiredWireResistance(1, 1.0, doubled_width_um);
   EXPECT_NEAR(resistance, kRPerSqOhm / doubled_width_um, (kRPerSqOhm / doubled_width_um) * kRelTol);
+}
+
+TEST_F(WrapperRcTestInterface, BoundRcOptionsCalibrateTechnologyWithoutConfig)
+{
+  auto* layer = dynamic_cast<idb::IdbLayerRouting*>(_layout->get_layers()->find_layer("MET4"));
+  ASSERT_NE(layer, nullptr);
+  layer->set_resistance(0.5);
+  const auto itf_path = std::filesystem::temp_directory_path() / "icts_wrapper_bound_rc.itf";
+  std::ofstream(itf_path) << R"(
+TECHNOLOGY = RFC3B
+GLOBAL_TEMPERATURE = 25
+DIELECTRIC PASS { THICKNESS=.50 ER=4 }
+CONDUCTOR MET4 { THICKNESS=.10 WMIN=.04 SMIN=.04 RPSQ=.0914 }
+DIELECTRIC ILD { THICKNESS=.50 ER=4 }
+)";
+  icts::RcModelOptions options;
+  options.itf_file = itf_path.string();
+  _wrapper.setRcModelOptions(options);
+  const auto technology = _wrapper.queryClockWireTechnology(1, {1U});
+  ASSERT_TRUE(technology.has_value());
+  ASSERT_EQ(technology->layers.size(), 1U);
+  EXPECT_NEAR(technology->layers.front().sheet_resistance_ohm, kRPerSqOhm, kRPerSqOhm * kRelTol);
+
+  _wrapper.reset();
+  _wrapper.set_idb_layout(_layout.get());
+  _wrapper.set_idb_design(_design.get());
+  const auto reset_technology = _wrapper.queryClockWireTechnology(1, {1U});
+  ASSERT_TRUE(reset_technology.has_value());
+  ASSERT_EQ(reset_technology->layers.size(), 1U);
+  EXPECT_DOUBLE_EQ(reset_technology->layers.front().sheet_resistance_ohm, 0.5);
 }
 
 TEST_F(WrapperRcTestInterface, LefLayerCapacitanceSentinelAcceptsMissingEdgeAndRejectsNegative)

@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -40,9 +41,12 @@
 #include "config/Config.hh"
 #include "wire/ClockRouteSegmentRC.hh"
 #include "wire/ClockWireGeometry.hh"
+#include "wire/RcModelProvider.hh"
 
 namespace icts {
 namespace {
+
+constexpr double kTwoSides = 2.0;
 
 auto requireLayout(idb::IdbLayout* layout, const char* metric) -> idb::IdbLayout*
 {
@@ -66,6 +70,37 @@ auto requireWireRcQuery(const char* metric, int routing_layer, double length_um)
   if (!std::isfinite(length_um) || length_um < 0.0) {
     CTSLOG.error(Loc::current(), "Wrapper: required wire ", metric, " query needs a finite non-negative length, got ", length_um, " um.");
   }
+}
+
+auto queryClockStackPlate(const ClockWireTechnology* technology, std::size_t index, int routing_layer, std::size_t fallback_layer_count) -> PlateContext
+{
+  const auto layer_count = technology == nullptr ? fallback_layer_count : technology->layers.size();
+  if (layer_count <= 1U) {
+    return routing_layer > 1 ? PlateContext::kBelow : PlateContext::kOpen;
+  }
+  if (index == 0U) {
+    return PlateContext::kAbove;
+  }
+  if (index + 1U == layer_count) {
+    return PlateContext::kBelow;
+  }
+  return layer_count > 2U ? PlateContext::kBoth : PlateContext::kBelow;
+}
+
+auto queryClockSpacingUm(const ClockWireTechnology* technology, std::size_t index, idb::IdbLayerRouting* layer, const std::optional<double>& dbu_per_um)
+    -> double
+{
+  if (technology != nullptr && index < technology->layers.size()) {
+    const auto spacing_dbu = technology->layers[index].spacing_dbu;
+    if (spacing_dbu.has_value() && *spacing_dbu > 0) {
+      return static_cast<double>(*spacing_dbu) / static_cast<double>(technology->dbu_per_um);
+    }
+  }
+  const auto spacing_dbu = layer->get_spacing(layer->get_width());
+  if (spacing_dbu > 0 && dbu_per_um.has_value() && *dbu_per_um > 0.0) {
+    return static_cast<double>(spacing_dbu) / *dbu_per_um;
+  }
+  return std::numeric_limits<double>::infinity();
 }
 
 auto requireRoutingLayer(const Config& config) -> int
@@ -162,7 +197,7 @@ auto buildWireCapacitanceProfile(idb::IdbLayerRouting* layer, double length_um, 
 {
   const double area_cap_pf = requireDefinedLayerCapacitance(layer->get_capacitance(), layer, "CAPACITANCE", warning_log) * length_um * width_um;
   const double edge_cap_pf
-      = requireDefinedLayerCapacitance(layer->get_edge_capacitance(), layer, "EDGECAPACITANCE", warning_log) * 2.0 * (length_um + width_um);
+      = requireDefinedLayerCapacitance(layer->get_edge_capacitance(), layer, "EDGECAPACITANCE", warning_log) * kTwoSides * (length_um + width_um);
   // LEF/DEF 5.8 defines EDGECAPACITANCE as scalar peripheral capacitance,
   // not an explicit aggressor coupling. This nominal profile stays grounded
   // and is what capacitance limits are checked against. The coupled corner
@@ -241,7 +276,7 @@ auto Wrapper::queryRequiredClockTimingWireCapacitanceProfile(int routing_layer, 
   return queryRequiredWireCapacitanceProfile(routing_layer, length_um, wire_width_um);
 }
 
-auto Wrapper::queryConfiguredClockRouteSegmentRc(const Config& config) const -> ClockRouteSegmentRc
+auto Wrapper::queryLefClockRouteSegmentRc(const Config& config) const -> ClockRouteSegmentRc
 {
   const auto dbu_per_um = queryDbUnit();
   if (!dbu_per_um.has_value()) {
@@ -257,23 +292,61 @@ auto Wrapper::queryConfiguredClockRouteSegmentRc(const Config& config) const -> 
   };
 }
 
+auto Wrapper::queryConfiguredClockRouteSegmentRc(const Config& config) const -> ClockRouteSegmentRc
+{
+  return RcModelProvider::hasExternalArtifact(config.rcModelOptions()) ? queryConfiguredClockRouteSegmentRcAffine(config, nullptr)
+                                                                       : queryLefClockRouteSegmentRc(config);
+}
+
 auto Wrapper::queryConfiguredClockRouteSegmentRcAffine(const Config& config, const ClockWireTechnology* technology) const -> ClockRouteSegmentRc
 {
-  auto rc = queryConfiguredClockRouteSegmentRc(config);
+  auto rc = queryLefClockRouteSegmentRc(config);
   const auto routing_layer = requireRoutingLayer(config);
   auto* layer = queryRoutingLayer(_idb_layout, routing_layer, "capacitance");
   const double width_um = resolveWidthUm(_idb_layout, layer, resolveWireWidth(config));
   // LEF perimeter capacitance is 2 * edge_cap * (length + width).
   // Only its length term scales with a branch; its width term occurs once.
   const double edge_capacitance = requireDefinedLayerCapacitance(layer->get_edge_capacitance(), layer, "EDGECAPACITANCE", _lef_capacitance_warning_log);
-  rc.capacitance_end_pf = 2.0 * edge_capacitance * width_um;
+  rc.capacitance_end_pf = kTwoSides * edge_capacitance * width_um;
   rc.capacitance_per_um_pf -= rc.capacitance_end_pf;
   // The driver load is the coupled (late) corner that FastSTA balances against:
   // the lateral (edge) share switches against an opposing neighbor and counts
   // twice. Legality and distributed wire delay keep the grounded LEF value.
-  rc.timing_capacitance_end_pf = 2.0 * rc.capacitance_end_pf;
-  rc.timing_capacitance_per_um_pf = rc.capacitance_per_um_pf + 2.0 * edge_capacitance;
+  rc.timing_capacitance_end_pf = kTwoSides * rc.capacitance_end_pf;
+  rc.timing_capacitance_per_um_pf = rc.capacitance_per_um_pf + kTwoSides * edge_capacitance;
   const auto index = static_cast<std::size_t>(routing_layer - 1);
+  const auto options = config.rcModelOptions();
+  if (RcModelProvider::hasExternalArtifact(options)) {
+    try {
+      const auto provider = RcModelProvider::create(options);
+      const auto width = width_um;
+      const auto fallback_layer_count
+          = _idb_layout == nullptr || _idb_layout->get_layers() == nullptr ? 0U : _idb_layout->get_layers()->get_routing_layers().size();
+      const auto stack_plate = queryClockStackPlate(technology, index, routing_layer, fallback_layer_count);
+      const auto spacing = queryClockSpacingUm(technology, index, layer, queryDbUnit());
+      const auto queried
+          = provider->queryWire({.layer_name = layer->get_name(), .width_um = width, .spacing_um = spacing, .length_um = 1.0, .plate = stack_plate});
+      const auto queried_inf = provider->queryWire(
+          {.layer_name = layer->get_name(), .width_um = width, .spacing_um = std::numeric_limits<double>::infinity(), .length_um = 1.0, .plate = stack_plate});
+      if (!queried || !queried_inf)
+        throw std::runtime_error("RC provider has no mapping for layer " + layer->get_name());
+      if (!std::isfinite(queried->resistance_ohm) || queried->resistance_ohm < 0.0 || !std::isfinite(queried->physical_load_pf)
+          || queried->physical_load_pf < 0.0 || !std::isfinite(queried_inf->physical_load_pf) || queried_inf->physical_load_pf < 0.0)
+        throw std::runtime_error("RC provider returned invalid values for layer " + layer->get_name());
+      rc.resistance_per_um_ohm = queried->resistance_ohm;
+      rc.capacitance_per_um_pf = queried->physical_load_pf;
+      rc.timing_capacitance_per_um_pf = queried->physical_load_pf + std::max(0.0, queried->physical_load_pf - queried_inf->physical_load_pf);
+      rc.capacitance_end_pf = 0.0;
+      rc.timing_capacitance_end_pf = 0.0;
+      const auto& report = provider->report();
+      CTSLOG.info(Loc::current(), "iCTS RC provider selected_provider=", report.selected_provider, ", artifact_path=", report.artifact_path,
+                  ", artifact_sha256=", report.artifact_sha256, ", process_fingerprint=", report.process_fingerprint, ", corner=", report.corner,
+                  ", clamp_count=", report.clamp_count, ", load_seconds=", report.load_seconds, ", bytes_resident=", report.bytes_resident);
+    } catch (const std::exception& error) {
+      CTSLOG.error(Loc::current(), "iCTS RC provider initialization failed: ", error.what());
+      throw;
+    }
+  }
   if (technology != nullptr && index < technology->layers.size()) {
     rc.configured_width_um = resolveWireWidth(config);
     rc.coupling_layer = DescribeClockWireCoupling(*technology, index);

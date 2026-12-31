@@ -23,6 +23,27 @@
 #include "wire/ClockWireGeometry.hh"
 
 namespace icts {
+namespace {
+
+auto viaCutCapacitancePf(const std::optional<ClockWireVia>& via) -> double
+{
+  if (!via.has_value() || !std::isfinite(via->capacitance_pf) || via->capacitance_pf < 0.0)
+    return 0.0;
+  return via->capacitance_pf;
+}
+
+auto accumulateViaResistance(const ClockWireTechnology& technology, std::size_t low, std::size_t high, double* via_resistance_ohm) -> void
+{
+  if (via_resistance_ohm == nullptr)
+    return;
+  for (std::size_t layer = low; layer < high && layer < technology.vias.size(); ++layer) {
+    const auto& via = technology.vias[layer];
+    if (via.has_value() && std::isfinite(via->resistance_ohm) && via->resistance_ohm >= 0.0)
+      *via_resistance_ohm += via->resistance_ohm;
+  }
+}
+
+}  // namespace
 
 auto RouteEstimator::measureViaStack(const Point<int>& point, std::size_t low, std::size_t high, NetParasitics& net, double* via_resistance_ohm) const -> double
 {
@@ -39,16 +60,8 @@ auto RouteEstimator::measureViaStack(const Point<int>& point, std::size_t low, s
     rho = _occupancy->querySegmentOccupancy({x, y, x, y});
   }
   double timing = 0.0;
-  if (_technology) {
-    for (std::size_t layer = low; layer < high && layer < _technology->vias.size(); ++layer) {
-      if (via_resistance_ohm != nullptr) {
-        const auto& via = _technology->vias[layer];
-        if (via.has_value() && std::isfinite(via->resistance_ohm) && via->resistance_ohm >= 0.0) {
-          *via_resistance_ohm += via->resistance_ohm;
-        }
-      }
-    }
-  }
+  if (_technology)
+    accumulateViaResistance(*_technology, low, high, via_resistance_ohm);
   for (std::size_t layer = low; layer <= high; ++layer) {
     const auto& metal = _via_metal[layer];
     const auto& below_high = layer == low ? metal.upper : metal.joined;
@@ -60,6 +73,13 @@ auto RouteEstimator::measureViaStack(const Point<int>& point, std::size_t low, s
           + coupled.physicalPf();
     net.physical_load_pf += physical;
     timing += physical + coupled.coplanar_pf;
+  }
+  if (_technology) {
+    for (std::size_t layer = low; layer < high && layer < _technology->vias.size(); ++layer) {
+      const auto via_cap = viaCutCapacitancePf(_technology->vias[layer]);
+      net.physical_load_pf += via_cap;
+      timing += via_cap;
+    }
   }
   net.timing_load_pf += timing;
   return timing;

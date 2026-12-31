@@ -500,7 +500,7 @@ auto captureFacts(DataManager& manager, ClockPlacementCache* cache) -> std::opti
   }
   const auto width = config.get_wire_width() > 0.0 ? std::optional{config.get_wire_width()} : std::nullopt;
   const auto& layers = config.get_routing_layers();
-  const auto technology = wrapper.queryClockWireTechnology(static_cast<int>(layers.front()), layers);
+  const auto technology = wrapper.queryClockWireTechnology(static_cast<int>(layers.front()), layers, &config);
   ClockOptContext facts{
       .routing = std::make_unique<icts::RouteEstimator>(
           wrapper.queryConfiguredClockRouteSegmentRcAffine(config, technology ? &*technology : nullptr), wrapper.queryClockRouteObstructions(layers, width),

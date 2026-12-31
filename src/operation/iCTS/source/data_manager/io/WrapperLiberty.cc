@@ -279,6 +279,7 @@ auto Wrapper::queryParallelWorkerCount() -> std::size_t
 
 auto Wrapper::prepareClockLiberty(const Config& config) -> std::shared_ptr<const idm::RawLibertyGeneration>
 {
+  _rc_model_options = config.rcModelOptions();
   auto generation = dmInst->get_liberty_generation();
   const auto& paths = dmInst->get_config().get_lib_paths();
   _clock_liberty_generation.reset();
