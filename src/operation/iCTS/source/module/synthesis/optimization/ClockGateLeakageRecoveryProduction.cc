@@ -24,36 +24,20 @@
 namespace icts::optimization {
 namespace {
 
-auto queryGateMargins(DataManager& manager, const ClockEvalState& state, FastStaContextId context, const ClockPropagationArc& arc) -> LeakageRecoveryMargins
+auto queryGateMargins(DataManager& manager, FastStaContextId context, const FastStaGateResizeTarget& target) -> LeakageRecoveryMargins
 {
   LeakageRecoveryMargins margins;
-  for (const auto& path : state.clock_paths) {
-    if (!std::isfinite(path.timing.slack_ns)) {
-      continue;
-    }
-    auto& slack = path.kind == FastStaTimingCheckKind::kSetup ? margins.setup_slack_ns : margins.hold_slack_ns;
-    slack = std::min(slack == 0.0 ? path.timing.slack_ns : slack, path.timing.slack_ns);
-  }
-  const auto graph = manager.getFastSTA().collectClockGraph(context);
-  if (graph.has_value()) {
-    const auto node = std::ranges::find_if(graph->nodes, [&](const auto& item) -> bool { return item.instance_name == arc.inst->get_name(); });
-    if (node != graph->nodes.end()) {
-      if (const auto status = manager.getFastSTA().querySlewStatus(context, node->id)) {
-        margins.slew_margin_ns = status->max_slew_ns - status->slew_ns;
-      }
-    }
-  }
-  if (arc.output_pin != nullptr && arc.output_pin->get_net() != nullptr) {
-    const auto view = manager.getFastSTA().clockTimingView(context);
-    if (view.has_value()) {
-      const auto net_id = view->netId(arc.output_pin->get_net()->get_name());
-      if (net_id != kInvalidFastStaNetId) {
-        if (const auto status = manager.getFastSTA().queryCapStatus(context, net_id)) {
-          margins.cap_margin_pf = status->max_cap_pf - status->load_cap_pf;
-        }
-      }
-    }
-  }
+  const auto local = manager.getFastSTA().measureClockGateLocalMargins(context, target);
+  margins.setup_slack_ns = local.setup_slack_ns;
+  margins.hold_slack_ns = local.hold_slack_ns;
+  margins.pulse_margin_ns = local.pulse_margin_ns;
+  margins.slew_margin_ns = local.slew_margin_ns;
+  margins.cap_margin_pf = local.cap_margin_pf;
+  margins.setup_available = local.setup_available;
+  margins.hold_available = local.hold_available;
+  margins.pulse_available = local.pulse_available;
+  margins.slew_available = local.slew_available;
+  margins.cap_available = local.cap_available;
   return margins;
 }
 
@@ -125,7 +109,8 @@ auto makeRecoveryCertifier(RecoveryTrialContext trial, std::size_t clock_index, 
 }
 
 auto collectRecoveryRequests(DataManager& manager, std::unique_ptr<Design>& retained_design, std::optional<std::vector<ClockEvalState>>& retained,
-                             std::optional<ClockOptContext>& facts, RecoveryTrialContext& trial) -> std::vector<ClockGateLeakageRecoveryRequest>
+                             std::optional<ClockOptContext>& facts, ScopedFastStaContext& retained_context, RecoveryTrialContext& trial)
+    -> std::vector<ClockGateLeakageRecoveryRequest>
 {
   std::vector<ClockGateLeakageRecoveryRequest> requests;
   std::unordered_set<std::string> seen;
@@ -147,10 +132,10 @@ auto collectRecoveryRequests(DataManager& manager, std::unique_ptr<Design>& reta
     }
     const auto state = std::ranges::find_if(retained_states, [&](const auto& item) -> bool { return item.clock_name == clock->get_clock_name(); });
     const auto context = manager.getClockTimingContext(clock->get_clock_name(), clock->get_clock_net_name());
-    if (state == retained_states.end() || !context.has_value()) {
+    const auto context_id = retained_context.id().value_or(context.value_or(FastStaContextId{}));
+    if (state == retained_states.end() || (!retained_context.id().has_value() && !context.has_value())) {
       continue;
     }
-    const auto context_id = context.value();
     for (const auto& arc : clock->get_propagation_arcs()) {
       if (arc.kind != ClockPropagationKind::kClockGate || arc.inst == nullptr || !seen.insert(arc.inst->get_name()).second) {
         continue;
@@ -164,6 +149,18 @@ auto collectRecoveryRequests(DataManager& manager, std::unique_ptr<Design>& reta
         current_value = *current;
         candidates = ClockCellPolicy::lowerLeakageCandidates(current_value, policy);
       }
+      FastStaGateResizeTarget target{.clock_pin = Design::getPinFullName(arc.input_pin),
+                                     .output_pin = Design::getPinFullName(arc.output_pin),
+                                     .control_pins = {},
+                                     .combinational_active_clock_level = std::nullopt,
+                                     .combinational_active_control_level = std::nullopt,
+                                     .changed_instances = {arc.inst->get_name()}};
+      if (const auto controls
+          = manager.getWrapper().queryIntegratedClockGateControls(arc.inst->get_cell_master(), arc.input_pin->get_name(), arc.output_pin->get_name())) {
+        for (const auto& port : *controls) {
+          target.control_pins.push_back(arc.inst->get_name() + "/" + port);
+        }
+      }
       requests.push_back({.instance_name = arc.inst->get_name(),
                           .dont_touch = arc.inst->is_dont_touch(),
                           .size_only = arc.inst->is_size_only(),
@@ -172,7 +169,7 @@ auto collectRecoveryRequests(DataManager& manager, std::unique_ptr<Design>& reta
                                               || arc.inst->get_placement_status() == PlacementStatus::kUnknown,
                           .current = std::move(current_value),
                           .candidates = std::move(candidates),
-                          .margins = queryGateMargins(manager, *state, context_id, arc),
+                          .margins = queryGateMargins(manager, context_id, target),
                           .certify = {}});
       auto& request = requests.back();
       request.certify = makeRecoveryCertifier(trial, clock_index, request.instance_name);
@@ -191,7 +188,7 @@ auto RunClockGateLeakageRecoveryProduction(DataManager& manager, std::unique_ptr
     return true;
   }
   RecoveryTrialContext trial{&manager, &retained_design, &layout, &retained, &facts, &retained_context, {}};
-  const auto stats = RunClockGateLeakageRecovery(collectRecoveryRequests(manager, retained_design, retained, facts, trial));
+  const auto stats = RunClockGateLeakageRecovery(collectRecoveryRequests(manager, retained_design, retained, facts, retained_context, trial));
   std::ostringstream rejection_summary;
   for (const auto& [reason, count] : stats.rejected_by_reason) {
     if (!rejection_summary.str().empty()) {
@@ -212,7 +209,7 @@ auto RunClockGateLeakageRecoveryProduction(DataManager& manager, std::unique_ptr
 
 auto makeClockGateLeakageRecoveryTestRequests() -> std::vector<ClockGateLeakageRecoveryRequest>
 {
-  const auto margins = LeakageRecoveryMargins{.setup_slack_ns = 1.0, .hold_slack_ns = 1.0, .slew_margin_ns = 1.0, .cap_margin_pf = 1.0};
+  const auto margins = LeakageRecoveryMargins{.setup_slack_ns = 1.0, .hold_slack_ns = 1.0, .pulse_margin_ns = 1.0, .slew_margin_ns = 1.0, .cap_margin_pf = 1.0};
   const auto current = ClockCellCandidate{.name = "test_gate_high_leakage",
                                           .family_key = "gate_family",
                                           .role = ClockCellRole::kClockGate,

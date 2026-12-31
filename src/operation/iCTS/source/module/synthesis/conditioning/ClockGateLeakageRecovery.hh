@@ -33,10 +33,20 @@ struct LeakageRecoveryMargins
 {
   double setup_slack_ns = 0.0;
   double hold_slack_ns = 0.0;
+  double pulse_margin_ns = 0.0;
   double slew_margin_ns = 0.0;
   double cap_margin_pf = 0.0;
+  bool setup_available = true;
+  bool hold_available = true;
+  bool pulse_available = true;
+  bool slew_available = true;
+  bool cap_available = true;
 
-  auto positive() const -> bool { return setup_slack_ns > 0.0 && hold_slack_ns > 0.0 && slew_margin_ns > 0.0 && cap_margin_pf > 0.0; }
+  auto available() const -> bool { return setup_available && hold_available && pulse_available && slew_available && cap_available; }
+  auto positive() const -> bool
+  {
+    return available() && setup_slack_ns > 0.0 && hold_slack_ns > 0.0 && pulse_margin_ns > 0.0 && slew_margin_ns > 0.0 && cap_margin_pf > 0.0;
+  }
 };
 
 struct LeakageRecoveryResult

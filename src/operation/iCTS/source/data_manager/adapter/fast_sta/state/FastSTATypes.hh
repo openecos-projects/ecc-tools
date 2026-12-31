@@ -309,6 +309,22 @@ struct FastStaGateResizeMeasurements
   auto operator==(const FastStaGateResizeMeasurements&) const -> bool = default;
 };
 
+struct FastStaClockGateLocalMargins
+{
+  double setup_slack_ns = 0.0;
+  double hold_slack_ns = 0.0;
+  double pulse_margin_ns = 0.0;
+  double slew_margin_ns = 0.0;
+  double cap_margin_pf = 0.0;
+  bool setup_available = false;
+  bool hold_available = false;
+  bool pulse_available = false;
+  bool slew_available = false;
+  bool cap_available = false;
+
+  [[nodiscard]] auto available() const -> bool { return setup_available && hold_available && pulse_available && slew_available && cap_available; }
+};
+
 struct FastStaTimingUncertainty
 {
   double model_ns = 0.0;
