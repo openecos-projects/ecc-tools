@@ -70,11 +70,14 @@ struct CommandSpan
 // open another file. Tcl alone controls dispatch, substitutions and recursion.
 struct Script
 {
+  Tcl_Obj* const* arguments = nullptr;
+  SdcIgnoreReason ignored = SdcIgnoreReason::kNone;
   std::vector<CommandSpan> spans;
   size_t next = 0;
   size_t active = 0;
   std::string invoked;
   bool rejected = false;
+  bool pending_completion = false;
 
   void index(const std::string& name, const std::string& text)
   {
@@ -132,6 +135,7 @@ void reject(SdcTraceRecord& record, Tcl_Interp* interp, std::string_view invoked
 
 // One observer per evaluation. Only direct commands of the current file
 // participate; substitutions and control-flow bodies are not separate rows.
+constexpr auto kTraceKey = "ista.sdc.execution_trace";
 class ExecutionTrace
 {
  public:
@@ -143,10 +147,27 @@ class ExecutionTrace
       root.read(input);
     else
       root.index("<sdc>", input);
+    _previous = Tcl_GetAssocData(interp, kTraceKey, nullptr);
+    Tcl_SetAssocData(interp, kTraceKey, nullptr, this);
     _token = Tcl_CreateObjTrace(interp, 0, 0, enter, this, nullptr);
   }
 
-  ~ExecutionTrace() { Tcl_DeleteTrace(_interp, _token); }
+  ~ExecutionTrace()
+  {
+    Tcl_DeleteTrace(_interp, _token);
+    if (_previous)
+      Tcl_SetAssocData(_interp, kTraceKey, nullptr, _previous);
+    else
+      Tcl_DeleteAssocData(_interp, kTraceKey);
+  }
+
+  void noteIgnored(Tcl_Obj* const objv[], SdcIgnoreReason reason)
+  {
+    // Nested control-flow bodies have their own argument vector. Their
+    // outcome must not be attributed to the enclosing Tcl command.
+    if (!_scripts.empty() && _scripts.back().arguments == objv)
+      _scripts.back().ignored = reason;
+  }
   ExecutionTrace(const ExecutionTrace&) = delete;
   ExecutionTrace& operator=(const ExecutionTrace&) = delete;
 
@@ -177,6 +198,8 @@ class ExecutionTrace
       return TCL_OK;
     ++script.next;
     script.active = self._result.records.size();
+    script.arguments = objv;
+    script.ignored = SdcIgnoreReason::kNone;
     script.invoked = Tcl_GetString(objv[0]);
     self._result.records.push_back(std::move(record));
     // The callback runs when this command returns, before its caller resumes.
@@ -195,9 +218,33 @@ class ExecutionTrace
     auto& self = *static_cast<ExecutionTrace*>(data[0]);
     auto& script = self._scripts.back();
     auto& record = self._result.records[script.active];
-    if (code == TCL_OK || code == TCL_RETURN)
+    script.arguments = nullptr;
+    if (code == TCL_OK && script.ignored != SdcIgnoreReason::kNone) {
+      record.execution_status = trace_status::kIgnored;
+      switch (script.ignored) {
+        case SdcIgnoreReason::kEmptyMatch:
+          record.reason = trace_reason::kEmptyMatch;
+          record.resolved_count = 0;
+          break;
+        case SdcIgnoreReason::kVirtualClock:
+          record.reason = trace_reason::kVirtualClock;
+          break;
+        case SdcIgnoreReason::kInvalidStartpoint:
+          record.reason = trace_reason::kInvalidStartpoint;
+          break;
+        case SdcIgnoreReason::kUnitMismatch:
+          record.reason = trace_reason::kUnitMismatch;
+          break;
+        case SdcIgnoreReason::kNone:
+          break;
+      }
+    } else if (code == TCL_OK) {
       record.execution_status = trace_status::kApplied;
-    else {
+    } else if (code != TCL_ERROR) {
+      // Tcl normalizes return, break and continue at the script boundary.
+      // The final result and diagnostic are not available on dispatch exit.
+      script.pending_completion = true;
+    } else {
       script.rejected = true;
       reject(record, interp, script.invoked);
     }
@@ -216,6 +263,15 @@ class ExecutionTrace
   void closeScript(int code)
   {
     auto& script = _scripts.back();
+    if (script.pending_completion) {
+      auto& record = _result.records[script.active];
+      if (code == TCL_OK || code == TCL_RETURN) {
+        record.execution_status = trace_status::kApplied;
+      } else {
+        script.rejected = true;
+        reject(record, _interp, script.invoked);
+      }
+    }
     const unsigned line = code == TCL_ERROR ? Tcl_GetErrorLine(_interp) : 0;
     const auto covers = [line](const CommandSpan& span) { return span.record.line <= line && line <= span.end_line; };
     const auto count = std::count_if(script.spans.begin() + script.next, script.spans.end(), covers);
@@ -241,10 +297,17 @@ class ExecutionTrace
   SdcTrace& _result;
   const std::string _root;
   Tcl_Command _source;
+  ClientData _previous = nullptr;
   Tcl_Trace _token;
   std::vector<Script> _scripts;
 };
 }  // namespace
+
+void SdcCommand::traceIgnored(Tcl_Interp* interp, Tcl_Obj* const objv[], SdcIgnoreReason reason)
+{
+  if (auto* observer = static_cast<ExecutionTrace*>(Tcl_GetAssocData(interp, kTraceKey, nullptr)))
+    observer->noteIgnored(objv, reason);
+}
 
 int SdcCommand::evaluate(const std::string& input, bool is_file)
 {

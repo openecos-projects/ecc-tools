@@ -15,8 +15,6 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #pragma once
-#include "common/TimingValues.hpp"
-
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -28,6 +26,7 @@
 #include <vector>
 
 #include "common/TimingCaseValue.hpp"
+#include "common/TimingValues.hpp"
 #include "sdc/ElectricalLimits.hpp"
 #include "sdc/TimingClock.hpp"
 #include "sdc/TimingDerates.hpp"
@@ -179,6 +178,19 @@ class Sdc
     return resolve_clock_uncertainty_value(from_clock, from_trans_type, to_clock, to_trans_type, analysis_type).value_or(0.0);
   }
   // Definition/edit operations use this Sdc instance; no interpreter or session lookup.
+  template <typename Edit>
+  void editClockPinConstraints(const std::string& pin, Edit edit)
+  {
+    auto found = _clock_pin_constraints.find(pin);
+    if (found == _clock_pin_constraints.end())
+      return;
+    auto& selectors = found->second;
+    for (auto& [selector, value] : selectors)
+      edit(selector, value);
+    std::erase_if(selectors, [](const auto& entry) { return entry.second.empty(); });
+    if (selectors.empty())
+      _clock_pin_constraints.erase(found);
+  }
   std::map<std::string, std::map<std::string, ClockPinConstraint>>& clockPinConstraints() { return _clock_pin_constraints; }
   const std::map<std::string, std::map<std::string, ClockPinConstraint>>& clockPinConstraints() const { return _clock_pin_constraints; }
   void clearConstraints();
@@ -187,7 +199,7 @@ class Sdc
   std::uint64_t revision() const { return _revision; }
   void markChanged() { ++_revision; }
   void defineClock(const Network& network, TimingClock clock, const std::vector<std::string>& sources, bool add);
-  TimingClock makeGeneratedClock(const std::string& name, GeneratedClockDefinition definition, const std::string& comment) const;
+  TimingClock makeGeneratedClock(const Network& network, const std::string& name, GeneratedClockDefinition definition, const std::string& comment) const;
   void resetPathExceptions(const TimingException& filter);
   // Constraint rules consume read-only connectivity, never propagated timing.
   void setClockSources(const Network& network, TimingClock& clock, const std::vector<std::string>& objects) const;

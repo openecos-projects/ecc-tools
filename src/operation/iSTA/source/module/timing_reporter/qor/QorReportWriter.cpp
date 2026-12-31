@@ -56,7 +56,7 @@ void QorReportWriter::write()
     worst_hold_wns = getQorDoubleString(hold_wns_map[hold_group_list.front()], 10, 3);
   }
 
-  std::string worst_frequency = getQorFrequencyString(0.0);
+  std::string worst_frequency = getQorFrequencyString(std::nullopt);
   if (!setup_group_list.empty() && setup_frequency_map.count(setup_group_list.front()) > 0) {
     worst_frequency = getQorFrequencyString(setup_frequency_map[setup_group_list.front()]);
   }
@@ -73,12 +73,12 @@ void QorReportWriter::write()
       }
       json_file << std::fixed << std::setprecision(precision) << value;
     };
-    auto output_frequency = [&](double frequency) {
-      if (frequency <= ista::kTimingTolerance) {
+    auto output_frequency = [&](std::optional<double> frequency) {
+      if (!frequency) {
         json_file << "null";
         return;
       }
-      output_double(frequency, 0);
+      output_double(*frequency, 0);
     };
     auto output_setup = [&](const std::string& group_name) {
       auto wns = setup_wns_map.find(group_name);
@@ -157,8 +157,8 @@ void QorReportWriter::write()
     }
     json_file << "},\n  \"design_statistics\": {\"cap\":" << capacitance_violations << ",\"fanout\":" << fanout_violations
               << ",\"tran\":" << transition_violations << ",\"tdrc\":" << (fanout_violations + capacitance_violations + transition_violations)
-              << ",\"min_period\":" << min_period_violations << ",\"min_pulse_width\":" << min_pulse_width_violations
-              << ",\"cella\":" << cell_area << ",\"bufs\":null,\"leafs_k\":" << leaf_cell_k << ",\"tnets_k\":null,\"ctbuf\":null,\"regs\":null}\n}\n";
+              << ",\"min_period\":" << min_period_violations << ",\"min_pulse_width\":" << min_pulse_width_violations << ",\"cella\":" << cell_area
+              << ",\"bufs\":null,\"leafs_k\":" << leaf_cell_k << ",\"tnets_k\":null,\"ctbuf\":null,\"regs\":null}\n}\n";
     STAUTIL.finishOutputFile(json_file);
   };
 
@@ -216,7 +216,7 @@ void QorReportWriter::write()
   report_file << "\n";
   report_file << "TDRC   - CAP + FANOUT + TRAN violations\n";
   report_file << "NVP    - No. of Violating Paths\n";
-  report_file << "FREQ   - Estimated Frequency, not accurate in some cases, multi/half-cycle, etc\n";
+  report_file << "FREQ   - Estimated frequency for a single cycle of one clock on the worst setup path\n";
   report_file << "WNS(H) - Hold WNS\n";
   report_file << "TNS(H) - Hold TNS\n";
   report_file << "NVP(H) - Hold NVP\n";
@@ -260,13 +260,13 @@ std::string QorReportWriter::getQorNilString(int32_t width)
   return oss.str();
 }
 
-std::string QorReportWriter::getQorFrequencyString(double frequency)
+std::string QorReportWriter::getQorFrequencyString(std::optional<double> frequency)
 {
-  if (frequency <= ista::kTimingTolerance) {
+  if (!frequency) {
     return getQorNilString(10);
   }
   std::ostringstream oss;
-  oss << std::fixed << std::setprecision(0) << std::setw(7) << frequency << "MHz";
+  oss << std::fixed << std::setprecision(0) << std::setw(7) << *frequency << "MHz";
   return oss.str();
 }
 

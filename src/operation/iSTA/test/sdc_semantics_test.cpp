@@ -148,12 +148,15 @@ int main(int argc, char** argv)
         "set_input_delay .2 -clock M [get_ports in]; set_input_delay -add_delay .4 -clock A [get_ports in];"
         "set_output_delay .3 -clock M [get_ports out];"
         "set_clock_latency -clock M .6 [get_pins cdc/buf/Y];"
+        "set_clock_latency -clock M .5 [get_pins cdc/reconv/Y];"
         "set_clock_latency -clock A .7 [get_pins cdc/buf/Y];"
         "set_clock_groups -name pair -asynchronous -group M -group N;"
         "set_clock_groups -name triple -asynchronous -group {M A} -group N -group B;"
         "set_max_transition .2 [get_clocks M]; set_max_transition .3 [get_clocks A];"
         "create_clock -name R -period 12 [get_ports in]");
     require(!sdc.get_clock_map().contains("M"), "displaced clock remains");
+    require(!sdc.get_port_constraint_map().contains("out") && !sdc.clockPinConstraints().contains("cdc/reconv:Y"),
+            "clock replacement left empty port or pin constraints");
     std::ostringstream output;
     sdc::writeSdc(db, output);
     sdc.clearConstraints();
@@ -274,15 +277,31 @@ int main(int argc, char** argv)
     auto values = [&](const std::string& pin, const std::string& clock) { return clockPinValues(db, pin, clock, AnalysisType::kMax, TransType::kRise); };
     require(!values("cdc/reconv:Y", "M").propagated && values("cdc/reconv:Y", "M").network_latency == .8 && values("cdc/reconv:Y", "N").propagated,
             "local clock selector changed another clock");
+    eval(
+        "set_clock_latency -source -clock M .3 [get_ports in]; set_clock_latency -clock M .2 [get_ports in];"
+        "set_propagated_clock [get_ports in]");
+    require(values("in", "M").propagated && values("in", "M").source_latency == .3, "scoped source latency masked pin propagation");
+    eval("set_clock_latency 1.5 [get_ports in]");
+    auto check_ideal = [&] {
+      const auto m = values("in", "M");
+      require(!m.propagated && m.source_latency == .3 && m.network_latency == 1.5 && !values("in", "N").propagated,
+              "old scoped latency masked the new pin latency");
+    };
+    check_ideal();
     const auto file = std::filesystem::temp_directory_path() / ("ista-local-clock-" + std::to_string(getpid()) + ".sdc");
     sdc::writeSdcFile(db, file.string());
     sdc.clearConstraints();
     require(interp.evalScriptFile(file.string()) == TCL_OK, "local clock roundtrip failed");
+    check_ideal();
     require(!values("cdc/reconv:Y", "M").propagated && values("cdc/reconv:Y", "M").network_latency == .8 && values("cdc/reconv:Y", "N").propagated,
             "writer reordered scoped clock annotations");
     require(values("cdc/buf:Y", "M").uncertainty == .4 && values("cdc/buf:Y", "M").network_latency == .7, "local annotations lost on roundtrip");
     eval("set_clock_uncertainty .2 M; remove_clock_uncertainty [get_pins cdc/buf/Y]");
     require(values("cdc/buf:Y", "M").uncertainty == .2, "local uncertainty removal did not expose clock fallback");
+    eval("remove_clock_latency [get_pins cdc/buf/Y]; remove_clock_latency [get_pins cdc/reconv/Y]");
+    require(!sdc.clockPinConstraints().contains("cdc/buf:Y") && values("cdc/reconv:Y", "M").propagated, "latency removal broke pin inheritance");
+    eval("remove_propagated_clock [get_pins cdc/reconv/Y]");
+    require(!sdc.clockPinConstraints().contains("cdc/reconv:Y"), "propagation removal left empty selectors");
     std::filesystem::remove(file);
   } else if (mode == "latency") {
     eval("create_clock -name M -period 10 [get_ports in]");

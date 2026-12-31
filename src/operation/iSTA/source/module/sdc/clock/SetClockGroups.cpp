@@ -73,12 +73,9 @@ unsigned TclSetClockGroups::exec()
     if (option != "-group")
       continue;
     const auto names = SdcObject::collection(value);
-    if (names.empty()) {
-      setTclError("empty clock group");
-      return 0;
-    }
-    std::set<std::string> group;
-    group = findClocks(interpreter(), database, names);
+    if (names.empty())
+      throw EmptySelection("empty clock group");
+    auto group = findClocks(interpreter(), database, names);
     for (const std::string& name : group) {
       if (seen.contains(name)) {
         setTclError("clock belongs to multiple groups: " + name);

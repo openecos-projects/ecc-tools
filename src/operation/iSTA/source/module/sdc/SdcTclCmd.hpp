@@ -25,6 +25,7 @@
 
 #include "ScriptEngine.hh"
 #include "SdcError.hpp"
+#include "SdcTrace.hpp"
 #include "query/SdcObject.hpp"
 
 namespace ista::sdc {
@@ -48,6 +49,12 @@ class SdcTclCmd : public ecc::TclCmd
   std::vector<Tcl_Obj*> getOptionObjects(const std::string& name);
 
  protected:
+  // Preserve the Tcl success result while reporting that no target was applied.
+  unsigned ignoreCommand(SdcIgnoreReason reason)
+  {
+    _ignored = reason;
+    return 1;
+  }
   virtual bool acceptsPortView() { return false; }
   bool hasOnlyObjects(const std::string& argument, std::initializer_list<SdcObjectType> types);
   bool hasOnlyPortObjects(const std::string& argument) { return hasOnlyObjects(argument, {SdcObjectType::kPort}); }
@@ -76,6 +83,7 @@ class SdcTclCmd : public ecc::TclCmd
   ClientData _client_data = nullptr;
   // The base TclCmd owns these options; arguments are deliberately excluded.
   std::map<std::string, ecc::TclOption*> _named_options;
+  SdcIgnoreReason _ignored = SdcIgnoreReason::kNone;
   std::string _error_message;
   std::string _result;
   std::vector<std::string> _list_result;

@@ -39,26 +39,30 @@ unsigned TclSetPropagatedClock::exec()
     return 0;
   }
   Database& database = STADM.getDatabase();
+  bool applied = false;
   const auto targets = resolveClockTargets(interpreter(), database, getOptionObjects("clocks"));
   for (const auto& [kind, name] : targets) {
     if (kind == QueryObjectType::kClock) {
       auto& clock = database.sdc().get_clock_map().at(name);
-      if (clock.get_source_list().empty()) {
+      if (clock.isVirtual()) {
         warn("set_propagated_clock cannot be applied to virtual clock '" + name + "'");
         continue;
       }
       clock.set_is_propagated(true);
       clock.clear_network_latency();
     } else {
-      auto& selectors = database.sdc().clockPinConstraints()[name];
-      selectors[""].propagated = true;
-      for (auto& [selector, value] : selectors) {
-        value.propagated = true;
+      // Pin propagation applies to every clock. Scoped entries inherit it until a new network latency overrides it.
+      auto& sdc = database.sdc();
+      sdc.clockPinConstraints()[name][""].propagated = true;
+      sdc.editClockPinConstraints(name, [](const std::string& selector, ClockPinConstraint& value) {
+        if (!selector.empty())
+          value.propagated.reset();
         value.network_latency.clear();
-      }
+      });
     }
+    applied = true;
   }
-  return 1;
+  return applied ? 1 : ignoreCommand(SdcIgnoreReason::kVirtualClock);
 }
 
 }  // namespace ista::sdc

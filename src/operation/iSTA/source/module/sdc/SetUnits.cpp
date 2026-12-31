@@ -38,7 +38,7 @@ unsigned TclSetUnits::exec()
     }
   }
   setResult(matches ? "1" : "0");
-  return 1;
+  return matches ? 1 : ignoreCommand(SdcIgnoreReason::kUnitMismatch);
 }
 
 double TclSetUnits::parseUnitScale(const std::string& value, const std::string& suffix)

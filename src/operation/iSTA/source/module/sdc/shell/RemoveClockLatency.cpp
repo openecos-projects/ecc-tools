@@ -51,12 +51,9 @@ unsigned TclRemoveClockLatency::exec()
       else
         clock.clear_network_latency();
     } else {
-      auto found = database.sdc().clockPinConstraints().find(name);
-      if (found == database.sdc().clockPinConstraints().end())
-        continue;
-      for (auto& [selector, value] : found->second) {
+      database.sdc().editClockPinConstraints(name, [&](const std::string& selector, ClockPinConstraint& value) {
         if (!selectors.empty() && !selectors.contains(selector))
-          continue;
+          return;
         if (source)
           value.source_latency.clear();
         else {
@@ -64,7 +61,7 @@ unsigned TclRemoveClockLatency::exec()
           if (value.propagated == false)
             value.propagated.reset();
         }
-      }
+      });
     }
   }
   return 1;

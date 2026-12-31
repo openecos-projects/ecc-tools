@@ -173,6 +173,10 @@ class TimingPortConstraint
   }
   const SparseEnumTable<TimingDrivingCell, AnalysisType, TransType>& drivingCells() const { return _driving_cell_map; }
   bool get_has_load() const { return !_loads.empty(); }
+  bool empty() const
+  {
+    return _input_delay_list.empty() && _output_delay_list.empty() && _loads.empty() && !_has_input_transition && _driving_cell_map.empty();
+  }
   void removeClock(const std::string& name)
   {
     const auto references = [&](const auto& delay) { return delay.get_clock_name() == name; };

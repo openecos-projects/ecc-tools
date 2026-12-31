@@ -73,7 +73,7 @@ void checkSelectionOrderAndLimits(const std::string& directory)
   Config config;
   config.tr_temp_directory_path = directory + "/";
   config.output_timing_reports = 1;
-  config.output_timing_features = 0;
+  config.output_timing_features = 1;
   config.has_timing_report_slack_lesser_than = false;
   config.has_timing_report_slack_greater_than = true;
   config.timing_report_slack_greater_than = -3.5;
@@ -96,6 +96,8 @@ void checkSelectionOrderAndLimits(const std::string& directory)
     path.set_start_point(candidate.start);
     path.set_end_point(candidate.end);
     path.set_analysis_type(AnalysisType::kMax);
+    path.set_input_delay(0.25);
+    path.set_output_delay(0.75);
     path.set_slack(candidate.slack);
     group.endpointPaths()[candidate.end].push_back(path);
   }
@@ -108,6 +110,14 @@ void checkSelectionOrderAndLimits(const std::string& directory)
   std::ifstream file(directory + "/timing_max_in2out.rpt");
   require(file.is_open(), "ranked timing report was not produced");
   const std::string report{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+  require(
+      report.find("clocked by") == std::string::npos && report.find("clock network delay") == std::string::npos && report.find(" edge)") == std::string::npos,
+      "unclocked paths acquired clock rows");
+  require(report.find("input external delay") != std::string::npos && report.find("output external delay") != std::string::npos,
+          "clockless IO path lost external delays");
+  std::ifstream json_file(directory + "/qor_summary.json");
+  const std::string json{std::istreambuf_iterator<char>(json_file), std::istreambuf_iterator<char>()};
+  require(json.find("\"frequency_mhz\":null") != std::string::npos, "missing frequency must serialize as null");
   const auto worst = report.find("Startpoint: worst ");
   const auto next = report.find("Startpoint: next ");
   require(worst != std::string::npos && next != std::string::npos && worst < next,

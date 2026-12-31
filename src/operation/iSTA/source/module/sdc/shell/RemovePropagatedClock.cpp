@@ -34,7 +34,7 @@ TclRemovePropagatedClock::TclRemovePropagatedClock(const char* cmd_name, ClientD
 unsigned TclRemovePropagatedClock::exec()
 {
   ecc::TclOption* object_option = getOptionOrArg("objects");
-  if (!object_option->is_set_val() || object_option->getStringList().empty()) {
+  if (!object_option->is_set_val()) {
     setTclError(std::string(get_cmd_name()) + " requires an object collection");
     return 0;
   }
@@ -44,12 +44,10 @@ unsigned TclRemovePropagatedClock::exec()
     if (kind == QueryObjectType::kClock)
       database.sdc().get_clock_map().at(name).set_is_propagated(false);
     else {
-      auto found = database.sdc().clockPinConstraints().find(name);
-      if (found == database.sdc().clockPinConstraints().end())
-        continue;
-      for (auto& [selector, value] : found->second)
+      database.sdc().editClockPinConstraints(name, [](const std::string&, ClockPinConstraint& value) {
         if (value.propagated == true)
           value.propagated.reset();
+      });
     }
   }
   return 1;

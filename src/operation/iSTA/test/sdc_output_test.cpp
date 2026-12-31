@@ -136,6 +136,40 @@ void testNamesAndIdentity()
   require(first == snapshot(), "special-name snapshot changed after reimport");
 }
 
+void testVirtualClockReplacement()
+{
+  reload(
+      "create_clock -name M -period 10 [get_ports clk]\n"
+      "set_clock_transition 0.2 [get_clocks M]\n"
+      "set_propagated_clock [get_clocks M]\n"
+      "set_clock_latency -source 1 [get_clocks M]\n"
+      "set_clock_uncertainty -setup 0.25 [get_clocks M]\n"
+      "create_clock -name M -period 12");
+  const auto& clock = STADM.getDatabase().sdc().get_clock_map().at("M");
+  require(!clock.get_is_propagated() && clock.get_transition_map().empty(), "virtual clock retained physical annotations");
+  require(clock.get_setup_uncertainty() == 0.25 && !clock.get_source_latency_map().empty(), "lost virtual-clock annotations");
+  const auto saved = snapshot();
+  reload(saved);
+  require(snapshot() == saved, "virtual clock changed after reload");
+  eval("set_clock_latency 0.4 [get_clocks M]\ncreate_clock -name M -period 14");
+  const auto& virtual_clock = STADM.getDatabase().sdc().get_clock_map().at("M");
+  require(!virtual_clock.get_network_latency_map().empty(), "virtual clock lost explicit ideal latency");
+  eval("create_clock -name M -period 14 [get_ports clk]");
+  const auto& restored = STADM.getDatabase().sdc().get_clock_map().at("M");
+  require(!restored.get_is_propagated() && restored.get_transition_map().empty(), "old physical annotations reappeared");
+}
+
+void testInferredClockRoundTrip()
+{
+  reload(
+      "create_clock -name root -period 10 [get_ports clk]\n"
+      "create_generated_clock -name divided -source [get_pins cdc/source_reg/CK] -divide_by 2 [get_pins cdc/source_reg/Q]");
+  reload(snapshot());
+  eval("create_clock -name local -period 15 [get_pins cdc/source_reg/CK]");
+  const auto& clock = STADM.getDatabase().sdc().get_clock_map().at("divided");
+  require(clock.get_master_clock_name() == "local" && clock.get_period() == 30, "snapshot pinned an inferred master");
+}
+
 void testGeneratedSnapshotAfterMasterChange()
 {
   STADM.getDatabase().sdc() = Sdc{};
@@ -420,6 +454,8 @@ int main(int argc, char** argv)
     buildDesign();
     testConstraintFamilies();
     testNamesAndIdentity();
+    testVirtualClockReplacement();
+    testInferredClockRoundTrip();
     testGeneratedSnapshotAfterMasterChange();
     testMixedObjectCollections();
     testRemovedInterClockUncertainty();

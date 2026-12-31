@@ -31,7 +31,7 @@ unsigned TclResetPath::exec()
   Database& database = STADM.getDatabase();
   TimingException filter = parsePathSelector(database, true);
   if (hasEmptySelector())
-    return 1;
+    return ignoreCommand(SdcIgnoreReason::kEmptyMatch);
   applyAnalysisQualifiers(filter);
   database.sdc().resetPathExceptions(filter);
   return 1;

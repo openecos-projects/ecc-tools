@@ -29,6 +29,7 @@
 
 #include "DataManager.hpp"
 #include "Logger.hpp"
+#include "SdcCommand.hpp"
 
 namespace ista::sdc {
 
@@ -122,6 +123,8 @@ int SdcTclCmd::execute(Tcl_Interp* interp, int objc, Tcl_Obj* const objv[])
     return TCL_ERROR;
   }
 
+  if (_ignored != SdcIgnoreReason::kNone)
+    SdcCommand::traceIgnored(interp, objv, _ignored);
   if (_has_list_result) {
     Tcl_Obj* list = Tcl_NewListObj(0, nullptr);
     for (const std::string& value : _list_result) {
@@ -231,6 +234,7 @@ std::vector<std::string> SdcTclCmd::getOptionObjectNames(const std::string& name
 void SdcTclCmd::resetExecutionState()
 {
   resetOptionArgValue();
+  _ignored = SdcIgnoreReason::kNone;
   _error_message.clear();
   _result.clear();
   _list_result.clear();

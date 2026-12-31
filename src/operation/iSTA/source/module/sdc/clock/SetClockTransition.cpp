@@ -48,6 +48,7 @@ unsigned TclSetClockTransition::exec()
     return 0;
   }
   Database& database = STADM.getDatabase();
+  bool applied = false;
   const std::set<std::string> clocks = findClocks(interpreter(), database, getOptionObjects("clocks"));
   const bool rise = getOptionOrArg("-rise")->is_set_val();
   const bool fall = getOptionOrArg("-fall")->is_set_val();
@@ -55,7 +56,7 @@ unsigned TclSetClockTransition::exec()
   const bool max = getOptionOrArg("-max")->is_set_val();
   for (const std::string& name : clocks) {
     TimingClock& clock = database.sdc().get_clock_map().at(name);
-    if (clock.get_source_list().empty()) {
+    if (clock.isVirtual()) {
       warn("set_clock_transition cannot be specified for virtual clock '" + name + "'");
       continue;
     }
@@ -70,8 +71,9 @@ unsigned TclSetClockTransition::exec()
         clock.get_transition_map()[analysis_type][TransType::kFall] = transition;
       }
     }
+    applied = true;
   }
-  return 1;
+  return applied ? 1 : ignoreCommand(SdcIgnoreReason::kVirtualClock);
 }
 
 }  // namespace ista::sdc

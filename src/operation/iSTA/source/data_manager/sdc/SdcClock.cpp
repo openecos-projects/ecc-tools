@@ -13,17 +13,21 @@ namespace ista {
 namespace {
 // Constraint installation precedes graph construction. Check structural reachability
 // from retained master roots without borrowing stale propagated clock states.
-bool masterReachesSource(const Network& network, const TimingClock& master, const std::string& source, const std::set<std::string>& displaced_roots)
+bool masterReachesSource(const Network& network, const TimingClock& master, const std::string& source, const Sdc& constraints)
 {
   const auto targets = network.isHierarchyPin(source) ? network.hierarchyDrivers(source) : std::vector<std::string>{source};
   auto pending = master.get_source_list();
   std::set<std::string> visited;
   for (size_t i = 0; i < pending.size(); ++i) {
     const auto name = pending[i];
-    if (displaced_roots.contains(name) || !visited.insert(name).second)
+    if (!visited.insert(name).second)
       continue;
+    // Resolve the incoming edge before applying the generated clock's own
+    // output boundary. Other roots at the source are handled by resolveMaster.
     if (std::find(targets.begin(), targets.end(), name) != targets.end())
       return true;
+    if (!constraints.clockAllowsPin(master.get_clock_name(), master.get_source_list(), name))
+      continue;
     const auto found = network.pins().find(name);
     if (found == network.pins().end())
       continue;
@@ -36,6 +40,8 @@ bool masterReachesSource(const Network& network, const TimingClock& master, cons
         for (const auto& load_name : net->second.get_pin_name_list()) {
           const auto load = network.pins().find(load_name);
           if (load == network.pins().end() || load->second.get_net_name(network.strings()) != pin.get_net_name(network.strings()))
+            continue;
+          if (!constraints.clockAllowsNetArc(network, master.get_clock_name(), name, load_name))
             continue;
           const auto& value = load->second;
           if (value.get_direction() == PinDirection::kInout || value.get_direction() == (value.get_is_port() ? PinDirection::kOutput : PinDirection::kInput))
@@ -56,25 +62,55 @@ bool masterReachesSource(const Network& network, const TimingClock& master, cons
   return false;
 }
 
-TimingClock evaluateGeneratedClock(const std::map<std::string, TimingClock>& clocks, const std::string& name, GeneratedClockDefinition definition,
-                                   const std::string& comment)
+// Keep the requested binding in the definition and the resolved identity on
+// TimingClock. An inferred binding must be reconsidered when roots change.
+std::string resolveMaster(const Sdc& constraints, const Network& network, const std::string& name, const GeneratedClockDefinition& definition)
 {
-  std::string master_name;
-  if (definition.master_clock.has_value()) {
-    master_name = *definition.master_clock;
-  } else {
-    for (auto& [candidate, clock] : clocks) {
-      if (std::find(clock.get_source_objects().begin(), clock.get_source_objects().end(), definition.master_source) != clock.get_source_objects().end()) {
-        if (!master_name.empty()) {
-          throw std::invalid_argument("ambiguous master; specify -master_clock");
-        }
-        master_name = candidate;
-      }
+  const auto& clocks = constraints.get_clock_map();
+  const auto& source = definition.master_source;
+  const auto is_root = [&](const TimingClock& clock) {
+    const auto& objects = clock.get_source_objects();
+    return std::find(objects.begin(), objects.end(), source) != objects.end();
+  };
+  if (definition.master_clock) {
+    const auto it = clocks.find(*definition.master_clock);
+    if (it == clocks.end())
+      throw std::invalid_argument("generated clock master does not exist");
+    const auto& master = it->second;
+    if (master.isVirtual())
+      throw std::invalid_argument("virtual clock cannot drive generated clock: " + name);
+    // Hierarchical crossings require the propagation graph. Unbound objects
+    // may also be declared before the design is loaded.
+    if (!is_root(master) && network.pins().contains(source) && !network.isHierarchyPin(source)) {
+      const bool replaced = std::any_of(clocks.begin(), clocks.end(), [&](const auto& entry) { return entry.first != name && is_root(entry.second); });
+      if (replaced || !masterReachesSource(network, master, source, constraints))
+        throw std::invalid_argument("specified master does not reach source '" + source + "'");
     }
-    if (master_name.empty() && clocks.size() == 1) {
-      master_name = clocks.begin()->first;
-    }
+    return it->first;
   }
+
+  std::string selected;
+  const auto select = [&](const std::string& candidate) {
+    if (!selected.empty())
+      throw std::invalid_argument("ambiguous master; specify -master_clock");
+    selected = candidate;
+  };
+  for (const auto& [candidate, clock] : clocks)
+    if (candidate != name && is_root(clock))
+      select(candidate);
+  if (selected.empty()) {
+    for (const auto& [candidate, clock] : clocks)
+      if (candidate != name && masterReachesSource(network, clock, source, constraints))
+        select(candidate);
+  }
+  if (selected.empty())
+    throw std::invalid_argument("no master clock reaches source '" + source + "'");
+  return selected;
+}
+
+TimingClock evaluateGeneratedClock(const std::map<std::string, TimingClock>& clocks, const std::string& name, const std::string& master_name,
+                                   GeneratedClockDefinition definition, const std::string& comment)
+{
   if (name.empty() || !clocks.contains(master_name)) {
     throw std::invalid_argument("generated clock master does not exist");
   }
@@ -183,7 +219,6 @@ TimingClock evaluateGeneratedClock(const std::map<std::string, TimingClock>& clo
   generated.set_clock_name(name);
   generated.set_master_clock_name(master_name);
   generated.set_master_source(definition.master_source);
-  definition.master_clock = master_name;
   generated.set_source_objects(definition.targets);
   generated.set_source_kinds(definition.target_kinds);
   generated.set_generated_clock_definition(std::move(definition));
@@ -194,16 +229,21 @@ TimingClock evaluateGeneratedClock(const std::map<std::string, TimingClock>& clo
 }
 }  // namespace
 
-TimingClock Sdc::makeGeneratedClock(const std::string& name, GeneratedClockDefinition definition, const std::string& comment) const
+TimingClock Sdc::makeGeneratedClock(const Network& network, const std::string& name, GeneratedClockDefinition definition, const std::string& comment) const
 {
-  return evaluateGeneratedClock(_clock_map, name, std::move(definition), comment);
+  const auto master = resolveMaster(*this, network, name, definition);
+  return evaluateGeneratedClock(_clock_map, name, master, std::move(definition), comment);
 }
 
 void Sdc::defineClock(const Network& network, TimingClock clock, const std::vector<std::string>& sources, bool add)
 {
   const std::string name = clock.get_clock_name();
   setClockSources(network, clock, sources);
-  auto updated = _clock_map;
+  // Connectivity and boundary checks must see the proposed clock map.
+  // Keep the live constraints untouched until every dependency is valid.
+  Sdc candidate;
+  auto& updated = candidate._clock_map;
+  updated = _clock_map;
   if (const auto previous = updated.find(name); previous != updated.end())
     clock.copyAnnotations(previous->second);
   if (!add && !sources.empty()) {
@@ -226,38 +266,21 @@ void Sdc::defineClock(const Network& network, TimingClock clock, const std::vect
   updated[name] = std::move(clock);
   std::map<std::string, std::vector<std::string>> children;
   std::vector<std::string> ready;
-  for (const auto& [id, value] : updated) {
+  for (auto& [id, value] : updated) {
     if (!value.get_is_generated()) {
       ready.push_back(id);
       continue;
     }
-    if (!updated.contains(value.get_master_clock_name()))
-      throw std::invalid_argument("clock replacement would orphan generated clock: " + id);
-    const auto old_master = _clock_map.find(value.get_master_clock_name());
-    const auto& master = updated.at(value.get_master_clock_name());
-    if (old_master != _clock_map.end()) {
-      const auto& old_sources = old_master->second.get_source_objects();
-      const auto& sources = master.get_source_objects();
-      if (std::find(old_sources.begin(), old_sources.end(), value.get_master_source()) != old_sources.end()
-          && std::find(sources.begin(), sources.end(), value.get_master_source()) == sources.end())
-        throw std::invalid_argument("clock replacement would remove generated clock master source: " + id);
-      if (old_sources != sources) {
-        std::set<std::string> displaced;
-        for (const auto& root : old_master->second.get_source_list())
-          if (std::find(master.get_source_list().begin(), master.get_source_list().end(), root) == master.get_source_list().end())
-            displaced.insert(root);
-        if (!masterReachesSource(network, master, value.get_master_source(), displaced))
-          throw std::invalid_argument("clock replacement disconnects generated clock master source: " + id);
-      }
-    }
+    if (!value.get_generated_clock_definition())
+      throw std::invalid_argument("missing generated clock definition: " + id);
+    value.set_master_clock_name(resolveMaster(candidate, network, id, *value.get_generated_clock_definition()));
     children[value.get_master_clock_name()].push_back(id);
   }
   for (size_t index = 0; index < ready.size(); ++index) {
     for (const auto& child : children[ready[index]]) {
       auto& previous = updated.at(child);
-      if (!previous.get_generated_clock_definition())
-        throw std::invalid_argument("missing generated clock definition: " + child);
-      auto refreshed = evaluateGeneratedClock(updated, child, *previous.get_generated_clock_definition(), previous.get_comment());
+      auto refreshed
+          = evaluateGeneratedClock(updated, child, previous.get_master_clock_name(), *previous.get_generated_clock_definition(), previous.get_comment());
       refreshed.copyAnnotations(previous);
       setClockSources(network, refreshed, previous.get_source_objects());
       previous = std::move(refreshed);
@@ -297,18 +320,32 @@ void Sdc::removeClockReferences(const std::string& name)
       ++it;
     }
   }
+  const ExceptionObject clock{ExceptionObjectType::kClock, name};
   for (auto it = _path_exception_list.begin(); it != _path_exception_list.end();) {
     auto from = it->get_from_objects(), to = it->get_to_objects();
-    const ExceptionObject clock{ExceptionObjectType::kClock, name};
-    const bool from_empty = from.erase(clock) && from.empty();
-    const bool to_empty = to.erase(clock) && to.empty();
-    if (from_empty || to_empty)
-      it = _path_exception_list.erase(it);
-    else {
-      it->set_from_objects(from);
-      it->set_to_objects(to);
-      ++it;
+    bool invalid = (from.erase(clock) && from.empty()) || (to.erase(clock) && to.empty());
+    // Older models can contain clock objects in a through stage. Dropping
+    // the whole stage would silently widen the exception.
+    auto through = it->get_through_list();
+    for (auto& stage : through) {
+      if (!stage.get_objects().contains(clock))
+        continue;
+      auto objects = stage.get_objects();
+      objects.erase(clock);
+      if (objects.empty()) {
+        invalid = true;
+        break;
+      }
+      stage.set_objects(objects);
     }
+    if (invalid) {
+      it = _path_exception_list.erase(it);
+      continue;
+    }
+    it->set_from_objects(from);
+    it->set_to_objects(to);
+    it->set_through_list(through);
+    ++it;
   }
   for (auto it = _clock_group_list.begin(); it != _clock_group_list.end();) {
     auto groups = it->get_groups();
@@ -328,6 +365,8 @@ void Sdc::removeClockReferences(const std::string& name)
     constraint.removeClock(name);
   for (auto& [pin, selectors] : _clock_pin_constraints)
     selectors.erase(name);
+  std::erase_if(_port_constraint_map, [](const auto& entry) { return entry.second.empty(); });
+  std::erase_if(_clock_pin_constraints, [](const auto& entry) { return entry.second.empty(); });
   _electrical_limits.removeClock(name);
 }
 }  // namespace ista

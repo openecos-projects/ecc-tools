@@ -98,7 +98,7 @@ TimingException TclPathException::parsePathSelector(Database& database, bool req
       if (objects.empty()) {
         _empty_selector = true;
       } else {
-        exception.set_from_objects(findExceptionObjects(interpreter(), database, objects));
+        exception.set_from_objects(findExceptionObjects(interpreter(), database, objects, ExceptionSelector::kEndpoint));
       }
       exception.set_from_trans_type(selector.second);
     }
@@ -110,7 +110,7 @@ TimingException TclPathException::parsePathSelector(Database& database, bool req
       if (objects.empty()) {
         _empty_selector = true;
       } else {
-        exception.set_to_objects(findExceptionObjects(interpreter(), database, objects));
+        exception.set_to_objects(findExceptionObjects(interpreter(), database, objects, ExceptionSelector::kEndpoint));
       }
       exception.set_to_trans_type(selector.second);
     }
@@ -138,7 +138,7 @@ TimingException TclPathException::parsePathSelector(Database& database, bool req
       continue;
     }
     TimingExceptionThrough through;
-    through.set_objects(findExceptionObjects(interpreter(), database, objects));
+    through.set_objects(findExceptionObjects(interpreter(), database, objects, ExceptionSelector::kThrough));
     through.set_trans_type(trans_type);
     through_list.push_back(std::move(through));
   }

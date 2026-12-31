@@ -69,6 +69,7 @@ using ClockSourceLatency = EnumTable<double, AnalysisType, ClockVariation, Trans
 // Explicit pin/port annotations; an empty clock selector in Sdc means all clocks.
 struct ClockPinConstraint
 {
+  bool empty() const { return !propagated.has_value() && source_latency.empty() && network_latency.empty() && !setup_uncertainty && !hold_uncertainty; }
   std::optional<bool> propagated;
   ClockSourceLatency source_latency;
   AnalysisEdgeValues network_latency;
@@ -97,6 +98,7 @@ class TimingClock
   void set_source_kinds(std::vector<ClockSourceKind> kinds) { _source_kinds = std::move(kinds); }
   // getter
   std::string& get_clock_name() { return _clock_name; }
+  const std::string& get_clock_name() const { return _clock_name; }
   std::vector<std::string>& get_source_list() { return _source_list; }
   const std::vector<std::string>& get_source_list() const { return _source_list; }
   double get_period() const { return _period; }
@@ -104,6 +106,7 @@ class TimingClock
   double get_fall_edge() const { return _fall_edge; }
   double get_setup_uncertainty() const { return _setup_uncertainty; }
   double get_hold_uncertainty() const { return _hold_uncertainty; }
+  bool isVirtual() const { return get_source_objects().empty(); }
   bool get_is_propagated() const { return _is_propagated; }
   const std::string& get_master_clock_name() const { return _master_clock_name; }
   const std::string& get_master_source() const { return _master_source; }
@@ -176,8 +179,12 @@ class TimingClock
   {
     _setup_uncertainty = other._setup_uncertainty;
     _hold_uncertainty = other._hold_uncertainty;
-    _is_propagated = other._is_propagated;
-    _transition_map = other._transition_map;
+    // Virtual clocks have no physical network to propagate or drive.
+    _is_propagated = !isVirtual() && other._is_propagated;
+    if (isVirtual())
+      _transition_map.clear();
+    else
+      _transition_map = other._transition_map;
     _source_latency_map = other._source_latency_map;
     _network_latency_map = other._network_latency_map;
   }
