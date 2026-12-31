@@ -1,0 +1,61 @@
+name: Team auto-merge
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review, edited]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: team-auto-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  auto-merge:
+    if: >-
+      github.repository == 'openecos-projects/ecc-tools' &&
+      !github.event.pull_request.draft &&
+      (github.event.action != 'edited' || github.event.changes.base != null)
+    runs-on: ubuntu-latest
+    steps:
+      # This runs with base repository credentials. Never check out or run PR code.
+      - name: Approve active ecc members and request squash auto-merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TEAM_TOKEN: ${{ secrets.ECC_TEAM_READ_TOKEN }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          endpoint="repos/$GITHUB_REPOSITORY/pulls/$PR"
+          pr=$(gh api "$endpoint")
+          if ! jq -e --arg sha "$HEAD_SHA" '
+            .state == "open" and .draft == false and
+            .base.ref == "main" and .head.sha == $sha
+          ' <<< "$pr" >/dev/null; then
+            echo "Skipping stale event or ineligible PR"
+            exit 0
+          fi
+
+          author=$(jq -er '.user.login | @uri' <<< "$pr")
+          if [[ -z "$TEAM_TOKEN" ]]; then
+            echo "::warning::ECC_TEAM_READ_TOKEN missing. Human approval required."
+          elif membership=$(GH_TOKEN="$TEAM_TOKEN" gh api \
+            "orgs/openecos-projects/teams/ecc/memberships/$author" --jq .state); then
+            if [[ "$membership" == active ]]; then
+              gh api "$endpoint/reviews" -f event=APPROVE -f commit_id="$HEAD_SHA" \
+                -f body="Automated approval based on active ecc team membership." --silent
+            fi
+          else
+            echo "::notice::Membership not confirmed. Human approval required."
+          fi
+
+          # GitHub enforces required checks and reviews for both paths.
+          if jq -e '.auto_merge == null' <<< "$pr" >/dev/null; then
+            gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --auto --squash \
+              --match-head-commit "$HEAD_SHA"
+          fi
