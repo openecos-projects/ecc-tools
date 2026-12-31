@@ -782,6 +782,142 @@ END DESIGN
   std::filesystem::remove_all(work_dir);
   std::cout << "PASS: testHaloFenceSiteHeightSymmetryRespect\n";
 }
+
+// Pure single-layer boundary PG followpin rails on a non-lowest routing layer (e.g. M1 above LI0,
+// or a filler LEF loaded atop a separate tech LEF) must remain auto-discoverable, while multi-layer
+// PG routing stacks (M1 + M2) must be rejected from auto-discovery.
+void testNonLowestSingleLayerRailAdmittedAndMultiLayerRejected()
+{
+  const auto work_dir = std::filesystem::temp_directory_path() / ("test_imj_nonlowest_rail_" + std::to_string(getpid()));
+  std::filesystem::remove_all(work_dir);
+  std::filesystem::create_directories(work_dir);
+  const auto lef_path = work_dir / "rails.lef";
+  const auto def_path = work_dir / "rails.def";
+
+  {
+    std::ofstream lef(lef_path);
+    require(lef.is_open(), "write rails.lef");
+    lef << R"(VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+LAYER LI0
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.2 ;
+  WIDTH 0.1 ;
+END LI0
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.2 ;
+  WIDTH 0.1 ;
+END M1
+LAYER M2
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 0.2 ;
+  WIDTH 0.1 ;
+END M2
+SITE CoreSite
+  CLASS CORE ;
+  SIZE 1 BY 1 ;
+  SYMMETRY X Y ;
+END CoreSite
+MACRO FILL1
+  CLASS CORE SPACER ;
+  ORIGIN 0 0 ;
+  SIZE 1 BY 1 ;
+  SITE CoreSite ;
+  SYMMETRY X Y ;
+END FILL1
+MACRO PG_FILL4
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 4 BY 1 ;
+  SITE CoreSite ;
+  SYMMETRY X Y ;
+  PIN VSS
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER M1 ;
+      RECT 0 0 4 0.1 ;
+    END
+  END VSS
+  PIN VDD
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER M1 ;
+      RECT 0 0.9 4 1.0 ;
+    END
+  END VDD
+END PG_FILL4
+MACRO STACK_PG4
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 4 BY 1 ;
+  SITE CoreSite ;
+  SYMMETRY X Y ;
+  PIN VSS
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER M1 ;
+      RECT 0 0 4 0.1 ;
+      LAYER M2 ;
+      RECT 0 0 4 0.1 ;
+    END
+  END VSS
+END STACK_PG4
+END LIBRARY
+)";
+  }
+  {
+    std::ofstream def(def_path);
+    require(def.is_open(), "write rails.def");
+    def << R"(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN nonlowest_rail_test ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 10000 4000 ) ;
+ROW core_row CoreSite 0 0 N DO 7 BY 1 STEP 1000 0 ;
+COMPONENTS 0 ;
+END COMPONENTS
+PINS 0 ;
+END PINS
+NETS 0 ;
+END NETS
+END DESIGN
+)";
+  }
+
+  dmInst->reset();
+  require(dmInst->readLef(std::vector<std::string>{lef_path.string()}, true), "read rails.lef");
+  require(dmInst->readDef(def_path.string()), "read rails.def");
+  MJI.initMJ({{"-temp_directory_path", (work_dir / "mj").string()}});
+
+  const auto stats = MJI.insertFiller({});
+  require(stats.unfilled_sites == 0, "expected 0 unfilled sites");
+  std::map<std::string, int> counts;
+  int total_fillers = 0;
+  for (idb::IdbInstance* inst : dmInst->get_idb_design()->get_instance_list()->get_instance_list()) {
+    counts[inst->get_cell_master()->get_name()]++;
+    ++total_fillers;
+  }
+  require(total_fillers == 4, "expected 1x PG_FILL4 + 3x FILL1 = 4, got " + std::to_string(total_fillers));
+  require(counts == (std::map<std::string, int>{{"PG_FILL4", 1}, {"FILL1", 3}}),
+          "expected PG_FILL4 (single-layer M1 boundary rail above LI0) admitted and STACK_PG4 (M1+M2) rejected");
+
+  imj::MJInterface::destroyInst();
+  dmInst->reset();
+  std::filesystem::remove_all(work_dir);
+  std::cout << "PASS: testNonLowestSingleLayerRailAdmittedAndMultiLayerRejected\n";
+}
 }  // namespace
 
 int main(int argc, char** argv)
@@ -831,5 +967,6 @@ int main(int argc, char** argv)
   testAutoDiscoveryExcludesTapAndDecapAndInteriorMetal();
   testDecapDrcSafetyAndFallback();
   testHaloFenceSiteHeightSymmetryRespect();
+  testNonLowestSingleLayerRailAdmittedAndMultiLayerRejected();
   return 0;
 }

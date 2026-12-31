@@ -211,22 +211,8 @@ int64_t rectEuclidDistSq(const idb::IdbRect& a, const idb::IdbRect& b)
   return dx * dx + dy * dy;
 }
 
-int32_t findLowestRoutingLayerOrder(idb::IdbLayout* layout)
-{
-  int32_t lowest = std::numeric_limits<int32_t>::max();
-  if (layout == nullptr || layout->get_layers() == nullptr) {
-    return lowest;
-  }
-  for (idb::IdbLayer* layer : layout->get_layers()->get_routing_layers()) {
-    if (layer != nullptr) {
-      lowest = std::min(lowest, static_cast<int32_t>(layer->get_order()));
-    }
-  }
-  return lowest;
-}
-
 // Pure boundary followpin rail strip: spans the full master width along the top or bottom rail edge
-// on the lowest routing layer without protruding into the cell interior.
+// without protruding into the cell interior.
 bool isPureBoundaryRailRect(const idb::IdbRect& r, int32_t master_w, int32_t master_h)
 {
   if (master_w <= 0 || master_h <= 0) {
@@ -239,14 +225,13 @@ bool isPureBoundaryRailRect(const idb::IdbRect& r, int32_t master_w, int32_t mas
   return full_width && (bottom_rail || top_rail);
 }
 
-bool masterHasInteriorMetalOrCut(idb::IdbCellMaster* master, idb::IdbLayout* layout)
+bool masterHasInteriorMetalOrCut(idb::IdbCellMaster* master)
 {
   if (master == nullptr) {
     return false;
   }
   const int32_t master_w = static_cast<int32_t>(master->get_width());
   const int32_t master_h = static_cast<int32_t>(master->get_height());
-  const int32_t lowest_routing_order = findLowestRoutingLayerOrder(layout);
 
   for (idb::IdbObs* obs : master->get_obs_list()) {
     if (obs == nullptr) {
@@ -264,10 +249,18 @@ bool masterHasInteriorMetalOrCut(idb::IdbCellMaster* master, idb::IdbLayout* lay
     }
   }
 
+  // Standard-cell fillers may carry pure full-width top/bottom PG followpin rails on a single
+  // routing layer (which need not be the lowest routing layer in the tech LEF, e.g. M1 above a
+  // local interconnect layer, or a standalone filler LEF loaded atop a separate tech LEF).
+  // Reject non-PG metal, cut/via geometry, interior/non-rail shapes, or multi-layer PG stacks.
+  int32_t single_rail_layer_order = -1;
   for (idb::IdbTerm* term : master->get_term_list()) {
     if (term == nullptr) {
       continue;
     }
+    const bool is_pg_term = term->is_power() || term->is_ground()
+                            || term->get_type() == idb::IdbConnectType::kPower
+                            || term->get_type() == idb::IdbConnectType::kGround;
     for (idb::IdbPort* port : term->get_port_list()) {
       if (port == nullptr) {
         continue;
@@ -284,8 +277,13 @@ bool masterHasInteriorMetalOrCut(idb::IdbCellMaster* master, idb::IdbLayout* lay
           return true;
         }
         if (layer->is_routing()) {
-          if (lowest_routing_order != std::numeric_limits<int32_t>::max()
-              && static_cast<int32_t>(layer->get_order()) != lowest_routing_order) {
+          if (!is_pg_term) {
+            return true;
+          }
+          const int32_t layer_order = static_cast<int32_t>(layer->get_order());
+          if (single_rail_layer_order < 0) {
+            single_rail_layer_order = layer_order;
+          } else if (layer_order != single_rail_layer_order) {
             return true;
           }
           for (idb::IdbRect* rect : shape->get_rect_list()) {
@@ -1312,7 +1310,7 @@ void FillerInserter::initFillerMasterList(FIModel& fi_model, idb::IdbLayout* idb
     fi_master.set_width(master_width);
     fi_master.set_height(master_height);
     fi_master.set_site_count(master_width / default_site_width);
-    fi_master.set_has_interior_geometry(masterHasInteriorMetalOrCut(idb_filler_master, idb_layout));
+    fi_master.set_has_interior_geometry(masterHasInteriorMetalOrCut(idb_filler_master));
     fi_master_list.push_back(std::move(fi_master));
   }
   std::sort(fi_master_list.begin(), fi_master_list.end(), [](const FIMaster& a, const FIMaster& b) {
@@ -1330,6 +1328,7 @@ void FillerInserter::initFillerMasterList(FIModel& fi_model, idb::IdbLayout* idb
 bool FillerInserter::isFillerMaster(idb::IdbCellMaster* idb_cell_master, idb::IdbLayout* idb_layout,
                                     bool allow_decap_or_metal)
 {
+  (void) idb_layout;
   // Reject non-core cells, endcaps, welltaps, tie cells, antenna diodes, feedthroughs, and zero-size cells.
   if (idb_cell_master == nullptr || !idb_cell_master->is_core() || idb_cell_master->is_endcap()
       || idb_cell_master->get_width() == 0 || idb_cell_master->get_height() == 0) {
@@ -1361,7 +1360,7 @@ bool FillerInserter::isFillerMaster(idb::IdbCellMaster* idb_cell_master, idb::Id
     if (isDecapCellName(idb_cell_master->get_name())) {
       return false;
     }
-    if (masterHasInteriorMetalOrCut(idb_cell_master, idb_layout)) {
+    if (masterHasInteriorMetalOrCut(idb_cell_master)) {
       return false;
     }
   }
