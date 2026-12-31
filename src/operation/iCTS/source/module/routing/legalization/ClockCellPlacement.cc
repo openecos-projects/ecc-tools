@@ -387,7 +387,7 @@ struct RowSlots
     const auto blocked = [&](const Rect<int>& box) -> bool {
       return box.get_min_x() < window.get_min_x() || box.get_max_x() > window.get_max_x()
              || std::ranges::any_of(obstacles, [&](const auto& b) -> bool { return positivePlacementOverlap(box, b); })
-             || std::ranges::any_of(input.blockages, [&](const auto& b) -> bool { return positivePlacementOverlap(box, b.bounds); });
+             || std::ranges::any_of(input.blockages, [&](const auto& b) -> bool { return !b.soft && positivePlacementOverlap(box, b.bounds); });
     };
     if (distance >= limit || conflicts(inserted) || blocked(footprint)) {
       return std::nullopt;

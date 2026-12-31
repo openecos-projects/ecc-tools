@@ -9569,4 +9569,130 @@ TEST(UnifiedCluster, CloseTreeAndBuildClusterLevelMatchWithCertificationReuse)
   EXPECT_DOUBLE_EQ(cached_closed->metrics.routed_wirelength_um, base_closed->metrics.routed_wirelength_um);
 }
 
+TEST(UnifiedCluster, NonConvexMacroBanksPreserveOpenCoreChannelsInEscapeObstacles)
+{
+  const auto master = makeMaster(false, 0.2, 1.0);
+  const std::vector<DriverMaster> masters{master};
+  const ClockRouteSegmentRc rc{.dbu_per_um = 10, .resistance_per_um_ohm = 0.2, .capacitance_per_um_pf = 0.001, .timing_capacitance_per_um_pf = 0.001};
+  const auto timing = StageTimingModel::calibrate(masters, rc, 0.2, 0.5);
+  ASSERT_TRUE(timing.has_value());
+
+  const auto make_env = [&](const std::vector<icts::Rect<int>>& macros) {
+    icts::CellPlacementEnvironment env;
+    env.core = {0, 0, 1000, 1000};
+    env.rows.push_back({.name = "R0",
+                        .site_name = "core",
+                        .origin = {0, 0},
+                        .count_x = 250,
+                        .count_y = 250,
+                        .pitch_x_dbu = 4,
+                        .pitch_y_dbu = 4,
+                        .site_width_dbu = 4,
+                        .site_height_dbu = 4,
+                        .orientation = icts::CellOrientation::kN});
+    for (const auto& box : macros) {
+      env.footprints.push_back({box, true});
+    }
+    return env;
+  };
+  const auto any_overlaps = [](const std::vector<icts::Rect<int>>& boxes, const icts::Rect<int>& probe) {
+    return std::ranges::any_of(boxes, [&](const auto& box) {
+      return box.get_min_x() < probe.get_max_x() && probe.get_min_x() < box.get_max_x() && box.get_min_y() < probe.get_max_y()
+             && probe.get_min_y() < box.get_max_y();
+    });
+  };
+  const auto covers_point
+      = [](const std::vector<icts::Rect<int>>& boxes, const Point<int>& pt) { return std::ranges::any_of(boxes, [&](const auto& box) { return box.contains(pt); }); };
+
+  // 1. L-shaped macro bank with narrow unplaceable 2-dbu gaps (<= min_cell_span = 4).
+  {
+    const auto env = make_env({{0, 0, 200, 400}, {0, 402, 200, 800}, {202, 0, 600, 200}, {602, 0, 1000, 200}});
+    const auto obstacles = icts::clustering::CollectMacroEscapeObstacles(env, *timing);
+    EXPECT_FALSE(any_overlaps(obstacles, {201, 201, 1000, 800}));
+    EXPECT_TRUE(covers_point(obstacles, {100, 401}));  // Vertical gap sealed.
+    EXPECT_TRUE(covers_point(obstacles, {201, 100}));  // Horizontal gap sealed.
+    EXPECT_TRUE(covers_point(obstacles, {601, 100}));  // Horizontal gap sealed.
+  }
+
+  // 2. U-shaped memory bay around an open interior stdcell core [200, 800] x [200, 900].
+  {
+    const auto env = make_env({{0, 0, 200, 900}, {202, 0, 798, 200}, {800, 0, 1000, 900}});
+    const auto obstacles = icts::clustering::CollectMacroEscapeObstacles(env, *timing);
+    EXPECT_FALSE(any_overlaps(obstacles, {201, 201, 799, 900}));
+    EXPECT_TRUE(covers_point(obstacles, {201, 100}));
+    EXPECT_TRUE(covers_point(obstacles, {799, 100}));
+  }
+
+  // 3. Perimeter ring of macro banks around a central stdcell core [200, 800] x [200, 800].
+  {
+    const auto env = make_env({{0, 0, 1000, 200}, {0, 800, 1000, 1000}, {0, 202, 200, 798}, {800, 202, 1000, 798}});
+    const auto obstacles = icts::clustering::CollectMacroEscapeObstacles(env, *timing);
+    EXPECT_FALSE(any_overlaps(obstacles, {201, 201, 799, 799}));
+    EXPECT_TRUE(covers_point(obstacles, {100, 201}));
+    EXPECT_TRUE(covers_point(obstacles, {900, 799}));
+  }
+
+  // 4. Stacked 2x2 rectangular macro array with narrow gaps still collapses cleanly into 1 rectangle.
+  {
+    const auto env = make_env({{100, 100, 300, 300}, {302, 100, 502, 300}, {100, 302, 300, 502}, {302, 302, 502, 502}});
+    const auto obstacles = icts::clustering::CollectMacroEscapeObstacles(env, *timing);
+    ASSERT_EQ(obstacles.size(), 1U);
+    EXPECT_EQ(obstacles.front(), (icts::Rect<int>{100, 100, 502, 502}));
+  }
+}
+
+TEST(UnifiedCluster, RootClosureUsesOpenCoreChannelInsideRingAndUBankMacros)
+{
+  // Perimeter ring of macro banks (narrow 2-dbu gaps <= min_cell_span = 4) enclosing an
+  // open central stdcell core [200, 1800] x [200, 1800], with a narrow 20-dbu gap on the left
+  // so source at (220, 1000) drives sinks inside the central bay across multiple repeater stages.
+  ClusterFixture fixture({220, 1000}, 4U, 2000, 4);
+  auto& input = fixture.input;
+  input.max_cap_pf = 0.08;
+  input.source.cap_limit_pf = 0.08;
+  input.route_rc = {.dbu_per_um = 10, .resistance_per_um_ohm = 0.4, .capacitance_per_um_pf = 0.002, .timing_capacitance_per_um_pf = 0.002};
+  const std::vector<icts::Rect<int>> ring_macros{{0, 0, 2000, 200}, {0, 1800, 2000, 2000}, {0, 202, 200, 1798}, {1800, 202, 2000, 1798}};
+  for (const auto& box : ring_macros) {
+    input.placement.footprints.push_back({box, true});
+    input.placement.blockages.push_back({.bounds = box, .soft = false, .max_density = std::nullopt});
+  }
+  // Place a small interior macro obstacle in the middle of the open core to force buffered leg
+  // evaluation and escape-corner routing INSIDE the ring's central channel.
+  const icts::Rect<int> inner_pillar{900, 880, 1100, 1120};
+  input.placement.footprints.push_back({inner_pillar, true});
+  input.placement.blockages.push_back({.bounds = inner_pillar, .soft = false, .max_density = std::nullopt});
+  for (const auto& box : ring_macros) {
+    const icts::ClockWireRect wire_box{box.get_min_x(), box.get_min_y(), box.get_max_x(), box.get_max_y()};
+    input.obstructions.vertical_blocked.push_back(wire_box);
+    input.obstructions.horizontal_blocked.push_back(wire_box);
+  }
+  const icts::ClockWireRect pillar_box{inner_pillar.get_min_x(), inner_pillar.get_min_y(), inner_pillar.get_max_x(), inner_pillar.get_max_y()};
+  input.obstructions.vertical_blocked.push_back(pillar_box);
+  input.obstructions.horizontal_blocked.push_back(pillar_box);
+
+  fixture.addLoad({1600, 960});
+  fixture.addLoad({1620, 960});
+  fixture.addLoad({1600, 1040});
+  fixture.addLoad({1620, 1040});
+
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing.has_value());
+  const auto obstacles = icts::clustering::CollectMacroEscapeObstacles(input.placement, *timing);
+  EXPECT_FALSE(std::ranges::any_of(obstacles, [](const auto& box) { return box.contains(Point<int>{600, 1000}); }));
+
+  ClusterSynthMetrics metrics;
+  const auto built = ClusterSynthesizer::build(input, &metrics);
+  ASSERT_TRUE(built.summary.success) << "Root closure failed inside perimeter-ring macro bay: " << built.summary.failure_reason;
+  EXPECT_FALSE(built.output.inserted_insts.empty());
+  const icts::Rect<int> open_core{200, 200, 1800, 1800};
+  for (const auto& inst : built.output.inserted_insts) {
+    ASSERT_NE(inst, nullptr);
+    EXPECT_TRUE(open_core.contains(inst->get_location()))
+        << "Buffer escaped outside central open core to (" << inst->get_location().get_x() << ", " << inst->get_location().get_y() << ")";
+  }
+  // Direct Manhattan distance is ~140 um; with a clean route around the 24-um pillar inside the
+  // central bay, total wirelength must stay well below a perimeter-detour blowup.
+  EXPECT_LT(metrics.routed_wirelength_um, 280.0);
+}
+
 }  // namespace

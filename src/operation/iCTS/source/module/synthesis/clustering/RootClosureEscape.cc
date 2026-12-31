@@ -19,11 +19,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
+#include <map>
 #include <optional>
 #include <ranges>
 #include <span>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "ClusterLevel.hh"
@@ -92,32 +95,139 @@ auto appendIntersectionCorners(const Rect<int>& a, const Rect<int>& b, int margi
 
 namespace {
 
-auto mergeMacroEscapeObstacles(std::vector<Rect<int>>& obstacles, int gap_pad) -> void
+auto rectilinearHorizontalStrips(std::span<const Rect<int>> input) -> std::vector<Rect<int>>
 {
-  const auto mergeable = [gap_pad](const Rect<int>& a, const Rect<int>& b) -> bool {
-    const bool same_x = a.get_min_x() == b.get_min_x() && a.get_max_x() == b.get_max_x();
-    const bool same_y = a.get_min_y() == b.get_min_y() && a.get_max_y() == b.get_max_y();
-    const auto y_gap = std::max(0, std::max(a.get_min_y(), b.get_min_y()) - std::min(a.get_max_y(), b.get_max_y()));
-    const auto x_gap = std::max(0, std::max(a.get_min_x(), b.get_min_x()) - std::min(a.get_max_x(), b.get_max_x()));
-    return (same_x && y_gap <= gap_pad) || (same_y && x_gap <= gap_pad);
-  };
-  bool merged = true;
-  while (merged) {
-    merged = false;
-    for (std::size_t i = 0U; i < obstacles.size() && !merged; ++i) {
-      for (std::size_t j = i + 1U; j < obstacles.size(); ++j) {
-        if (!mergeable(obstacles[i], obstacles[j])) {
-          continue;
-        }
-        const auto& a = obstacles[i];
-        const auto& b = obstacles[j];
-        obstacles[i] = Rect<int>{std::min(a.get_min_x(), b.get_min_x()), std::min(a.get_min_y(), b.get_min_y()), std::max(a.get_max_x(), b.get_max_x()),
-                                 std::max(a.get_max_y(), b.get_max_y())};
-        obstacles.erase(obstacles.begin() + static_cast<std::ptrdiff_t>(j));
-        merged = true;
-        break;
+  if (input.empty()) {
+    return {};
+  }
+  std::vector<int> ys;
+  ys.reserve(input.size() * 2U);
+  for (const auto& box : input) {
+    if (box.get_max_x() > box.get_min_x() && box.get_max_y() > box.get_min_y()) {
+      ys.push_back(box.get_min_y());
+      ys.push_back(box.get_max_y());
+    }
+  }
+  if (ys.size() < 2U) {
+    return {};
+  }
+  std::ranges::sort(ys);
+  ys.erase(std::ranges::unique(ys).begin(), ys.end());
+
+  std::vector<Rect<int>> sorted(input.begin(), input.end());
+  std::erase_if(sorted, [](const Rect<int>& box) { return box.get_max_x() <= box.get_min_x() || box.get_max_y() <= box.get_min_y(); });
+  std::ranges::sort(sorted, {}, &Rect<int>::get_min_y);
+
+  std::vector<Rect<int>> result;
+  std::vector<Rect<int>> active;
+  std::size_t next_box = 0U;
+  std::map<std::pair<int, int>, int> open_strips;
+  std::vector<std::pair<int, int>> spans;
+  std::vector<std::pair<int, int>> merged_spans;
+
+  for (std::size_t idx = 0U; idx + 1U < ys.size(); ++idx) {
+    const int y_lo = ys[idx];
+    const int y_hi = ys[idx + 1U];
+    if (y_hi <= y_lo) {
+      continue;
+    }
+    std::erase_if(active, [y_lo](const Rect<int>& box) { return box.get_max_y() <= y_lo; });
+    while (next_box < sorted.size() && sorted[next_box].get_min_y() <= y_lo) {
+      if (sorted[next_box].get_max_y() > y_lo) {
+        active.push_back(sorted[next_box]);
+      }
+      ++next_box;
+    }
+    spans.clear();
+    for (const auto& box : active) {
+      spans.emplace_back(box.get_min_x(), box.get_max_x());
+    }
+    std::ranges::sort(spans);
+    merged_spans.clear();
+    for (const auto& span : spans) {
+      if (merged_spans.empty() || span.first > merged_spans.back().second) {
+        merged_spans.push_back(span);
+      } else {
+        merged_spans.back().second = std::max(merged_spans.back().second, span.second);
       }
     }
+    for (auto it = open_strips.begin(); it != open_strips.end();) {
+      if (!std::ranges::binary_search(merged_spans, it->first)) {
+        result.emplace_back(it->first.first, it->second, it->first.second, y_lo);
+        it = open_strips.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (const auto& span : merged_spans) {
+      open_strips.try_emplace(span, y_lo);
+    }
+  }
+  for (const auto& [span, start_y] : open_strips) {
+    result.emplace_back(span.first, start_y, span.second, ys.back());
+  }
+  return result;
+}
+
+auto sealAxisGaps(std::vector<Rect<int>>& boxes, int gap_pad, bool horizontal_gap) -> void
+{
+  if (gap_pad <= 0 || boxes.size() < 2U) {
+    return;
+  }
+  std::vector<Rect<int>> fillers;
+  if (horizontal_gap) {
+    std::ranges::sort(boxes, {}, &Rect<int>::get_min_x);
+    for (std::size_t i = 0U; i < boxes.size(); ++i) {
+      const auto& a = boxes[i];
+      const auto limit_x = static_cast<std::int64_t>(a.get_max_x()) + gap_pad;
+      for (std::size_t j = i + 1U; j < boxes.size() && boxes[j].get_min_x() <= limit_x; ++j) {
+        const auto& b = boxes[j];
+        if (b.get_min_x() <= a.get_max_x()) {
+          continue;
+        }
+        const int oy0 = std::max(a.get_min_y(), b.get_min_y());
+        const int oy1 = std::min(a.get_max_y(), b.get_max_y());
+        if (oy1 > oy0) {
+          fillers.emplace_back(a.get_max_x(), oy0, b.get_min_x(), oy1);
+        }
+      }
+    }
+  } else {
+    std::ranges::sort(boxes, {}, &Rect<int>::get_min_y);
+    for (std::size_t i = 0U; i < boxes.size(); ++i) {
+      const auto& a = boxes[i];
+      const auto limit_y = static_cast<std::int64_t>(a.get_max_y()) + gap_pad;
+      for (std::size_t j = i + 1U; j < boxes.size() && boxes[j].get_min_y() <= limit_y; ++j) {
+        const auto& b = boxes[j];
+        if (b.get_min_y() <= a.get_max_y()) {
+          continue;
+        }
+        const int ox0 = std::max(a.get_min_x(), b.get_min_x());
+        const int ox1 = std::min(a.get_max_x(), b.get_max_x());
+        if (ox1 > ox0) {
+          fillers.emplace_back(ox0, a.get_max_y(), ox1, b.get_min_y());
+        }
+      }
+    }
+  }
+  boxes.insert(boxes.end(), fillers.begin(), fillers.end());
+}
+
+auto mergeMacroEscapeObstacles(std::vector<Rect<int>>& obstacles, int gap_pad) -> void
+{
+  // Compute an exact gap-sealed rectilinear union rather than merging pairs into
+  // their outer AABB, so concave L/U/ring macro banks keep central stdcell bays open.
+  if (obstacles.empty()) {
+    return;
+  }
+  obstacles = rectilinearHorizontalStrips(obstacles);
+  if (gap_pad > 0 && obstacles.size() > 1U) {
+    sealAxisGaps(obstacles, gap_pad, true);
+    obstacles = rectilinearHorizontalStrips(obstacles);
+    sealAxisGaps(obstacles, gap_pad, false);
+    obstacles = rectilinearHorizontalStrips(obstacles);
+    sealAxisGaps(obstacles, gap_pad, true);
+    obstacles = rectilinearHorizontalStrips(obstacles);
   }
 }
 
