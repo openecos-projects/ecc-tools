@@ -57,7 +57,7 @@ void names(const Files& files, const std::string& suffix)
   auto* other = reloaded.get_design()->get_instance_list()->find_instance("assign");
   require(other && other->get_pin("input")->get_net()->get_net_name() == "literal[0]", "literal brackets became a bus");
 }
-void openBus(const Files& files)
+void openBus(const Files& files, bool lec_clean)
 {
   idb::IdbLayout layout;
   auto* master = layout.get_cell_master_list()->set_cell_master("BUS");
@@ -76,7 +76,7 @@ void openBus(const Files& files)
   {
     std::set<std::string> excluded;
     idb::VerilogWriter writer(saved.c_str(), excluded, *original.get_design(), true);
-    writer.writeModule();
+    writer.writeModule({lec_clean, {}});
   }
   idb::IdbDefService reloaded(&layout);
   require(idb::VerilogRead(&reloaded).createDbAutoTop(saved.string()), "open bus roundtrip failed");
@@ -139,6 +139,42 @@ void connectedPowerPins(const Files& files)
   require(cell->get_pin("AVDD")->get_net() == reloaded.get_design()->get_io_pin_list()->find_pin("vdd")->get_net(), "power net changed");
   require(cell->get_pin("AVSS")->get_net() == reloaded.get_design()->get_io_pin_list()->find_pin("vss")->get_net(), "ground net changed");
 }
+void lecExport(const Files& files)
+{
+  idb::IdbLayout layout;
+  for (const auto* name : {"BUF", "IO", "FILL"}) {
+    auto* master = layout.get_cell_master_list()->set_cell_master(name);
+    master->add_term("NC")->set_direction(idb::IdbConnectDirection::kOutput);
+    auto* supply = master->add_term("VDD");
+    supply->set_direction(idb::IdbConnectDirection::kInOut);
+    supply->set_type(idb::IdbConnectType::kPower);
+  }
+  const auto input = files.directory / "lec.v";
+  {
+    std::ofstream file(input);
+    file << "module top(inout p); BUF b(.NC(),.VDD(p)); IO i(.VDD(p)); FILL f(.VDD(p)); endmodule";
+  }
+  idb::IdbDefService service(&layout);
+  require(idb::VerilogRead(&service).createDbAutoTop(input.string()), "LEC fixture failed");
+  const auto saved = files.directory / "lec_saved.v";
+  idb::VerilogWriter writer(saved.c_str(), {"FILL"}, *service.get_design(), false);
+  auto save = [&](const idb::VerilogLecOptions& options) {
+    writer.writeModule(options);
+    require(bool(idb::verilog::readFile(saved.string())), "invalid LEC Verilog");
+    std::ifstream file(saved);
+    return std::string(std::istreambuf_iterator<char>(file), {});
+  };
+  const auto original = save({});
+  require(original.find(".NC()") != std::string::npos, "default export lost open pin");
+  const auto no_lib = save({true, {}});
+  require(no_lib.find(".NC(") == std::string::npos && no_lib.find("BUF b (.VDD(p))") != std::string::npos,
+          "without Liberty only open pins should be removed");
+  const auto clean = save({true, {{"BUF", "VDD"}}});
+  require(clean.find("BUF b ()") != std::string::npos && clean.find("IO i (.VDD(p))") != std::string::npos,
+          "supply filtering must be scoped to the Liberty cell");
+  require(clean.find("FILL") == std::string::npos, "excluded physical cell exported");
+  require(save({}) == original, "LEC export changed the default netlist");
+}
 void outputError(const Files& files)
 {
   idb::IdbLayout layout;
@@ -162,9 +198,11 @@ int main()
     Files files;
     names(files, ".v");
     names(files, ".v.gz");
-    openBus(files);
+    openBus(files, false);
+    openBus(files, true);
     dollarMaster(files);
     connectedPowerPins(files);
+    lecExport(files);
     outputError(files);
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

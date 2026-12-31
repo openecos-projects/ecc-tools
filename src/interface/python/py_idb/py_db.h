@@ -40,7 +40,7 @@ bool initVcd(const std::filesystem::path& vcd_path);
 bool saveDef(const std::filesystem::path& def_name);
 bool saveMacroTCL(const std::filesystem::path& tcl_name);
 bool saveNetList(const std::filesystem::path& netlist_path, std::set<std::string> exclude_cell_names = {},
-                 bool is_add_space_for_escape_name = false);
+                 bool is_add_space_for_escape_name = false, bool lec_clean = false, const std::vector<std::string>& liberty_files = {});
 bool saveGDSII(const std::filesystem::path& gds_name, const std::filesystem::path& layer_map_path);
 bool saveJson(const std::filesystem::path& path);
 bool exportGeometryDrcDisplay(const std::filesystem::path& output_path);

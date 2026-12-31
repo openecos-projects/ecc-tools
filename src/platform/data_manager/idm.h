@@ -156,7 +156,8 @@ class DataManager
   bool saveDef(string def_path);
   bool saveLef(string lef_path);
   bool saveMacroTCL(string tcl_path);
-  void saveVerilog(string verilog_path, std::set<std::string>&& exclude_cell_names = {}, bool is_add_space_for_escape_name = false);
+  void saveVerilog(string verilog_path, std::set<std::string>&& exclude_cell_names = {}, bool is_add_space_for_escape_name = false,
+                   bool lec_clean = false, const vector<string>& liberty_files = {});
   bool saveGDSII(string path, string layer_map_path = "");
   bool saveJSON(string path, string options);
   bool saveData(string data_path);

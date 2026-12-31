@@ -31,8 +31,10 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <stdexcept>
 
 #include "idm.h"
+#include "liberty/Lib.hh"
 
 namespace idm {
 
@@ -107,13 +109,27 @@ bool DataManager::saveMacroTCL(string tcl_path)
 }
 
 void DataManager::saveVerilog(string verilog_path, std::set<std::string>&& exclude_cell_names /*={}*/,
-                              bool is_add_space_for_escape_name /*=false*/)
+                              bool is_add_space_for_escape_name, bool lec_clean, const vector<string>& liberty_files)
 {
   if (_idb_builder == nullptr || _idb_lef_service == nullptr || _layout == nullptr) {
     ECCLOG.warn(ecc::Loc::current(), "idb_builder error.");
     return;
   }
-  return _idb_builder->saveVerilog(verilog_path, exclude_cell_names, is_add_space_for_escape_name);
+  idb::VerilogLecOptions lec;
+  lec.enabled = lec_clean;
+  if (!liberty_files.empty()) {
+    if (!lec_clean)
+      throw std::invalid_argument("liberty_files requires lec_clean=True");
+    // Load privately so exporting cannot replace the active timing libraries.
+    const auto generation = loadLiberty(liberty_files);
+    if (!generation)
+      throw std::runtime_error("Failed to load Liberty files for LEC export");
+    for (const auto& library : generation->get_libraries())
+      for (const auto& cell : library->get_cells())
+        for (const auto& pin : cell->get_supply_pins())
+          lec.pg_pins.emplace(cell->get_cell_name(), pin.first);
+  }
+  _idb_builder->saveVerilog(verilog_path, exclude_cell_names, is_add_space_for_escape_name, lec);
 }
 
 bool DataManager::saveGDSII(string path, string layer_map_path /* = "" */)

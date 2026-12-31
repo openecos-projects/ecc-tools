@@ -76,7 +76,10 @@ struct ExportPort
 class Serializer
 {
  public:
-  Serializer(IdbDesign& design, const std::set<std::string>& excluded) : _design(design), _excluded(excluded) {}
+  Serializer(IdbDesign& design, const std::set<std::string>& excluded, const VerilogLecOptions& lec)
+      : _design(design), _excluded(excluded), _lec(lec)
+  {
+  }
   void run(Output& out)
   {
     prepareNames();
@@ -177,6 +180,10 @@ class Serializer
         ports.push_back({term->get_name(),
                          {term->get_name()},
                          term->get_type() == IdbConnectType::kPower || term->get_type() == IdbConnectType::kGround});
+    // Resolve Liberty supply pins once per master. LEF POWER/GROUND alone is insufficient.
+    if (_lec.enabled) {
+      std::erase_if(ports, [&](const ExportPort& port) { return _lec.pg_pins.contains({master.get_name(), port.name}); });
+    }
     std::sort(ports.begin(), ports.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
     return _interfaces.emplace(&master, std::move(ports)).first->second;
   }
@@ -195,7 +202,7 @@ class Serializer
         connected |= net != nullptr;
       }
       // Preserve explicit signal-net connections even on LEF POWER/GROUND terms.
-      if (port.power && !connected)
+      if (!connected && (port.power || _lec.enabled))
         continue;
       if (!connections.empty())
         connections += ", ";
@@ -224,6 +231,7 @@ class Serializer
   }
   IdbDesign& _design;
   const std::set<std::string>& _excluded;
+  const VerilogLecOptions& _lec;
   std::vector<IdbPin*> _ports;
   std::unordered_map<IdbCellMaster*, std::vector<ExportPort>> _interfaces;
   std::unordered_set<std::string> _port_names;
@@ -234,12 +242,12 @@ VerilogWriter::VerilogWriter(const char* file_name, const std::set<std::string>&
     : _file_name(file_name ? file_name : ""), _exclude_cell_names(excluded), _design(design)
 {
 }
-void VerilogWriter::writeModule()
+void VerilogWriter::writeModule(const VerilogLecOptions& lec)
 {
   std::string error;
   try {
     Output output(_file_name);
-    Serializer(_design, _exclude_cell_names).run(output);
+    Serializer(_design, _exclude_cell_names, lec).run(output);
     output.finish();
   } catch (const std::exception& exception) {
     error = exception.what();

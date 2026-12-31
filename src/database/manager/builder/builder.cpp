@@ -406,11 +406,12 @@ bool IdbBuilder::saveLef(string file)
   return def_writer->writeDb(file.c_str());
 }
 
-void IdbBuilder::saveVerilog(std::string verilog_file_name, std::set<std::string>& exclude_cell_names, bool is_add_space_for_escape_name)
+void IdbBuilder::saveVerilog(std::string verilog_file_name, std::set<std::string>& exclude_cell_names, bool is_add_space_for_escape_name,
+                             const VerilogLecOptions& lec)
 {
   IdbDesign* idb_design = _def_service->get_design();
   VerilogWriter writer(verilog_file_name.c_str(), exclude_cell_names, *idb_design, is_add_space_for_escape_name);
-  writer.writeModule();
+  writer.writeModule(lec);
 }
 
 bool IdbBuilder::saveGDSII(string file, string layer_map_path /* = "" */)
