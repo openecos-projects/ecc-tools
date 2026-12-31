@@ -21,10 +21,112 @@ std::unique_ptr<ITimingBackend> createIstaIncBackend(DesignView& design, EventBu
 // EventBus Listener Hooks
 // ============================================================================
 
-void IstaIncBackend::onMasterChanged(InstId inst, MasterId old_master, MasterId) {
+bool IstaIncBackend::hasBoundaryRoles(MasterId mid) const {
+  if (mid >= master_models.size()) return true;
+  const auto& mm = master_models[mid];
+  return !mm.valid || mm.is_sequential || mm.is_clock_gating || !mm.check_data_ports.empty() ||
+         !mm.async_check_data_ports.empty() || std::ranges::any_of(mm.ports, [](const auto& entry) {
+           return entry.second.is_clock[0] || entry.second.is_clock[1];
+         });
+}
+
+bool IstaIncBackend::changesBoundaries(MasterId old_mid, MasterId new_mid) const {
+  if (old_mid == new_mid) return false;
+  if (!hasBoundaryRoles(old_mid) && !hasBoundaryRoles(new_mid)) return false;
+  if (old_mid >= master_models.size() || new_mid >= master_models.size()) return true;
+  const auto& a = master_models[old_mid];
+  const auto& b = master_models[new_mid];
+  return a.equiv_sig.empty() || a.equiv_sig != b.equiv_sig || a.is_sequential != b.is_sequential ||
+         a.is_clock_gating != b.is_clock_gating || a.is_falling_edge != b.is_falling_edge;
+}
+
+bool IstaIncBackend::affectsCaseValues(InstId iid, MasterId mid) const {
+  if (mid < master_models.size()) {
+    const auto& mm = master_models[mid];
+    if (mm.has_conditional_timing || mm.has_constant_output) return true;
+  }
+  if (live_pin_const.empty()) return false;
+  for (auto pin : design.instPins(iid))
+    if (live_pin_const.contains(pin) || live_net_const.contains(design.pinNet(pin))) return true;
+  return false;
+}
+
+bool IstaIncBackend::clockPinCapChanged(MasterId old_mid, MasterId new_mid, std::string_view term) const {
+  auto port = [&](MasterId mid) -> const PortModel* {
+    if (mid >= master_models.size() || !master_models[mid].valid) return nullptr;
+    const auto& ports = master_models[mid].ports;
+    const auto it = ports.find(std::string(term));
+    return it == ports.end() ? nullptr : &it->second;
+  };
+  const auto* a = port(old_mid);
+  const auto* b = port(new_mid);
+  if (!a || !b) return true;
+  for (int m = 0; m < 2; ++m)
+    for (int r = 0; r < 2; ++r)
+      if (std::abs(a->cap_f[m][r] - b->cap_f[m][r]) > 1e-21f) return true;
+  return false;
+}
+
+void IstaIncBackend::resetTopologyCursor() {
+  synced_inst_master.assign(design.numInstSlots(), kInvalidId);
+  for (InstId iid = 0; iid < synced_inst_master.size(); ++iid)
+    if (design.isInstAlive(iid)) synced_inst_master[iid] = design.instMaster(iid);
+  reconciled_topo_seq = design.topologyMutationSeq();
+}
+
+void IstaIncBackend::reconcilePausedTopologyMutations(bool advance_cursor) {
+  if (design.topologyMutationSeq() == reconciled_topo_seq) return;
+  auto seq = reconciled_topo_seq;
+  std::vector<InstId> insts;
+  std::vector<NetId> nets;
+  const bool covered = design.collectTopologyMutationsSince(seq, insts, nets);
+  if (advance_cursor) reconciled_topo_seq = seq;
+  if (!covered) {
+    boundaries_dirty = topo_dirty = drv_sets_dirty = metrics_dirty = true;
+    if (advance_cursor) resetTopologyCursor();
+    for (NetId net = 0; net < net_caches.size(); ++net) markDirtyNet(net);
+    return;
+  }
+  // Replay only transitions the callbacks have not already applied. A pin
+  // rewire logs the old and new nets, independently of the instance log.
+  for (auto iid : insts) {
+    const auto old_mid = iid < synced_inst_master.size() ? synced_inst_master[iid] : kInvalidId;
+    const auto new_mid = design.isInstAlive(iid) ? design.instMaster(iid) : kInvalidId;
+    if (old_mid == new_mid) continue;
+    if (old_mid == kInvalidId) onInstCreated(iid, new_mid);
+    else if (new_mid == kInvalidId) onInstDestroyed(iid);
+    else onMasterChanged(iid, old_mid, new_mid);
+  }
+  if (!nets.empty()) through_cache.clear();
+  for (auto net : nets) {
+    markDirtyNet(net);
+    boundaries_dirty = topo_dirty = true;
+  }
+}
+
+bool IstaIncBackend::touchesBoundary(PinId pin, NetId net) const {
+  if (design.pinIsIoPort(pin) || isClockNetEffective(net) || boundaries.contains(pin)) return true;
+  if (pin < pin_states.size()) {
+    const auto& ps = pin_states[pin];
+    if (ps.is_clock || ps.is_endpoint || ps.is_startpoint) return true;
+  }
+  const auto iid = design.pinInst(pin);
+  const auto mid = design.instMaster(iid);
+  return hasBoundaryRoles(mid) || live_net_const.contains(net) || live_pin_const.contains(pin) ||
+         live_clock_insts.contains(iid) || affectsCaseValues(iid, mid);
+}
+
+void IstaIncBackend::onMasterChanged(InstId inst, MasterId old_master, MasterId new_master) {
+  if (inst >= synced_inst_master.size()) synced_inst_master.resize(inst + 1, kInvalidId);
+  // The callback's old master may itself be an unseen paused replacement.
+  const MasterId base_master = synced_inst_master[inst];
+  if (base_master == kInvalidId || changesBoundaries(base_master, new_master) ||
+      changesBoundaries(old_master, new_master) || live_clock_insts.contains(inst) ||
+      affectsCaseValues(inst, base_master) || affectsCaseValues(inst, old_master) || affectsCaseValues(inst, new_master))
+    boundaries_dirty = topo_dirty = true;
   for (auto& frame : trial_stack) {
     if (frame.saved_inst_set.insert(inst).second) {
-      frame.saved_insts.push_back(SavedInstSnapshot{inst, old_master, design.instLocation(inst)});
+      frame.saved_insts.push_back(SavedInstSnapshot{inst, design.instLocation(inst)});
     }
   }
   dirty_insts.insert(inst);
@@ -33,31 +135,44 @@ void IstaIncBackend::onMasterChanged(InstId inst, MasterId old_master, MasterId)
     syncPinMasterState(pid);
     const NetId nid = design.pinNet(pid);
     if (nid == kInvalidId) continue;
-    // Do not trigger full-chip clock tree re-propagation when a sequential sink
-    // cell is resized; only mark a clock net dirty if its clock driver changes.
-    if (isClockNetEffective(nid) && design.pinDir(pid) != PinDir::kOutput) continue;
-    dirty_nets.insert(nid);
-    saveNet(nid);
-    if (nid < net_caches.size()) net_caches[nid].rc_eval_dirty = true;
+    if (design.pinDir(pid) != PinDir::kOutput && isClockNetEffective(nid)) {
+      const auto term = design.pinTermName(pid);
+      const bool changed = base_master == kInvalidId || clockPinCapChanged(base_master, new_master, term) ||
+                           clockPinCapChanged(old_master, new_master, term);
+      if (isClockNetEffectiveBoth(nid) && (!changed || !propagated_clock)) {
+        if (changed) {
+          saveNet(nid);
+          if (nid < net_caches.size()) net_caches[nid].rc_eval_dirty = true;
+        }
+        continue;
+      }
+      if (changed)
+        for (auto& frame : trial_stack) frame.requires_full = true;
+    }
+    markDirtyNet(nid);
   }
+  synced_inst_master[inst] = new_master;
   metrics_dirty = true;
 }
 
 void IstaIncBackend::onInstMoved(InstId inst, PointDbu old_loc, Orient, PointDbu, Orient) {
   for (auto& frame : trial_stack) {
     if (frame.saved_inst_set.insert(inst).second) {
-      frame.saved_insts.push_back(SavedInstSnapshot{inst, design.instMaster(inst), old_loc});
+      frame.saved_insts.push_back(SavedInstSnapshot{inst, old_loc});
     }
   }
   for (PinId pid : design.instPins(inst)) {
     const NetId nid = design.pinNet(pid);
     if (nid == kInvalidId) continue;
-    if (isClockNetEffective(nid) && design.pinDir(pid) != PinDir::kOutput) continue;
+    if (isClockNetEffectiveBoth(nid) && design.pinDir(pid) != PinDir::kOutput) continue;
     dirty_nets.insert(nid);
   }
 }
 
-void IstaIncBackend::onInstCreated(InstId inst, MasterId) {
+void IstaIncBackend::onInstCreated(InstId inst, MasterId master) {
+  if (inst >= synced_inst_master.size()) synced_inst_master.resize(inst + 1, kInvalidId);
+  synced_inst_master[inst] = master;
+  if (hasBoundaryRoles(master) || affectsCaseValues(inst, master)) boundaries_dirty = true;
   through_cache.clear();
   saveDrv();
   ensureSlotCapacities();
@@ -73,6 +188,12 @@ void IstaIncBackend::onInstCreated(InstId inst, MasterId) {
 }
 
 void IstaIncBackend::onInstDestroyed(InstId inst) {
+  // Destroy callbacks can arrive after the instance slot has become invalid.
+  const auto old_mid = inst < synced_inst_master.size() ? synced_inst_master[inst] : kInvalidId;
+  if (hasBoundaryRoles(old_mid) || affectsCaseValues(inst, old_mid) || live_clock_insts.contains(inst)) boundaries_dirty = true;
+  for (PinId pin : design.instPins(inst))
+    if (touchesBoundary(pin, design.pinNet(pin))) boundaries_dirty = true;
+  if (inst < synced_inst_master.size()) synced_inst_master[inst] = kInvalidId;
   through_cache.clear();
   saveDrv();
   dirty_insts.erase(inst);
@@ -113,7 +234,7 @@ void IstaIncBackend::onNetDestroyed(NetId net) {
 }
 
 void IstaIncBackend::onPinConnected(PinId pin, NetId net) {
-  saveConnection(pin, kInvalidId);
+  if (touchesBoundary(pin, net)) boundaries_dirty = true;
   through_cache.clear();
   savePin(pin);
   ensureSlotCapacities();
@@ -127,7 +248,7 @@ void IstaIncBackend::onPinConnected(PinId pin, NetId net) {
 }
 
 void IstaIncBackend::onPinDisconnected(PinId pin, NetId net) {
-  saveConnection(pin, net);
+  if (touchesBoundary(pin, net)) boundaries_dirty = true;
   through_cache.clear();
   savePin(pin);
   dirty_nets.insert(net);
@@ -152,14 +273,15 @@ void IstaIncBackend::onFullResync() {
 bool IstaIncBackend::attachFromIsta(ista::Database* max_db_in, ista::DelayCalculator* max_dcalc_in,
                                     ista::Database* min_db_in, ista::DelayCalculator* min_dcalc_in) {
   if (!max_db_in || !design.isAttached()) return false;
-  if (attached) bus.unsubscribe(this);
+  const bool was_attached = attached;
   owned_min_liberty.reset();
   max_db = max_db_in;
   max_dcalc = max_dcalc_in;
   min_db = min_db_in;
   min_dcalc = min_dcalc_in;
   attached = true;
-  bus.subscribe(this);
+  if (!was_attached) bus.subscribe(this);
+  captureAuthoritativeSupplyTies();
   rebuildAll();
   return true;
 }
@@ -170,12 +292,20 @@ bool IstaIncBackend::loadMinCornerLiberty(const std::vector<std::string>& min_li
 
 void IstaIncBackend::detach() {
   if (!attached) return;
+  if (design.isAttached()) design.clearMasterSequentialOverrides(this);
   bus.unsubscribe(this);
   attached = false;
   dual_corner = false;
   boundaries.clear();
+  auth_supply_ties.clear();
+  live_pin_const.clear();
+  live_net_const.clear();
+  live_clock_insts.clear();
+  synced_inst_master.clear();
+  reconciled_topo_seq = 0;
   through_cache.clear();
-  propagated_clock_nets.clear();
+  for (auto& nets : propagated_clock_nets) nets.clear();
+  design_clock_nets.clear();
   max_db = nullptr;
   max_dcalc = nullptr;
   min_db = nullptr;
@@ -185,6 +315,7 @@ void IstaIncBackend::detach() {
   clk_nodes.clear();
   net_caches.clear();
   topo_order.clear();
+  loop_cut_edges.clear();
   endpoints.clear();
   startpoints.clear();
   dirty_nets.clear();
@@ -201,6 +332,7 @@ bool IstaIncBackend::hasDualCorner() const { return dual_corner; }
 
 void IstaIncBackend::syncFromAuthoritativeSta() {
   if (!attached) return;
+  captureAuthoritativeSupplyTies();
   rebuildAll();
 }
 
@@ -311,6 +443,19 @@ const IstaIncBackend::PathLane* IstaIncBackend::worstLane(PinId pin, int m, int 
   return worst;
 }
 
+const IstaIncBackend::PathLane* IstaIncBackend::worstEndpointLane(PinId pin, int m, int rf) const {
+  if (!attached || pin >= pin_states.size() || !design.isPinAlive(pin)) return nullptr;
+  const PathLane* worst = nullptr;
+  for (int r = 0; r < 2; ++r) {
+    if (rf >= 0 && r != rf) continue;
+    for (const auto& lane : pin_states[pin].lanes[m][r]) {
+      if (!std::isfinite(lane.endpoint_required_s)) continue;
+      if (lane.endpointSlack(m) < (worst ? worst->endpointSlack(m) : kPosInf)) worst = &lane;
+    }
+  }
+  return worst;
+}
+
 float IstaIncBackend::pinSlack(PinId pin, CornerMode mode, RiseFall rf) const {
   const auto* lane = worstLane(pin, modeIdx(mode), rfIdx(rf));
   return lane ? lane->slack(modeIdx(mode)) : kPosInf;
@@ -319,6 +464,13 @@ float IstaIncBackend::pinSlack(PinId pin, CornerMode mode, RiseFall rf) const {
 float IstaIncBackend::pinWorstSlack(PinId pin, CornerMode mode) const {
   const auto* lane = worstLane(pin, modeIdx(mode));
   return lane ? lane->slack(modeIdx(mode)) : kPosInf;
+}
+
+float IstaIncBackend::endpointWorstSlack(PinId pin, CornerMode mode) const {
+  if (!attached || pin >= pin_states.size() || !design.isPinAlive(pin)) return kPosInf;
+  if (!pin_states[pin].is_endpoint) return pinWorstSlack(pin, mode);
+  const auto* lane = worstEndpointLane(pin, modeIdx(mode));
+  return lane ? lane->endpointSlack(modeIdx(mode)) : kPosInf;
 }
 
 PinPathTiming IstaIncBackend::pinWorstPathTiming(PinId pin, CornerMode mode) const {
@@ -392,15 +544,15 @@ std::vector<PathEndSummary> IstaIncBackend::findPathEnds(CornerMode mode,
     if (!design.isPinAlive(ep) || ep >= pin_states.size()) continue;
     for (int r = 0; r < 2; ++r) {
       const RiseFall rf = (r == 0) ? RiseFall::kRise : RiseFall::kFall;
-      const auto* lane = worstLane(ep, m, r);
+      const auto* lane = worstEndpointLane(ep, m, r);
       if (!lane) continue;
       PathEndSummary sum;
       sum.endpoint_pin = ep;
       sum.mode = mode;
       sum.rf = rf;
       sum.arrival_s = lane->arrival_s;
-      sum.required_s = lane->required_s;
-      sum.slack_s = lane->slack(m);
+      sum.required_s = lane->endpoint_required_s;
+      sum.slack_s = lane->endpointSlack(m);
       out.push_back(std::move(sum));
     }
   }
@@ -411,7 +563,7 @@ std::vector<PathEndSummary> IstaIncBackend::findPathEnds(CornerMode mode,
 
   for (auto& p : out) {
     PinId cur = p.endpoint_pin;
-    const auto* lane = worstLane(cur, m, rfIdx(p.rf));
+    const auto* lane = worstEndpointLane(cur, m, rfIdx(p.rf));
     std::unordered_set<PinId> seen;
     while (lane && seen.insert(cur).second) {
       p.path_pins.push_back(cur);
@@ -470,7 +622,7 @@ std::vector<TimingFaninArc> IstaIncBackend::pinFaninArcs(PinId pin, CornerMode m
   if (design.pinDir(pin) == PinDir::kInput ||
       (design.pinIsIoPort(pin) && design.pinDir(pin) == PinDir::kOutput)) {
     const NetId nid = design.pinNet(pin);
-    if (nid != kInvalidId && design.isNetAlive(nid) && !isClockNetEffective(nid)) {
+    if (nid != kInvalidId && design.isNetAlive(nid) && !isClockNetEffectiveBoth(nid)) {
       const PinId drv = design.netDriverPin(nid);
       if (drv != kInvalidId && drv != pin && design.isPinAlive(drv)) {
         const float wd = delay(drv);
@@ -496,7 +648,10 @@ std::vector<TimingFaninArc> IstaIncBackend::pinFaninArcs(PinId pin, CornerMode m
           !seen.insert(in_pin).second) {
         continue;
       }
-      const bool is_comb = (!arc.is_clock_arc && !mm.is_sequential && !mm.is_clock_gating);
+      const auto comb = [&](int m) {
+        return !mm.is_clock_gating_corner[m] && !mm.is_sequential_corner[m] && arc.has_corner_arc[m] && !arc.is_clock_arc[m];
+      };
+      const bool is_comb = comb(0) || comb(1) || arc.anyCombDataArc();
       const float d = delay(in_pin);
       out.push_back(TimingFaninArc{in_pin, d, /*is_wire=*/false, is_comb});
     }
@@ -519,6 +674,10 @@ bool IstaIncBackend::isStartpointPin(PinId pin) const {
 }
 bool IstaIncBackend::isClockPin(PinId pin) const {
   return attached && pin < pin_states.size() && pin_states[pin].is_clock;
+}
+
+bool IstaIncBackend::isClockPin(PinId pin, CornerMode mode) const {
+  return attached && pin < pin_states.size() && pin_states[pin].is_clock_corner[modeIdx(mode)];
 }
 bool IstaIncBackend::isClockNet(NetId net) const {
   return attached && isClockNetEffective(net);
@@ -585,6 +744,31 @@ bool IstaIncBackend::isMasterClockGating(MasterId master) const {
 
 bool IstaIncBackend::isMasterThreeState(MasterId master) const {
   return attached && master < master_models.size() && master_models[master].is_three_state;
+}
+
+bool IstaIncBackend::isPinThreeState(PinId pin) const {
+  if (!attached || !design.isPinAlive(pin)) return false;
+  if (design.pinDir(pin) == PinDir::kInout) return true;
+  if (design.pinIsIoPort(pin)) return false;
+  const InstId inst = design.pinInst(pin);
+  if (inst == kInvalidId || !design.isInstAlive(inst)) return false;
+  const MasterId mid = design.instMaster(inst);
+  if (mid >= master_models.size()) return false;
+  const auto& mm = master_models[mid];
+  if (!mm.is_three_state) return false;
+  auto matches = [&](const std::string& term) {
+    if (mm.three_state_ports.contains(term)) return true;
+    if (auto pit = mm.ports.find(term); pit != mm.ports.end() && pit->second.is_three_state) return true;
+    for (const auto& bus : mm.three_state_buses)
+      if (isBusMember(term, bus)) return true;
+    return false;
+  };
+  const std::string term(design.pinTermName(pin));
+  return matches(term) || (term.find('\\') != std::string::npos && matches(unescapePortName(term)));
+}
+
+bool IstaIncBackend::isMasterMacro(MasterId master) const {
+  return attached && master < master_models.size() && master_models[master].is_macro;
 }
 
 float IstaIncBackend::masterPinCap(MasterId master, std::string_view term_name, CornerMode mode,
@@ -773,8 +957,8 @@ std::vector<CellArcNldm> IstaIncBackend::masterNldmArcs(MasterId master, CornerM
   };
 
   for (const auto& cam : mm.arcs) {
-    if (cam.is_clock_arc) continue;
-    const auto& lanes = !cam.lanes[mi].empty() ? cam.lanes[mi] : cam.lanes[0];
+    if (cam.is_clock_arc[mi]) continue;
+    const auto lanes = cam.effectiveLanes(mi);
     if (lanes.empty()) continue;
 
     // Pick the worst-case complete lane (both rise/fall delay & slew present) and combine
@@ -833,6 +1017,14 @@ std::vector<CellArcNldm> IstaIncBackend::masterNldmArcs(MasterId master, CornerM
 
 void IstaIncBackend::setPropagatedClock(bool propagated) {
   if (propagated_clock != propagated || propagated) {
+    if (propagated) {
+      // New clock flags since levelization are invalidated by topology replay.
+      for (NetId nid : design_clock_nets) {
+        if (nid >= net_caches.size() || !design.isNetAlive(nid) || !design.isClockNet(nid)) continue;
+        saveNet(nid);
+        net_caches[nid].rc_eval_dirty = true;
+      }
+    }
     propagated_clock = propagated;
     topo_dirty = true;
     metrics_dirty = true;
@@ -870,7 +1062,7 @@ void IstaIncBackend::clearClockLatencyOffsets() {
 float IstaIncBackend::clockCpprCredit(PinId launch_clk_pin, PinId capture_clk_pin, CornerMode mode,
                                       RiseFall rf) const {
   if (!attached) return 0.0f;
-  return computeClockCpprCredit(launch_clk_pin, capture_clk_pin, modeIdx(mode), rfIdx(rf));
+  return computeClockCpprCredit(launch_clk_pin, rfIdx(rf), capture_clk_pin, rfIdx(rf), modeIdx(mode));
 }
 
 void IstaIncBackend::setNetRcTree(const NetRcTree& tree) {

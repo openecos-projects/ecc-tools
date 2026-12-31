@@ -12,6 +12,17 @@
 
 namespace ieco {
 
+// DEF may escape terminal names that Liberty stores literally (e.g. DATA\[0\]).
+inline std::string unescapePortName(std::string_view name) {
+  std::string result;
+  result.reserve(name.size());
+  for (size_t i = 0; i < name.size(); ++i) {
+    if (name[i] == '\\' && i + 1 < name.size()) ++i;
+    result.push_back(name[i]);
+  }
+  return result;
+}
+
 /// Pure virtual backend interface isolating TimingView from specific STA engine headers
 /// (iSTA vs optional standalone OpenSTA).
 class ITimingBackend {
@@ -71,6 +82,7 @@ class ITimingBackend {
   virtual float pinRequired(PinId pin, CornerMode mode, RiseFall rf) const = 0;
   virtual float pinSlack(PinId pin, CornerMode mode, RiseFall rf) const = 0;
   virtual float pinWorstSlack(PinId pin, CornerMode mode) const = 0;
+  virtual float endpointWorstSlack(PinId pin, CornerMode mode) const { return pinWorstSlack(pin, mode); }
   // Backends with multiple path tags per transition must override this.
   virtual PinPathTiming pinWorstPathTiming(PinId pin, CornerMode mode) const {
     PinPathTiming worst;
@@ -110,6 +122,7 @@ class ITimingBackend {
   virtual bool isEndpointPin(PinId pin) const = 0;
   virtual bool isStartpointPin(PinId pin) const = 0;
   virtual bool isClockPin(PinId pin) const = 0;
+  virtual bool isClockPin(PinId pin, CornerMode /*mode*/) const { return isClockPin(pin); }
   virtual bool isClockNet(NetId net) const = 0;
 
   // --- Design / Clock Constraint Queries ---
@@ -129,6 +142,8 @@ class ITimingBackend {
   virtual bool isMasterSequential(MasterId master) const = 0;
   virtual bool isMasterClockGating(MasterId master) const = 0;
   virtual bool isMasterThreeState(MasterId master) const = 0;
+  virtual bool isPinThreeState(PinId /*pin*/) const { return false; }
+  virtual bool isMasterMacro(MasterId /*master*/) const { return false; }
   virtual float masterPinCap(MasterId master, std::string_view term_name, CornerMode mode,
                              RiseFall rf) const = 0;
   virtual float masterDriveResistance(MasterId master, CornerMode mode) const = 0;

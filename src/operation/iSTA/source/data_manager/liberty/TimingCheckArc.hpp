@@ -30,6 +30,7 @@ class TimingCheckArc
   TimingCheckArc() = default;
   ~TimingCheckArc() = default;
   // getter
+  bool get_from_min_corner() const { return _from_min_corner; }
   std::string& get_clock_port() { return _clock_port; }
   const std::string& get_clock_port() const { return _clock_port; }
   std::string& get_data_port() { return _data_port; }
@@ -43,6 +44,7 @@ class TimingCheckArc
   // clock cone and must not acquire other clocks present on the same pin.
   const std::string& captureClock() const { return _capture_clock; }
   // setter
+  void set_from_min_corner(bool v) { _from_min_corner = v; }
   void set_clock_port(const std::string& clock_port) { _clock_port = clock_port; }
   void set_data_port(const std::string& data_port) { _data_port = data_port; }
   void set_check_type(const TimingCheckType& check_type) { _check_type = check_type; }
@@ -56,6 +58,7 @@ class TimingCheckArc
   std::string _clock_port;
   std::string _data_port;
   TimingCheckType _check_type = TimingCheckType::kNone;
+  bool _from_min_corner = false;
   double _check_time = 0.0;
   std::vector<TimingArc> _timing_arc_list;
   TransType _clock_trans_type = TransType::kRise;

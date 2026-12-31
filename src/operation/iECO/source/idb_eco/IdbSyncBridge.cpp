@@ -183,6 +183,7 @@ void DesignView::Impl::loadFromIdb() {
       mr.master_class = classifyMaster(m);
       for (auto* term : m->get_term_list()) {
         if (!term) continue;
+        if (term->get_type() == idb::IdbConnectType::kClock) mr.lef_sequential = true;
         TermRec tr;
         tr.name = term->get_name();
         tr.dir = fromIdbDir(term->get_direction());
@@ -359,8 +360,26 @@ bool DesignView::attachFromCurrentIdm() {
 
 bool DesignView::resyncFromIdb() {
   if (!impl_->attached || !impl_->idb_design || !impl_->idb_layout) return false;
+  std::vector<const void*> prev_owner_order;
+  prev_owner_order.reserve(impl_->seq_override_layers.size());
+  for (const auto& layer : impl_->seq_override_layers) {
+    if (layer.owner != nullptr) prev_owner_order.push_back(layer.owner);
+  }
+
   impl_->loadFromIdb();
   bus_.emitFullResync();
+
+  // Keep manual overrides first, then surviving backends in their original order.
+  auto owner_rank = [&prev_owner_order](const void* owner) -> size_t {
+    if (owner == nullptr) return 0;
+    const auto it = std::find(prev_owner_order.begin(), prev_owner_order.end(), owner);
+    return 1 + (it - prev_owner_order.begin());
+  };
+  auto& layers = impl_->seq_override_layers;
+  std::stable_sort(layers.begin(), layers.end(), [&](const auto& a, const auto& b) {
+    return owner_rank(a.owner) < owner_rank(b.owner);
+  });
+  impl_->recomputeMasterSequentialOverrides();
   return true;
 }
 

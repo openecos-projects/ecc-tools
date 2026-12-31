@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <unordered_set>
@@ -41,20 +42,6 @@ std::string toStaFlatEscapedName(std::string_view raw_name) {
       out.push_back('\\');
     }
     out.push_back(c);
-  }
-  return out;
-}
-
-std::string unescapePortName(std::string_view raw_name) {
-  std::string out;
-  out.reserve(raw_name.size());
-  for (size_t i = 0; i < raw_name.size(); ++i) {
-    if (raw_name[i] == '\\' && i + 1 < raw_name.size()) {
-      out.push_back(raw_name[i + 1]);
-      ++i;
-    } else {
-      out.push_back(raw_name[i]);
-    }
   }
   return out;
 }
@@ -359,10 +346,31 @@ sta::Instance* OpenStaIncBackend::buildConcreteNetworkFromDesign(std::string_vie
 // (Handles both normal EventBus edits AND paused EventBus TrialScope edits!)
 // ============================================================================
 
-void OpenStaIncBackend::syncDesignDeltaToSta(const std::unordered_set<InstId>& extra_insts,
+bool OpenStaIncBackend::isExplicitLinkLiveInstValid(InstId iid) const {
+  if (config_.link_lib_paths.empty() || iid == kInvalidId || !design_.isInstAlive(iid)) return true;
+  const MasterId mid = design_.instMaster(iid);
+  const bool has_signal_pin = std::ranges::any_of(design_.instPins(iid), [&](PinId pin) {
+    return design_.isPinAlive(pin);
+  });
+  if (mid == kInvalidId || mid >= master_caches_.size()) return !has_signal_pin;
+  const auto& mc = master_caches_[mid];
+  if (has_signal_pin && !mc.link_cell && !mc.lib_cell[0] && !mc.lib_cell[1]) return false;
+  if ((mc.link_cell && !mc.lib_cell[0]) || (!mc.link_cell && (mc.lib_cell[0] || mc.lib_cell[1]))) return false;
+  return true;
+}
+
+bool OpenStaIncBackend::validateLiveInstOrDetach(InstId iid) {
+  if (isExplicitLinkLiveInstValid(iid)) return true;
+  std::cerr << "[iECO-OpenSTA] live signal master violates explicit link/corner Liberty during sync: "
+            << design_.instName(iid) << " (master " << design_.instMaster(iid) << ")\n";
+  detach();
+  return false;
+}
+
+bool OpenStaIncBackend::syncDesignDeltaToSta(const std::unordered_set<InstId>& extra_insts,
                                              const std::unordered_set<NetId>& extra_nets,
                                              bool record_in_trial) {
-  if (!attached_ || !sta_ || !concrete_net_ || !top_inst_) return;
+  if (!attached_ || !sta_ || !concrete_net_ || !top_inst_) return false;
 
   const size_t prev_inst_slots = inst_to_sta_.size();
   const size_t prev_net_slots = net_to_sta_.size();
@@ -474,8 +482,8 @@ void OpenStaIncBackend::syncDesignDeltaToSta(const std::unordered_set<InstId>& e
     const auto dv_pins = dv_net_alive ? design_.netPins(nid) : std::vector<PinId>{};
     // Fast skip for huge clock nets whose liveness and pin count are unchanged,
     // UNLESS explicitly dirtied (e.g. paused-callback equal-cardinality clock-net swap)
-    // or flagged by out-of-trial reconciliation.
-    if (dirty_nets_.count(nid) == 0 && (record_in_trial || extra_nets.count(nid) == 0) &&
+    // or identified by the topology mutation log, including inside a trial.
+    if (dirty_nets_.count(nid) == 0 && extra_nets.count(nid) == 0 &&
         isClockNetEffective(nid) && dv_net_alive == sta_net_alive &&
         dv_pins.size() == synced_net_pins_[nid].size()) {
       continue;
@@ -508,6 +516,21 @@ void OpenStaIncBackend::syncDesignDeltaToSta(const std::unordered_set<InstId>& e
         }
       }
     }
+  }
+
+  // A newly live unmodeled master can have neither a linked cell nor an STA
+  // instance, so changed_insts alone cannot identify every violation.
+  if (!config_.link_lib_paths.empty()) {
+    for (InstId iid : dirty_insts_)
+      if (!validateLiveInstOrDetach(iid)) return false;
+    for (InstId iid : extra_insts)
+      if (!validateLiveInstOrDetach(iid)) return false;
+    for (InstId iid : changed_insts)
+      if (!validateLiveInstOrDetach(iid)) return false;
+    for (size_t iid = scan_inst_start; iid < inst_to_sta_.size(); ++iid)
+      if (!validateLiveInstOrDetach(static_cast<InstId>(iid))) return false;
+    for (PinId pid : changed_pins)
+      if (!design_.pinIsIoPort(pid) && !validateLiveInstOrDetach(design_.pinInst(pid))) return false;
   }
 
   std::unordered_set<NetId> topo_changed_nets;
@@ -587,6 +610,7 @@ void OpenStaIncBackend::syncDesignDeltaToSta(const std::unordered_set<InstId>& e
     const NetId new_nid = (pin_alive && inst_alive) ? design_.pinNet(pid) : kInvalidId;
     if (new_nid != old_nid) {
       snapshotNetRcForActiveTrials(old_nid);
+      if (new_nid != kInvalidId) snapshotNetRcForActiveTrials(new_nid);
       if (sta::Pin* spin = pin_to_sta_[pid]) {
         invalidateGenclksIfPinOrPropCapTouched(spin);
         sta_->disconnectPin(spin);
@@ -672,7 +696,6 @@ void OpenStaIncBackend::syncDesignDeltaToSta(const std::unordered_set<InstId>& e
       // rolled-back deleted original net recovers its exact RC/SPEF, while reclaimed tail slots
       // never see stale parasitics.
       if (record_in_trial && !trial_stack_.empty()) {
-        materializeSpefNetIfNeeded(nid);
         snapshotNetRcForActiveTrials(nid);
       }
       sta::Net* snet = net_to_sta_[nid];
@@ -688,10 +711,14 @@ void OpenStaIncBackend::syncDesignDeltaToSta(const std::unordered_set<InstId>& e
         if (old_p < synced_pin_net_pos_.size()) synced_pin_net_pos_[old_p] = kInvalidId;
       }
       synced_net_pins_[nid].clear();
+      // A query can synchronize an open EcoTransaction without a timing
+      // trial. Keep the tree on the tombstone in case rollback revives it.
       for (int c = 0; c < 2; ++c) {
-        rc_trees_[c][nid].reset();
-        pi_elmore_backups_[c][nid].reset();
-        has_rc_tree_[c][nid] = 0;
+        if (record_in_trial || !design_.currentTransactionId()) {
+          rc_trees_[c][nid].reset();
+          pi_elmore_backups_[c][nid].reset();
+          has_rc_tree_[c][nid] = 0;
+        }
         rc_dirty_[c][nid] = 0;
       }
       if (record_in_trial && !trial_stack_.empty()) {
@@ -832,6 +859,30 @@ void OpenStaIncBackend::syncDesignDeltaToSta(const std::unordered_set<InstId>& e
           // Non-equiv replaceCell also deletes internal instance edges; invalidate Genclks first
           // if this instance touches any generated-clock fanin/source path or propagated load net.
           invalidateGenclksIfInstOrPropCapTouched(sinst);
+          // replaceCell drops input Pi models. Only standalone R_NET models
+          // lack a detailed network from which to regenerate them.
+          std::vector<std::pair<NetId, SavedRcSnapshot>> preserved_rnet_in_nets;
+          if (had_spef_loaded_) {
+            std::unordered_set<NetId> seen;
+            for (PinId pid : design_.instPins(iid)) {
+              const PinDir dir = design_.pinDir(pid);
+              if (dir != PinDir::kInput && dir != PinDir::kInout) continue;
+              const NetId nid = design_.pinNet(pid);
+              if (nid == kInvalidId || nid >= net_to_sta_.size() || !net_to_sta_[nid] ||
+                  !seen.insert(nid).second) continue;
+              SavedRcSnapshot snap;
+              for (int c = 0; c < (split_corner_parasitics_ ? 2 : 1); ++c) {
+                auto* par = c == 0 ? late_parasitics_ : early_parasitics_;
+                if (par && !has_rc_tree_[c][nid] && !rc_dirty_[c][nid] &&
+                    !par->findParasiticNetwork(net_to_sta_[nid])) {
+                  captureCornerSpef(nid, c, par, snap);
+                }
+              }
+              if (snap.spef_pi_elmore[0].empty() && snap.spef_pi_elmore[1].empty()) continue;
+              snapshotNetRcForActiveTrials(nid);
+              preserved_rnet_in_nets.emplace_back(nid, std::move(snap));
+            }
+          }
           sta_->replaceCell(sinst, target_lcell);
           if (!rebindInternalArcs(sta_->graph(), concrete_net_, sinst, target_lcell)) {
             throw std::runtime_error("OpenSTA could not rebind internal arcs for " +
@@ -839,9 +890,17 @@ void OpenStaIncBackend::syncDesignDeltaToSta(const std::unordered_set<InstId>& e
           }
           synced_inst_master_[iid] = cur_mid;
           bindInstancePins(iid, sinst);
+          for (const auto& [nid, snap] : preserved_rnet_in_nets) {
+            if (!snap.spef_pi_elmore[0].empty()) {
+              restoreSpefSnapshotToParasitics(nid, 0, snap, late_parasitics_);
+            }
+            if (split_corner_parasitics_ && early_parasitics_ && !snap.spef_pi_elmore[1].empty()) {
+              restoreSpefSnapshotToParasitics(nid, 1, snap, early_parasitics_);
+            }
+          }
           for (PinId pid : design_.instPins(iid)) {
-            if (design_.pinDir(pid) == PinDir::kOutput && pid < pin_to_sta_.size() &&
-                pin_to_sta_[pid]) {
+            const PinDir dir = design_.pinDir(pid);
+            if ((dir == PinDir::kOutput || dir == PinDir::kInout) && pid < pin_to_sta_.size() && pin_to_sta_[pid]) {
               sta_->delaysInvalidFrom(pin_to_sta_[pid]);
             }
           }
@@ -923,6 +982,8 @@ void OpenStaIncBackend::syncDesignDeltaToSta(const std::unordered_set<InstId>& e
     }
     if (!sinst || !sport) continue;
 
+    // Also covers pins with no previous net, which skipped Phase A.
+    snapshotNetRcForActiveTrials(target_nid);
     sta_->connectPin(sinst, sport, snet);
     sta::Pin* connected = concrete_net_->findPin(sinst, sport);
     if (connected) {
@@ -1006,6 +1067,14 @@ void OpenStaIncBackend::syncDesignDeltaToSta(const std::unordered_set<InstId>& e
     }
   }
 
+  // OpenSTA anonymizes disconnected RC nodes. Rebind a restored pin to
+  // its tree after reconnecting, including after an EcoTransaction rollback.
+  for (NetId nid : pin_swap_nets) {
+    if (nid >= net_to_sta_.size() || !net_to_sta_[nid]) continue;
+    if (has_rc_tree_[0][nid]) rc_dirty_[0][nid] = 1;
+    if (split_corner_parasitics_ && has_rc_tree_[1][nid]) rc_dirty_[1][nid] = 1;
+  }
+
   // Phase G: Sync ONLY genuinely dirty NetRcTree parasitics and invalidate ONLY affected drivers!
   // During non-structural speculative trials, defer Search/Graph invalidation for trial RC edits
   // until commit or full-STA fallback so rolled-back trials avoid polluting OpenSTA queues.
@@ -1051,6 +1120,7 @@ void OpenStaIncBackend::syncDesignDeltaToSta(const std::unordered_set<InstId>& e
       }
     }
   }
+  return true;
 }
 
 bool OpenStaIncBackend::applyFastEquivSwapInPlace(InstId iid, sta::Instance* sinst,
@@ -1070,17 +1140,14 @@ bool OpenStaIncBackend::applyFastEquivSwapInPlace(InstId iid, sta::Instance* sin
 
   if (invalidate_small_input_pi && design_.isInstAlive(iid)) {
     for (PinId pid : design_.instPins(iid)) {
-      if (design_.pinDir(pid) != PinDir::kInput || pid >= pin_to_sta_.size() || !pin_to_sta_[pid]) {
+      const PinDir dir = design_.pinDir(pid);
+      if ((dir != PinDir::kInput && dir != PinDir::kInout) || pid >= pin_to_sta_.size() || !pin_to_sta_[pid]) {
         continue;
       }
       const NetId nid = design_.pinNet(pid);
       if (nid == kInvalidId || !design_.isNetAlive(nid) || isClockNetEffective(nid)) continue;
       if (design_.netPins(nid).size() > 32) continue;
-      sta::Pin* spin = pin_to_sta_[pid];
-      if (late_parasitics_) late_parasitics_->loadPinCapacitanceChanged(spin);
-      if (early_parasitics_ && early_parasitics_ != late_parasitics_) {
-        early_parasitics_->loadPinCapacitanceChanged(spin);
-      }
+      invalidateCachedElmore(nid);
     }
   }
   return true;
@@ -1097,15 +1164,16 @@ void OpenStaIncBackend::commitFastEquivSwapInvalidations(const TrialFrame& frame
     for (PinId pid : design_.instPins(sw.iid)) {
       if (pid >= pin_to_sta_.size() || !pin_to_sta_[pid]) continue;
       sta::Pin* spin = pin_to_sta_[pid];
-      if (design_.pinDir(pid) == PinDir::kInput) {
+      const PinDir dir = design_.pinDir(pid);
+      if (dir == PinDir::kInput || dir == PinDir::kInout) {
         const NetId nid = design_.pinNet(pid);
-        if (nid != kInvalidId && isClockNetEffective(nid) && !propagated_clock_) continue;
-        sta_->delaysInvalidFromFanin(spin);
-        if (late_parasitics_) late_parasitics_->loadPinCapacitanceChanged(spin);
-        if (early_parasitics_ && early_parasitics_ != late_parasitics_) {
-          early_parasitics_->loadPinCapacitanceChanged(spin);
+        const bool ideal_clock = nid != kInvalidId && isClockNetEffective(nid) && !propagated_clock_;
+        if (!ideal_clock) {
+          sta_->delaysInvalidFromFanin(spin);
+          invalidateCachedElmore(nid);
         }
-      } else if (design_.pinDir(pid) == PinDir::kOutput) {
+      }
+      if (dir == PinDir::kOutput || dir == PinDir::kInout) {
         sta_->delaysInvalidFrom(spin);
       }
     }
@@ -1221,11 +1289,7 @@ void OpenStaIncBackend::materializeSpefNetIfNeeded(NetId nid) {
 
 void OpenStaIncBackend::ensureSeparateEarlyParasitics() {
   if (split_corner_parasitics_ || !sta_ || !early_scene_) return;
-  if (had_spef_loaded_) {
-    for (NetId nid = 0; nid < net_to_sta_.size(); ++nid) {
-      if (net_to_sta_[nid]) materializeSpefNetIfNeeded(nid);
-    }
-  }
+  auto* prev_shared_parasitics = late_parasitics_;
   early_parasitics_ = sta_->makeConcreteParasitics("ieco_early", "");
   if (dual_corner_ && early_scene_ != late_scene_) {
     early_scene_->setParasitics(early_parasitics_, sta::MinMaxAll::all());
@@ -1233,19 +1297,57 @@ void OpenStaIncBackend::ensureSeparateEarlyParasitics() {
     early_scene_->setParasitics(early_parasitics_, sta::MinMaxAll::min());
   }
   split_corner_parasitics_ = true;
-  // Backfill any already-set late RC trees or SPEF models into early_parasitics_
+  // Preserve shared RC before either a corner edit or a partial early SPEF read.
   for (NetId nid = 0; nid < net_to_sta_.size(); ++nid) {
-    if (has_rc_tree_[1][nid] && rc_trees_[1][nid]) {
-      rc_dirty_[1][nid] = 1;
-    } else if (has_rc_tree_[0][nid] && rc_trees_[0][nid]) {
+    if ((!has_rc_tree_[1][nid] || !rc_trees_[1][nid]) && has_rc_tree_[0][nid] && rc_trees_[0][nid]) {
       rc_trees_[1][nid] = rc_trees_[0][nid];
       has_rc_tree_[1][nid] = 1;
-      rc_dirty_[1][nid] = 1;
-    } else if (pi_elmore_backups_[1][nid]) {
-      rc_dirty_[1][nid] = 1;
-    } else if (pi_elmore_backups_[0][nid]) {
+      rc_dirty_[1][nid] = rc_dirty_[0][nid];
+    }
+    if (!pi_elmore_backups_[1][nid] && pi_elmore_backups_[0][nid]) {
       pi_elmore_backups_[1][nid] = pi_elmore_backups_[0][nid];
-      rc_dirty_[1][nid] = 1;
+    }
+    if (has_rc_tree_[1][nid] && rc_trees_[1][nid]) {
+      // setNetRcTree shares the tree pointer but marks only the shared store dirty.
+      if (rc_dirty_[1][nid] || (rc_dirty_[0][nid] && rc_trees_[1][nid] == rc_trees_[0][nid])) {
+        rc_dirty_[1][nid] = 1;
+        dirty_nets_.insert(nid);
+      } else {
+        applyNetRcTreeToParasitics(nid, 1, early_parasitics_);
+      }
+    } else if (pi_elmore_backups_[1][nid]) {
+      if (rc_dirty_[1][nid] || rc_dirty_[0][nid]) {
+        rc_dirty_[1][nid] = 1;
+        dirty_nets_.insert(nid);
+      } else {
+        applyNetRcTreeToParasitics(nid, 1, early_parasitics_);
+      }
+    } else if (had_spef_loaded_ && prev_shared_parasitics && net_to_sta_[nid]) {
+      if (rc_dirty_[0][nid]) {
+        rc_dirty_[1][nid] = 1;
+        dirty_nets_.insert(nid);
+      } else {
+        SavedRcSnapshot snap;
+        captureCornerSpef(nid, 1, prev_shared_parasitics, snap);
+        restoreSpefSnapshotToParasitics(nid, 1, snap, early_parasitics_);
+      }
+    }
+  }
+  // Every open trial saved the shared store before the split. Rollback
+  // must restore that same pre-edit state in both corners.
+  for (auto& frame : trial_stack_) {
+    frame.sta_mutated_in_trial = true;
+    for (auto& [nid, snap] : frame.saved_rc) {
+      (void)nid;
+      if (!snap.has_rc[1] && !snap.pi_elmore[1] && !snap.spef_net_rc[1] &&
+          snap.spef_pi_elmore[1].empty()) {
+        snap.rc[1] = snap.rc[0];
+        snap.pi_elmore[1] = snap.pi_elmore[0];
+        snap.has_rc[1] = snap.has_rc[0];
+        snap.was_dirty[1] = snap.was_dirty[0];
+        snap.spef_net_rc[1] = snap.spef_net_rc[0];
+        snap.spef_pi_elmore[1] = snap.spef_pi_elmore[0];
+      }
     }
   }
 }
@@ -1542,6 +1644,7 @@ void OpenStaIncBackend::onPinDisconnected(PinId pin, NetId net) {
 
 void OpenStaIncBackend::onFullResync() {
   if (attached_) {
+    syncMasterMetadataToDesign();
     syncFromAuthoritativeSta();
   }
 }

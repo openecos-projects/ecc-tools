@@ -64,7 +64,11 @@ void EventBus::emitNetPinOrderRestored(NetId net) {
 
 void EventBus::emitFullResync() {
   if (paused()) return;
-  for (auto* l : listeners_) l->onFullResync();
+  // A timing backend can detach and unsubscribe during its resync callback.
+  const auto listeners = listeners_;
+  for (auto* listener : listeners) {
+    if (std::ranges::find(listeners_, listener) != listeners_.end()) listener->onFullResync();
+  }
 }
 
 }  // namespace ieco

@@ -52,10 +52,13 @@ class LibertyCell
   std::vector<TimingCellArc>& get_cell_arc_list() { return _cell_arc_list; }
   const std::vector<TimingCellArc>& get_cell_arc_list() const { return _cell_arc_list; }
   std::vector<TimingCheckArc>& get_check_arc_list() { return _check_arc_list; }
+  const std::vector<TimingCheckArc>& get_check_arc_list() const { return _check_arc_list; }
   std::vector<TimingCheckArc>& get_sdf_check_arc_list() { return _sdf_check_arc_list; }
   std::vector<LibertySequentialGroup>& get_sequential_groups() { return _sequential_groups; }
   const std::vector<LibertySequentialGroup>& get_sequential_groups() const { return _sequential_groups; }
   bool get_is_sequential() const { return _is_sequential; }
+  bool get_has_min_corner() const { return _has_min_corner; }
+  bool get_has_state_table() const { return _has_state_table; }
   bool get_is_clock_gating() const { return _is_clock_gating; }
   bool get_is_macro() const { return _is_macro; }
   bool get_has_clear_arc() const { return _has_clear_arc; }
@@ -81,6 +84,8 @@ class LibertyCell
   void set_sdf_check_arc_list(const std::vector<TimingCheckArc>& sdf_check_arc_list) { _sdf_check_arc_list = sdf_check_arc_list; }
   void set_sequential_groups(const std::vector<LibertySequentialGroup>& sequential_groups) { _sequential_groups = sequential_groups; }
   void set_is_sequential(const bool is_sequential) { _is_sequential = is_sequential; }
+  void set_has_min_corner(bool v) { _has_min_corner = v; }
+  void set_has_state_table(bool has_state_table) { _has_state_table = has_state_table; }
   void set_is_clock_gating(const bool is_clock_gating) { _is_clock_gating = is_clock_gating; }
   void set_is_macro(const bool is_macro) { _is_macro = is_macro; }
   void set_has_clear_arc(const bool has_clear_arc) { _has_clear_arc = has_clear_arc; }
@@ -112,6 +117,8 @@ class LibertyCell
   bool _is_macro = false;
   bool _has_clear_arc = false;
   bool _has_preset_arc = false;
+  bool _has_min_corner = false;
+  bool _has_state_table = false;
   double _slew_lower_threshold_pct_rise = 0.3;
   double _slew_upper_threshold_pct_rise = 0.7;
   double _slew_lower_threshold_pct_fall = 0.3;

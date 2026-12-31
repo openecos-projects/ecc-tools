@@ -6,6 +6,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -14,6 +15,7 @@
 #include "STAInterface.hpp"
 #include "idm.h"
 #include "ieco/eco_session.hpp"
+#include "ieco_cell_classification.hpp"
 
 namespace {
 
@@ -469,6 +471,1107 @@ set_load 0.010 [get_ports {dout[*]}]
 set_multicycle_path -setup 2 -from [get_pins u_core/u_ff1/CK] -to [get_pins u_core/u_ff2/D]
 )SDC";
 
+void testLinkAndCornerChecks(const fs::path& work_dir) {
+  using namespace ieco::test;
+  const auto lef = work_dir / "checks.lef", def = work_dir / "checks.def", sdc = work_dir / "checks.sdc";
+  const auto link = work_dir / "checks_link.lib", max = work_dir / "checks_max.lib", min = work_dir / "checks_min.lib";
+  const auto plain = work_dir / "checks_plain.lib", missing = work_dir / "checks_missing.lib";
+  const auto buffered = work_dir / "checks_buffered.lib", modes = work_dir / "checks_modes.lib";
+  const auto changed_enable = work_dir / "checks_oe2.lib";
+  std::string icg_lef;
+  for (const std::string name : {"ICG_A", "ICG_B"}) {
+    icg_lef += "MACRO " + name + R"LEF(
+  CLASS CORE ; SIZE 1 BY 1 ; SITE core ;
+  PIN CK DIRECTION INPUT ; USE CLOCK ; PORT LAYER M1 ; RECT 0.1 0.1 0.2 0.2 ; END END CK
+  PIN E DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.3 0.1 0.4 0.2 ; END END E
+  PIN TE DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.5 0.1 0.6 0.2 ; END END TE
+  PIN ECK DIRECTION OUTPUT ; USE CLOCK ; PORT LAYER M1 ; RECT 0.7 0.1 0.8 0.2 ; END END ECK
+END )LEF" + name + "\n";
+  }
+  auto icgs = [](bool change_hold, bool change_mode = false) {
+    std::string cells;
+    for (const std::string name : {"ICG_A", "ICG_B"}) {
+      cells += "  cell (" + name + R"LIB() {
+    clock_gating_integrated_cell : "latch_posedge";
+    latch (IQ, IQN) { enable : "!CK"; data_in : "E"; }
+    mode_definition (test_mode) {
+      mode_value (normal) { when : "!TE"; }
+      mode_value (scan) { when : "TE"; }
+    }
+    pin (CK) { direction : input; clock : true; clock_gate_clock_pin : true; }
+    pin (TE) { direction : input; }
+    pin (E) { direction : input; clock_gate_enable_pin : true;
+)LIB";
+      cells += checkConstraints("setup_rising");
+      auto hold = checkConstraints(change_hold && name == "ICG_B" ? "hold_falling" : "hold_rising");
+      const std::string mode = change_mode && name == "ICG_B" ? "scan" : "normal";
+      hold.insert(hold.find('\n'), " mode (test_mode, " + mode + ");");
+      cells += hold;
+      cells += R"LIB(    }
+    pin (ECK) { direction : output; clock_gate_out_pin : true; function : "CK & IQ";
+)LIB" + checkTimingArc("CK", "combinational") + "    }\n  }\n";
+    }
+    return cells;
+  };
+  for (const std::string name : {"M_UNMODELED", "M_LINK_ONLY", "M_MAX_ONLY"}) {
+    icg_lef += "MACRO " + name + R"LEF(
+  CLASS CORE ; SIZE 1 BY 1 ; SITE core ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.1 0.1 0.2 0.2 ; END END A
+  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.7 0.1 0.8 0.2 ; END END Y
+END )LEF" + name + "\n";
+  }
+  writeText(lef, checkCoverageLef(icg_lef + R"LEF(MACRO DUAL_EN
+  CLASS CORE ; SIZE 1 BY 1 ; SITE core ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.1 0.1 0.2 0.2 ; END END A
+  PIN OE1 DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.3 0.1 0.4 0.2 ; END END OE1
+  PIN OE2 DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.5 0.1 0.6 0.2 ; END END OE2
+  PIN Z DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.7 0.1 0.8 0.2 ; END END Z
+END DUAL_EN
+MACRO FILLER
+  CLASS CORE SPACER ; SIZE 1 BY 1 ; SITE core ;
+END FILLER
+)LEF"));
+  auto dual_enable = [](const std::string& source) {
+    return R"LIB(  cell (DUAL_EN) {
+    pin (A) { direction : input; }
+    pin (OE1) { direction : input; }
+    pin (OE2) { direction : input; }
+    pin (Z) { direction : output; function : "A";
+)LIB" + checkTimingArc(source, "three_state_enable") + "    }\n  }\n";
+  };
+  const auto oe1 = dual_enable("OE1") + icgs(false);
+  std::string design = kCheckCoverageDef;
+  design.replace(design.find("COMPONENTS 3 ;"), std::string_view("COMPONENTS 3 ;").size(),
+                 "COMPONENTS 4 ;\n  - u_fill FILLER + PLACED ( 7000 0 ) N ;");
+  writeText(def, design);
+  writeText(sdc, kCheckCoverageSdc);
+  auto buffer = [](const std::string& name) {
+    return "  cell (" + name + R"LIB() {
+    pin (A) { direction : input; }
+    pin (Y) { direction : output; function : "A"; }
+  }
+)LIB";
+  };
+  writeText(link, checkCoverageLib("link_checks", true, CheckCoverage::kBoth, 30, oe1 + buffer("M_LINK_ONLY")));
+  writeText(max, checkCoverageLib("max_checks", true, CheckCoverage::kBoth, 20, oe1 + buffer("M_MAX_ONLY")));
+  writeText(changed_enable, checkCoverageLib("oe2_checks", true, CheckCoverage::kBoth, 20, dual_enable("OE2") + icgs(false)));
+  writeText(plain, checkCoverageLib("plain_checks", false, CheckCoverage::kBoth, 20, oe1));
+  writeText(buffered, checkCoverageLib("buffer_checks", false, CheckCoverage::kBoth, 20, oe1,
+                                       checkTimingArc("A", "combinational")));
+  writeText(modes, checkCoverageLib("mode_checks", false, CheckCoverage::kBoth, 20,
+                                    dual_enable("OE1") + icgs(false, true)));
+  writeText(missing, checkCoverageLib("missing_checks", true, CheckCoverage::kMissingHold, 20, oe1));
+  writeText(min, checkCoverageLib("min_checks", true, CheckCoverage::kRiseOnlyHold, 20, dual_enable("OE1") + icgs(true)));
+
+  idb::IdbBuilder builder;
+  std::vector<std::string> lefs{(work_dir / "tech.lef").string(), lef.string()};
+  builder.buildLef(lefs);
+  builder.buildDef(def.string());
+  ieco::EcoSession session;
+  auto& dv = session.design();
+  auto& tv = session.timing();
+  check(dv.attach(builder.get_def_service()->get_design(), builder.get_def_service()->get_layout()),
+        "attach reference-library test design");
+  const auto ff = dv.findInst("u_ff_b");
+  const auto filler = dv.findInst("u_fill");
+  check(dv.isInstAlive(filler) && dv.instPins(filler).empty(), "physical filler has no signal pins");
+  const auto y = dv.findInstPin(dv.findInst("u_buf"), "Y");
+  check(dv.isInstAlive(ff) && !dv.isInstSequential(ff), "signal CK uses LEF fallback before attach");
+  ieco::OpenStaAttachConfig cfg;
+  cfg.link_lib_paths = {link.string()};
+  cfg.sdc_path = sdc.string();
+  auto reject = [&](const std::string& reason) {
+    check(!tv.attachFromOpenSta(cfg) && !tv.isAttached(), "reject " + reason);
+    check(!dv.isInstSequential(ff), "no sequential override after " + reason);
+  };
+  cfg.max_lib_paths = {plain.string()};
+  reject("link-only three-state enable arc");
+  cfg.max_lib_paths = {missing.string()};
+  reject("link-only hold check");
+  cfg.max_lib_paths = {changed_enable.string()};
+  reject("DUAL_EN/Z three-state enable changed from OE1 to OE2");
+  cfg.max_lib_paths = {max.string()};
+  check(tv.attachFromOpenSta(cfg) && tv.isAttached(), "allow different link delays and a filler absent from Liberty");
+  check(dv.isInstSequential(ff) && tv.isPinThreeState(y) && !tv.isPinThreeState(dv.findInstPin(dv.findInst("u_buf"), "A")),
+        "compatible reference preserves FF and three-state pin roles");
+  checkSequentialPair(dv, tv, check, "DFF_MIN_A", "DFF_MIN_B", true);
+  checkSequentialPair(dv, tv, check, "ICG_A", "ICG_B", true);
+
+  check(tv.isMasterThreeState(dv.findMaster("DUAL_EN")), "load arc-only OE1 -> Z");
+  cfg.min_lib_paths = {missing.string()};
+  reject("missing early hold check with compatible link and setup libraries");
+  cfg.min_lib_paths = {plain.string()};
+  reject("incompatible reference and early three-state ports");
+  cfg.link_lib_paths = cfg.max_lib_paths;
+  cfg.min_lib_paths = {missing.string()};
+  reject("missing early hold check when the explicit link and setup paths match");
+  cfg.max_lib_paths = {buffered.string()};
+  cfg.link_lib_paths = cfg.max_lib_paths;
+  cfg.min_lib_paths.clear();
+  check(tv.attachFromOpenSta(cfg) && tv.isMasterBuffer(dv.findMaster("LINK_BUF")), "attach timed LINK_BUF");
+  cfg.min_lib_paths = {plain.string()};
+  reject("missing early LINK_BUF A -> Y propagation arc with explicit link equal to setup");
+  cfg.link_lib_paths.clear();
+  cfg.min_lib_paths.clear();
+  cfg.max_lib_paths = {modes.string()};
+  check(tv.attachFromOpenSta(cfg) && tv.isMasterClockGating(dv.findMaster("ICG_A")) &&
+            tv.isMasterClockGating(dv.findMaster("ICG_B")), "attach ICGs with different hold modes");
+  checkSequentialPair(dv, tv, check, "ICG_A", "ICG_B", false);
+  cfg.max_lib_paths = {plain.string()};
+  cfg.min_lib_paths = {min.string()};
+  check(tv.attachFromOpenSta(cfg) && tv.hasDualCorner(), "attach unequal early hold coverage");
+  checkSequentialPair(dv, tv, check, "DFF_MIN_A", "DFF_MIN_B", false);
+  for (const std::string name : {"ICG_A", "ICG_B"}) {
+    const auto mid = dv.findMaster(name);
+    check(tv.isMasterClockGating(mid) && tv.equivMasters(mid) == std::vector<ieco::MasterId>{mid},
+          name + " must be isolated by early hold polarity");
+  }
+  check(tv.isPinThreeState(y) && !tv.isMasterBuffer(dv.findMaster("LINK_BUF")), "early-only three-state output");
+
+  auto write_ff = [&](const std::string& library, bool change_b) {
+    auto lib = checkCoverageLib(library, false, CheckCoverage::kBoth);
+    for (const std::string name : {"DFF_MIN_A", "DFF_MIN_B"}) {
+      const auto cell = lib.find("  cell (" + name + ")");
+      const auto ff = lib.find("ff (IQ, IQN)", cell);
+      const std::string var1 = change_b && name == "DFF_MIN_B" ? "H" : "L";
+      lib.insert(lib.find('}', ff), R"(clear : "SE"; preset : "D"; clear_preset_var1 : )" + var1 + "; clear_preset_var2 : H; ");
+    }
+    const auto path = work_dir / (library + ".lib");
+    writeText(path, lib);
+    return path.string();
+  };
+  cfg.max_lib_paths = {write_ff("cp_max", false)};
+  cfg.min_lib_paths = {write_ff("cp_min", false)};
+  check(tv.attachFromOpenSta(cfg) && tv.hasDualCorner(), "attach matching clear/preset models");
+  checkSequentialPair(dv, tv, check, "DFF_MIN_A", "DFF_MIN_B", true);
+  cfg.min_lib_paths = {write_ff("cp_min_changed", true)};
+  check(tv.attachFromOpenSta(cfg) && tv.hasDualCorner(), "attach changed early clear_preset_var1");
+  checkSequentialPair(dv, tv, check, "DFF_MIN_A", "DFF_MIN_B", false);
+  for (const std::string name : {"DFF_MIN_A", "DFF_MIN_B"}) {
+    const auto mid = dv.findMaster(name);
+    check(tv.equivMasters(mid) == std::vector<ieco::MasterId>{mid}, name + " must be isolated by early clear_preset_var1");
+  }
+  cfg.link_lib_paths = cfg.max_lib_paths;
+  reject("early clear_preset_var1 differs from link library");
+
+  cfg.link_lib_paths = {link.string()};
+  cfg.max_lib_paths = {max.string()};
+  cfg.min_lib_paths.clear();
+  auto attach = [&] {
+    check(tv.attachFromOpenSta(cfg) && dv.isInstSequential(dv.findInst("u_ff_b")),
+          "unused signal masters do not block explicit link");
+  };
+  auto detached = [&](const std::string& operation) {
+    check(!tv.isAttached() && !dv.isInstSequential(dv.findInst("u_ff_b")),
+          operation + " must detach and restore LEF classification");
+  };
+  attach();
+  const auto spacer = dv.createInst("u_spacer", dv.findMaster("FILLER"), {8000, 0});
+  check(dv.isInstAlive(spacer) && dv.instPins(spacer).empty(), "insert a physical-only spacer");
+  tv.updateIncremental();
+  check(tv.isAttached(), "new spacer survives incremental sync");
+  tv.syncFromAuthoritativeSta();
+  check(tv.isAttached(), "new spacer survives full sync");
+
+  const auto existing = dv.findInst("u_buf"), original = dv.instMaster(existing);
+  for (const std::string name : {"M_UNMODELED", "M_LINK_ONLY", "M_MAX_ONLY"}) {
+    const auto mid = dv.findMaster(name);
+    const auto inst = dv.createInst("u_" + name, mid, {9000, 0});
+    check(dv.isInstAlive(inst) && !dv.instPins(inst).empty(), "insert " + name);
+    tv.updateIncremental();
+    detached("create " + name);
+    check(dv.destroyInst(inst), "destroy " + name);
+    attach();
+    check(dv.replaceMaster(existing, mid), "replace with " + name);
+    tv.updateIncremental();
+    detached("replace with " + name);
+    check(dv.replaceMaster(existing, original), "restore modeled buffer");
+    attach();
+  }
+
+  const auto unmodeled = dv.findMaster("M_UNMODELED");
+  auto pausedReplace = [&] {
+    ieco::ScopedCallbackPause pause(session.eventBus());
+    check(dv.replaceMaster(existing, unmodeled), "replace with callbacks paused");
+  };
+  for (bool elmore : {false, true}) {
+    {
+      ieco::TimingView::TrialScope trial(tv, {});
+      ieco::ScopedCallbackPause pause(session.eventBus());
+      ieco::EcoTransaction tx(dv);
+      pausedReplace();
+      if (elmore) (void)tv.elmoreDelay(dv.findInstPin(existing, "A"), ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+      else (void)tv.pinMaxSlewLimit(y);
+      detached("paused trial query before evaluation");
+      tx.rollback();
+    }
+    attach();
+  }
+  for (const std::string op : {"incremental update", "slack query", "metrics query", "unseeded trial",
+                               "slew limit", "total cap", "Elmore", "clock pin", "clock net", "startpoint",
+                               "endpoint", "fanin", "all endpoints", "measured endpoints"}) {
+    tv.updateIncremental();
+    if (op == "unseeded trial") {
+      const auto seed = dv.findInst("u_ff_b");
+      ieco::TimingView::TrialScope trial(tv, std::span<const ieco::InstId>(&seed, 1));
+      pausedReplace();
+      check(!trial.evaluateTrialDetailed().valid, "paused unmodeled replacement must invalidate trial");
+    } else {
+      pausedReplace();
+      if (op == "incremental update") tv.updateIncremental();
+      else if (op == "slack query") (void)tv.pinWorstSlack(dv.findInstPin(existing, "Y"), ieco::CornerMode::kLate);
+      else if (op == "slew limit") (void)tv.pinMaxSlewLimit(y);
+      else if (op == "total cap") (void)tv.netTotalCap(dv.pinNet(y), ieco::CornerMode::kLate);
+      else if (op == "Elmore") (void)tv.elmoreDelay(dv.findInstPin(existing, "A"), ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+      else if (op == "clock pin") (void)tv.isClockPin(y);
+      else if (op == "clock net") (void)tv.isClockNet(dv.pinNet(y));
+      else if (op == "startpoint") (void)tv.isStartpointPin(y);
+      else if (op == "endpoint") (void)tv.isEndpointPin(y);
+      else if (op == "fanin") (void)tv.pinFaninArcs(y, ieco::CornerMode::kLate);
+      else if (op == "all endpoints") (void)tv.allEndpointPins();
+      else if (op == "measured endpoints") (void)tv.measuredEndpointPins();
+      else (void)tv.globalMetrics();
+    }
+    detached("paused replacement before " + op);
+    check(dv.replaceMaster(existing, original), "restore modeled buffer after " + op);
+    attach();
+  }
+  {
+    ieco::ScopedCallbackPause pause(session.eventBus());
+    check(dv.isInstAlive(dv.createInst("paused", unmodeled, {9000, 0})), "insert with callbacks paused");
+  }
+  tv.syncFromAuthoritativeSta();
+  detached("paused insertion during full sync");
+  check(dv.destroyInst(dv.findInst("paused")), "remove paused insertion");
+  attach();
+  {
+    ieco::TimingView::TrialScope trial(tv, std::span<const ieco::InstId>(&existing, 1));
+    check(dv.replaceMaster(existing, unmodeled), "replace during trial");
+    check(!trial.evaluateTrialDetailed().valid, "invalid trial must return without touching a detached frame");
+    detached("trial replacement");
+  }
+  check(dv.replaceMaster(existing, original), "restore buffer after trial");
+  attach();
+  struct ResyncObserver : ieco::DesignEventListener {
+    int calls = 0;
+    void onFullResync() override { ++calls; }
+  } first, second;
+  session.eventBus().subscribe(&first);
+  session.eventBus().subscribe(&second);
+  check(dv.isInstAlive(dv.createInst("resync", unmodeled, {9000, 0})) && dv.flushToIdb() && dv.resyncFromIdb(),
+        "resync a live unmodeled master from iDB");
+  session.eventBus().unsubscribe(&first);
+  session.eventBus().unsubscribe(&second);
+  check(first.calls == 1 && second.calls == 1, "detachment must preserve other listeners during resync");
+  detached("iDB resync");
+}
+
+void checkSequentialOutputFunctions(const fs::path& work_dir, ieco::DesignView& dv,
+                                    ieco::TimingView& tv, ieco::OpenStaAttachConfig cfg) {
+  using namespace ieco::test;
+  // Keep both ff groups and the complete setup/hold tables identical. Vary only Q's function.
+  auto write_library = [&](const std::string& library, bool with_function) {
+    auto lib = classificationLib(library);
+    for (const std::string name : {"DFF_SIGCLK", "DFF_CLK"}) {
+      const auto cell = lib.find("  cell (" + name + ")");
+      const auto start = lib.find("      timing ()", cell);
+      const auto end = lib.find("  cell (", start);
+      const std::string q = with_function ? " function : \"IQ\";" : "";
+      lib.replace(start, end - start, checkConstraints("setup_rising") + checkConstraints("hold_rising") +
+                  "    }\n    pin (Q) { direction : output;" + q + " }\n  }\n");
+    }
+    const auto path = work_dir / (library + ".lib");
+    writeText(path, lib);
+    return path.string();
+  };
+  const auto opaque = write_library("opaque_q", false);
+  cfg.max_lib_paths = {write_library("explicit_q_max", true)};
+  cfg.min_lib_paths = {write_library("explicit_q_min", true)};
+  check(tv.attachFromOpenSta(cfg) && tv.hasDualCorner(), "attach two explicit Q models");
+  checkSequentialPair(dv, tv, check, "DFF_SIGCLK", "DFF_CLK", true);
+
+  auto check_isolated = [&] {
+    checkSequentialPair(dv, tv, check, "DFF_SIGCLK", "DFF_CLK", false);
+    for (const auto* name : {"DFF_SIGCLK", "DFF_CLK"}) {
+      const auto mid = dv.findMaster(name);
+      check(tv.equivMasters(mid) == std::vector<ieco::MasterId>{mid}, std::string(name) + " has opaque Q");
+    }
+  };
+  cfg.min_lib_paths = {opaque};
+  check(tv.attachFromOpenSta(cfg) && tv.hasDualCorner(), "attach missing Q functions only in min corner");
+  check_isolated();
+  cfg.max_lib_paths = {opaque};
+  cfg.min_lib_paths.clear();
+  check(tv.attachFromOpenSta(cfg) && !tv.hasDualCorner(), "attach single corner without Q functions");
+  check_isolated();
+  tv.detach();
+}
+
+void checkSequentialOverrideReload(const fs::path& work_dir, ieco::DesignView& dv,
+                                   ieco::TimingView& tv_a, const ieco::OpenStaAttachConfig& cfg) {
+  const auto min_lib = work_dir / "classification_min.lib";
+  const auto comb_lib = work_dir / "classification_comb.lib";
+  writeText(min_lib, ieco::test::classificationLib("classification_min", /*asymmetric_min=*/true));
+  // B overrides both DFFs as combinational. LEF alone marks only DFF_CLK sequential.
+  auto comb = ieco::test::classificationLib("classification_comb");
+  for (const std::string name : {"DFF_SIGCLK", "DFF_CLK"}) {
+    const auto start = comb.find("  cell (" + name + ")");
+    const auto next = comb.find("  cell (", start + 1);
+    comb.replace(start, next - start, "  cell (" + name + R"LIB() {
+    pin (CK) { direction : input; }
+    pin (D) { direction : input; }
+    pin (Q) { direction : output; function : "D"; }
+  }
+)LIB");
+  }
+  writeText(comb_lib, comb);
+  auto cfg_b = cfg;
+  cfg_b.max_lib_paths = {comb_lib.string()};
+  ieco::TimingView tv_b(dv, dv.eventBus());
+  auto a_wins = [&] {
+    return dv.isInstSequential(dv.findInst("u_ff")) && dv.isInstSequential(dv.findInst("u_ff_clk"));
+  };
+  enum class Reload { kSuccess, kMissingMin, kSpefLoop };
+  for (auto reload : {Reload::kSuccess, Reload::kMissingMin, Reload::kSpefLoop}) {
+    check(tv_a.attachFromOpenSta(cfg), "attach sequential OpenSTA view A");
+    check(tv_b.attachFromOpenSta(cfg_b), "attach combinational OpenSTA view B");
+    const auto mid = dv.findMaster("DFF_SIGCLK");
+    check(tv_a.isMasterSequential(mid) && tv_b.masterLibraryName(mid) == "classification_comb" &&
+              !tv_b.isMasterSequential(mid), "A and B disagree on DFF_SIGCLK");
+    check(a_wins(), "A wins after B attaches");
+    if (reload == Reload::kSpefLoop) {
+      const auto dir = work_dir / "spef_loop";
+      check(fs::create_directory(dir), "create temporary SPEF directory");
+      struct RemoveLoop {
+        const fs::path& dir;
+        ~RemoveLoop() {
+          std::error_code ec;
+          fs::remove_all(dir, ec);
+        }
+      } cleanup{dir};
+      fs::create_symlink("loop_b", dir / "loop_a");
+      fs::create_symlink("loop_a", dir / "loop_b");
+      auto loop_cfg = cfg;
+      loop_cfg.spef_path = (dir / "loop_a").string();
+      bool threw = false;
+      try {
+        tv_a.attachFromOpenSta(loop_cfg);
+      } catch (const fs::filesystem_error&) {
+        threw = true;
+      }
+      check(threw && !tv_a.isAttached(), "SPEF loop throws and detaches A");
+      check(!dv.isInstSequential(dv.findInst("u_ff")) && !dv.isInstSequential(dv.findInst("u_ff_clk")),
+            "B immediately owns both overrides after the exception");
+      check(dv.resyncFromIdb(), "resync after throwing reattachment");
+      const auto probe = dv.createInst("u_reload_probe", dv.findMaster("DFF_SIGCLK"), {6000, 1000});
+      check(dv.isInstAlive(probe) && !dv.isInstSequential(probe) && dv.destroyInst(probe),
+            "B handles instance edits after A throws");
+      tv_b.updateIncremental();
+      check(!tv_a.isAttached() && tv_b.isAttached(), "only B survives resync and mutation");
+    } else if (reload == Reload::kMissingMin) {
+      check(!tv_a.loadMinCornerLiberty({(work_dir / "missing_min.lib").string()}) && !tv_a.isAttached(),
+            "failed min-corner reload detaches A");
+    } else {
+      check(tv_a.loadMinCornerLiberty({min_lib.string()}) && tv_a.hasDualCorner(), "load A's min corner");
+      ieco::test::checkAsymmetricCorners(dv, tv_a, check);
+      check(a_wins(), "A retains priority after min-corner reload");
+      check(dv.resyncFromIdb(), "resync conflicting OpenSTA views");
+      check(a_wins(), "A retains priority after iDB resync");
+      tv_a.detach();
+    }
+    check(!dv.isInstSequential(dv.findInst("u_ff")) && !dv.isInstSequential(dv.findInst("u_ff_clk")),
+          "B takes over after A detaches");
+    tv_b.detach();
+    ieco::test::checkLefClassification(dv, tv_b, check);
+  }
+  auto dual_cfg = cfg;
+  dual_cfg.min_lib_paths = {min_lib.string()};
+  check(tv_a.attachFromOpenSta(dual_cfg), "attach asymmetric OpenSTA corners directly");
+  ieco::test::checkAsymmetricCorners(dv, tv_a, check);
+  tv_a.detach();
+}
+
+void checkMissingCornerMasters(const fs::path& work_dir, ieco::DesignView& dv,
+                               ieco::TimingView& tv, ieco::OpenStaAttachConfig cfg) {
+  const auto full = cfg.max_lib_paths;
+  const auto path = work_dir / "missing_masters.lib";
+  auto partial = ieco::test::classificationLib("missing_masters");
+  partial.insert(partial.find("DUAL_TS_Z"), "UNUSED_");
+  writeText(path, partial);
+  auto reject = [&](const std::string& reason) {
+    check(!tv.attachFromOpenSta(cfg) && !tv.isAttached(), reason);
+    ieco::test::checkLefClassification(dv, tv, check);
+  };
+  cfg.link_lib_paths = full;
+  cfg.max_lib_paths = {path.string()};
+  reject("reject live DUAL_TS_Z missing from max Liberty");
+  std::swap(cfg.link_lib_paths, cfg.max_lib_paths);
+  reject("reject live DUAL_TS_Z missing from explicit link Liberty");
+  cfg.max_lib_paths = cfg.link_lib_paths;
+  cfg.min_lib_paths = cfg.link_lib_paths;
+  reject("reject live DUAL_TS_Z absent from explicit link and both corners");
+  cfg.max_lib_paths = full;
+  cfg.min_lib_paths.clear();
+
+  auto ordinary = ieco::test::classificationLib("ordinary_buffer");
+  const auto macro = ordinary.find("is_macro_cell : true;", ordinary.find("  cell (BUF_MACRO)"));
+  ordinary.erase(macro, std::string_view("is_macro_cell : true;").size());
+  const auto link = work_dir / "ordinary_buffer.lib";
+  writeText(link, ordinary);
+  cfg.link_lib_paths = {link.string()};
+  reject("reject a link buffer modeled as a macro in max Liberty");
+
+  for (const char* name : {"CORE_MACRO", "ICG_POS", "TBUFX1"}) {
+    partial.insert(partial.find(name), "UNUSED_");
+  }
+  writeText(path, partial);
+  cfg.link_lib_paths.clear();
+  cfg.max_lib_paths = {path.string()};
+  cfg.min_lib_paths = full;
+  check(tv.attachFromOpenSta(cfg) && tv.hasDualCorner(), "attach with min-only masters");
+  const auto dual = dv.findInst("u_dual_z"), mid = dv.instMaster(dual);
+  check(tv.isMasterThreeState(mid) && tv.isPinThreeState(dv.findInstPin(dual, "Z")) &&
+            !tv.isPinThreeState(dv.findInstPin(dual, "Y")) && !tv.isPinThreeState(dv.findInstPin(dual, "EN")),
+        "min-only DUAL_TS_Z protects only Z");
+  check(!tv.isMasterBuffer(mid) && !tv.isMasterInverter(mid) && tv.equivMasters(mid) == std::vector<ieco::MasterId>{mid},
+        "min-only master cannot be resized");
+  const auto core = dv.findMaster("CORE_MACRO");
+  check(tv.isMasterMacro(core) && tv.isMasterSequential(core) && dv.isInstSequential(dv.findInst("u_macro")) &&
+            tv.isMasterClockGating(dv.findMaster("ICG_POS")) && !dv.isInstSequential(dv.findInst("u_icg")),
+        "min-only macro and clock gate retain sequential overrides");
+  check(dv.isDontUseMaster(dv.findMaster("TBUFX1")), "min-only dont_use reaches DesignView");
+  tv.detach();
+  ieco::test::checkLefClassification(dv, tv, check);
+}
+
+void testPinThreeStateAndSequentialSync(const fs::path& work_dir) {
+  const auto cells = work_dir / "classification.lef";
+  const auto def = work_dir / "classification.def";
+  const auto lib = work_dir / "classification.lib";
+  const auto sdc = work_dir / "classification.sdc";
+  writeText(cells, ieco::test::classificationLef());
+  writeText(def, ieco::test::kClassificationDef);
+  writeText(lib, ieco::test::classificationLib());
+  writeText(sdc, ieco::test::kClassificationSdc);
+  idb::IdbBuilder builder;
+  std::vector<std::string> lefs{(work_dir / "tech.lef").string(), cells.string()};
+  builder.buildLef(lefs);
+  builder.buildDef(def.string());
+  ieco::EcoSession session;
+  auto& dv = session.design();
+  auto& tv = session.timing();
+  check(dv.attach(builder.get_def_service()->get_design(), builder.get_def_service()->get_layout()),
+        "classification design attachment");
+  ieco::test::checkLefClassification(dv, tv, check);
+  ieco::OpenStaAttachConfig cfg;
+  cfg.max_lib_paths = {lib.string()};
+  cfg.sdc_path = (work_dir / "missing_classification.sdc").string();
+  check(!tv.attachFromOpenSta(cfg) && !tv.isAttached(), "missing SDC must fail OpenSTA attachment");
+  ieco::test::checkLefClassification(dv, tv, check);
+  check(!dv.isDontUseMaster(dv.findMaster("TBUFX1")), "failed attachment must not publish dont_use");
+
+  cfg.sdc_path = sdc.string();
+  checkMissingCornerMasters(work_dir, dv, tv, cfg);
+  check(tv.attachFromOpenSta(cfg), "classification OpenSTA attachment");
+  ieco::test::checkLibertyClassification(dv, tv, check);
+  ieco::test::checkMixedTimingRegister(dv, tv, check);
+  {
+    ieco::TimingView secondary_tv(dv, session.eventBus());
+    // An initial SPEF failure runs detach() after OpenSTA marks itself attached.
+    auto bad_cfg = cfg;
+    bad_cfg.spef_path = (work_dir / "missing_classification.spef").string();
+    check(!secondary_tv.attachFromOpenSta(bad_cfg) && !secondary_tv.isAttached(), "missing secondary SPEF");
+    ieco::test::checkLibertyClassification(dv, tv, check);
+    check(secondary_tv.attachFromOpenSta(cfg), "secondary OpenSTA attachment");
+    ieco::test::checkLibertyClassification(dv, tv, check);
+    ieco::test::checkLibertyClassification(dv, secondary_tv, check);
+  }
+  ieco::test::checkSurvivingTimingView(dv, tv, check);
+  tv.detach();
+  ieco::test::checkLefClassification(dv, tv, check);
+
+  checkSequentialOutputFunctions(work_dir, dv, tv, cfg);
+  checkSequentialOverrideReload(work_dir, dv, tv, cfg);
+  check(tv.attachFromOpenSta(cfg), "reattach OpenSTA for classification edits");
+  ieco::test::checkResizeEquivalence(dv, tv, check);
+  ieco::test::checkResizeEndpoints(dv, tv, check);
+  check(dv.isDontUseMaster(dv.findMaster("TBUFX1")), "Liberty dont_use after attachment");
+  check(dv.resyncFromIdb(), "classification iDB resync");
+  ieco::test::checkLibertyClassification(dv, tv, check);
+  check(dv.isDontUseMaster(dv.findMaster("TBUFX1")), "Liberty dont_use after iDB resync");
+  ieco::test::checkClassificationEdits(dv, tv, check);
+
+  const auto partial_lib = work_dir / "partial.lib";
+  std::string partial = ieco::test::classificationLib();
+  for (std::string_view name : {"DFF_SIGCLK", "DFF_CLK"}) {
+    partial.insert(partial.find(name), "UNUSED_");
+  }
+  writeText(partial_lib, partial);
+  cfg.max_lib_paths = {partial_lib.string()};
+  check(tv.attachFromOpenSta(cfg), "reattach partial OpenSTA library");
+  ieco::test::checkMissingMaster(dv, tv, check);
+  cfg.max_lib_paths = {lib.string()};
+  check(tv.attachFromOpenSta(cfg), "restore complete OpenSTA library");
+  ieco::test::checkLibertyClassification(dv, tv, check);
+  tv.detach();
+  ieco::test::checkDetachedEdits(dv, tv, check);
+}
+
+void checkSpefTrials(const fs::path& work_dir, ieco::EcoSession& session, const ieco::OpenStaAttachConfig& config) {
+  using namespace ieco;
+  constexpr auto late = CornerMode::kLate, early = CornerMode::kEarly;
+  constexpr auto rise = RiseFall::kRise;
+  auto& dv = session.design();
+  auto& tv = session.timing();
+  const auto spef = work_dir / "shared.spef";
+  const std::string header = R"SPEF(*SPEF "IEEE 1481-1998"
+*DESIGN "genclk_top"
+*DATE "2026"
+*VENDOR "ieco"
+*PROGRAM "test"
+*VERSION "1.0"
+*DESIGN_FLOW "PIN_CAP NONE"
+*DIVIDER /
+*DELIMITER :
+*BUS_DELIMITER [ ]
+*T_UNIT 1.0 PS
+*C_UNIT 1.0 PF
+*R_UNIT 1.0 OHM
+*L_UNIT 1.0 UH
+)SPEF";
+  writeText(spef, header + R"SPEF(*R_NET n_sck_a 0.120
+*DRIVER u_sck_drv:Y
+*CELL BUFX1
+*C2_R1_C1 0.040 500.0 0.080
+*LOADS
+*RC u_spi_sck_pad:A 40.0
+*END
+*R_NET n_div_q 0.080
+*DRIVER u_div_ff:Q
+*CELL DFFNX1
+*C2_R1_C1 0.030 500.0 0.050
+*LOADS
+*RC u_sck_drv:A 25.0
+*END
+*D_NET n_mosi_q 0.060
+*CONN
+*I u_mosi_ff:Q O
+*I u_mosi_buf:A I
+*CAP
+1 u_mosi_ff:Q 0.020
+2 u_mosi_buf:A 0.040
+*RES
+1 u_mosi_ff:Q u_mosi_buf:A 500.0
+*END
+*D_NET n_u2 0.090
+*CONN
+*I u_unrel_buf:Y O
+*I u_unrel_ff2:D I
+*CAP
+1 n_u2:1 0.030
+2 u_unrel_ff2:D 0.060
+*RES
+1 u_unrel_buf:Y n_u2:1 100.0
+2 n_u2:1 u_unrel_ff2:D 200.0
+*END
+)SPEF");
+  auto attach = [&](const OpenStaAttachConfig& cfg) {
+    check(tv.attachFromOpenSta(cfg) && !tv.hasDualCorner(), "attach single-corner SPEF session");
+    check(tv.readSpef(spef.string(), late), "read shared SPEF");
+    tv.updateIncremental();
+  };
+  const auto pad = dv.findInst("u_spi_sck_pad"), sink = dv.findInstPin(pad, "A");
+  const auto net = dv.pinNet(sink);
+  const auto unrelated = dv.findInstPin(dv.findInst("u_unrel_buf"), "A");
+  auto insertUnrelatedBuffer = [&] {
+    check(dv.insertBuffer(dv.pinNet(unrelated), std::span<const PinId>(&unrelated, 1), dv.findMaster("BUFX1")).ok(),
+          "unrelated paused topology edit with R_NET");
+  };
+  auto customTree = [&](PinId load) {
+    NetRcTree tree;
+    tree.net = dv.pinNet(load);
+    tree.node_pins = {dv.netDriverPin(tree.net), load};
+    tree.node_cap_f = {0.0, 20e-15};
+    tree.segments = {{0, 1, 100.0, 0.0}};
+    return tree;
+  };
+  auto outputPort = [&](NetId nid) {
+    for (PinId pin : dv.netPins(nid)) {
+      if (dv.pinIsIoPort(pin)) return pin;
+    }
+    return kInvalidId;
+  };
+  const auto din = dv.findNet("din"), din_load = dv.findInstPin(dv.findInst("u_div_ff"), "D");
+  check(dv.pinNet(din_load) == din && dv.pinIsIoPort(dv.netDriverPin(din)), "expected input driver on din");
+  const auto dout = dv.findNet("dout"), dout_port = outputPort(dout);
+  check(dout_port != kInvalidId, "find dout port");
+  for (bool add_pin_load : {false, true}) {
+    auto cfg = config;
+    cfg.sdc_path = (work_dir / "port_load.sdc").string();
+    std::string sdc = "create_clock -period 400 [get_ports clk]\n";
+    for (const std::string port : {"din", "dout"}) {
+      sdc += "set_load -wire_load 0.010 [get_ports " + port + "]\n";
+      if (add_pin_load) sdc += "set_load -pin_load 0.007 [get_ports " + port + "]\n";
+      sdc += "set_load -subtract_pin_load 0.035 [get_nets " + port + "]\n";
+    }
+    writeText(cfg.sdc_path, sdc);
+    attach(cfg);
+    check(std::abs(tv.pinInputCap(dout_port, late, rise) - (add_pin_load ? 17e-15f : 10e-15f)) < 1e-18f,
+          "expected external loads on dout");
+    for (PinId load : {dout_port, din_load}) {
+      const auto nid = dv.pinNet(load);
+      const float baseline = tv.netTotalCap(nid, late);
+      check(std::abs(baseline - 45e-15f) < 1e-18f, "subtract_pin_load must preserve external wire load");
+      {
+        TimingView::TrialScope scope(tv, {});
+        tv.setNetRcTree(customTree(load));
+        check(tv.netTotalCap(nid, late) == baseline, "pending RC tree lost external wire load");
+        check(scope.evaluateTrialDetailed().valid, "evaluate RC tree with external port loads");
+        check(tv.netTotalCap(nid, late) == baseline, "evaluated RC tree lost external wire load");
+      }
+      check(tv.netTotalCap(nid, late) == baseline, "rollback changed external wire load");
+    }
+  }
+  for (const std::string option : {"-wire_load", "-subtract_pin_load", ""}) {
+    auto cfg = config;
+    cfg.sdc_path = (work_dir / "net_load.sdc").string();
+    writeText(cfg.sdc_path, "create_clock -period 400 [get_ports clk]\nset_load " + option +
+                                " 0.035 [get_nets n_sck_a]\n");
+    attach(cfg);
+    const float baseline = tv.netTotalCap(net, late);
+    const float expected = option == "-subtract_pin_load" ? 35e-15f : 45e-15f;
+    check(std::abs(baseline - expected) < 1e-18f, "set_load " + option + " must override the R_NET Pi");
+    {
+      ScopedCallbackPause pause(session.eventBus());
+      EcoTransaction tx(dv);
+      TimingView::TrialScope scope(tv, {});
+      insertUnrelatedBuffer();
+      check(tv.netTotalCap(net, late) == baseline, "paused edit lost set_load " + option);
+      check(scope.evaluateTrialDetailed().valid, "evaluate net set_load trial");
+      check(tv.netTotalCap(net, late) == baseline, "trial evaluation lost set_load " + option);
+      tx.rollback();
+    }
+    check(tv.netTotalCap(net, late) == baseline, "rollback lost set_load " + option);
+    {
+      TimingView::TrialScope scope(tv, {});
+      tv.setNetRcTree(customTree(sink));
+      check(tv.netTotalCap(net, late) == baseline, "dirty RC tree overrode set_load " + option);
+      check(scope.evaluateTrialDetailed().valid, "evaluate RC tree with set_load " + option);
+      check(tv.netTotalCap(net, late) == baseline, "evaluated RC tree overrode set_load " + option);
+    }
+  }
+  attach(config);
+  const float cap = tv.netTotalCap(net, late), delay = tv.elmoreDelay(sink, late, rise);
+  check(tv.hasNetRcTree(net) && std::abs(cap - 120e-15f) < 1e-18f && std::abs(delay - 40e-12f) < 1e-15f,
+        "expected authoritative R_NET capacitance and Elmore delay");
+  auto verifyReduced = [&](const std::string& context) {
+    check(tv.elmoreDelay(sink, late, rise) == delay && tv.netTotalCap(net, late) == cap,
+          context + " lost authoritative R_NET delay or capacitance");
+  };
+  for (bool resize : {false, true}) {
+    {
+      ScopedCallbackPause pause(session.eventBus());
+      EcoTransaction tx(dv);
+      TimingView::TrialScope scope(tv, {});
+      if (resize) {
+        check(dv.replaceMaster(pad, dv.findMaster("PDBSDU_X2")), "resize sink above R_NET cap");
+      } else {
+        insertUnrelatedBuffer();
+      }
+      auto verifyCap = [&] {
+        check(std::abs(tv.netTotalCap(net, late) - (resize ? 150e-15f : cap)) < 1e-18f,
+              "trial must use the larger of live pin and R_NET capacitance");
+      };
+      verifyCap();
+      check(scope.evaluateTrialDetailed().valid, "evaluate paused R_NET trial");
+      verifyCap();
+      tx.rollback();
+    }
+    verifyReduced(resize ? "resize rollback" : "topology rollback");
+  }
+
+  for (bool new_sink : {false, true}) {
+    {
+      TimingView::TrialScope scope(tv, {});
+      EcoTransaction tx(dv);
+      PinId load = unrelated;
+      if (new_sink) {
+        const auto inst = dv.createInst("extra_load", dv.findMaster("BUFX1"), {9000, 0});
+        load = dv.findInstPin(inst, "A");
+      } else {
+        check(dv.disconnectPin(load), "disconnect sink from source net");
+      }
+      check(dv.connectPin(load, net), "connect sink to R_NET");
+      check(scope.evaluateTrialDetailed().valid, "evaluate rewired R_NET destination");
+      tx.rollback();
+    }
+    verifyReduced("destination rollback");
+    tv.updateIncremental();
+    verifyReduced("update after destination rollback");
+  }
+
+  auto measure = [&](PinId load, CornerMode mode) {
+    return std::pair{tv.netTotalCap(dv.pinNet(load), mode), tv.elmoreDelay(load, mode, rise)};
+  };
+  const auto buffer = dv.findInst("u_sck_drv"), input = dv.findInstPin(buffer, "A");
+  const auto original = dv.instMaster(buffer), larger = dv.findMaster("BUFX2");
+  const auto reduced = measure(input, late);
+  check(std::abs(reduced.first - 80e-15f) < 1e-18f && std::abs(reduced.second - 25e-12f) < 1e-15f,
+        "expected R_NET on the resizable buffer input");
+  {
+    TimingView::TrialScope scope(tv, {});
+    EcoTransaction tx(dv);
+    check(dv.replaceMaster(buffer, larger), "resize R_NET sink");
+    const auto result = scope.evaluateTrialDetailed(TrialAccuracy::kFullIncremental);
+    check(result.valid && result.actual_accuracy == TrialAccuracy::kFullIncremental, "full R_NET resize trial");
+    check(measure(input, late) == reduced, "full resize trial lost R_NET");
+    tx.rollback();
+  }
+  check(measure(input, late) == reduced, "full resize rollback lost R_NET");
+  tv.updateIncremental();
+  check(measure(input, late) == reduced, "update after full resize rollback lost R_NET");
+  for (auto master : {larger, original}) {
+    check(dv.replaceMaster(buffer, master), "commit R_NET sink resize");
+    tv.updateIncremental();
+    check(measure(input, late) == reduced, "committed resize lost R_NET");
+  }
+
+  {
+    EcoTransaction tx(dv);
+    TimingView::TrialScope scope(tv, {});
+    tv.setNetRcTree(customTree(sink));
+    check(std::abs(tv.elmoreDelay(sink, late, rise) - 3e-12f) < 1e-15f, "speculative tree replaces R_NET");
+    check(scope.evaluateTrialDetailed().valid, "evaluate speculative R_NET replacement");
+    tx.rollback();
+  }
+  verifyReduced("RC rollback");
+  tv.updateIncremental();
+  verifyReduced("update after RC rollback");
+
+  const auto a = dv.findInstPin(dv.findInst("u_mosi_buf"), "A");
+  const auto b = dv.findInstPin(dv.findInst("u_unrel_ff2"), "D");
+  const auto a_late = measure(a, late), a_early = measure(a, early);
+  const auto b_late = measure(b, late), b_early = measure(b, early);
+  check(a_late == a_early && b_late == b_early && a_late.first > 60e-15f && b_late.first > 90e-15f &&
+            a_late.second > 0 && b_late.second > 0, "both corners share detailed SPEF");
+  const auto reduced_early = measure(sink, early);
+  {
+    EcoTransaction tx(dv);
+    TimingView::TrialScope scope(tv, {});
+    tv.setNetRcTree(customTree(a));
+    tv.setNetRcTree(customTree(sink));
+    tv.setNetRcTreeForCorner(early, customTree(b));
+    check(scope.evaluateTrialDetailed().valid, "evaluate shared RC edits followed by an early split");
+    tx.rollback();
+  }
+  check(measure(a, late) == a_late && measure(a, early) == a_early &&
+            measure(b, late) == b_late && measure(b, early) == b_early,
+        "rollback across early split lost detailed SPEF");
+  verifyReduced("rollback across early split");
+  check(measure(sink, early) == reduced_early, "rollback across early split changed early R_NET");
+  for (bool committed_tree : {false, true}) {
+    attach(config);
+    if (committed_tree) {
+      tv.setNetRcTree(customTree(a));
+      tv.updateIncremental();
+    }
+    const auto before_late = measure(a, late), before_early = measure(a, early);
+    {
+      TimingView::TrialScope scope(tv, {});
+      auto replacement = customTree(a);
+      replacement.node_cap_f[1] = 50e-15;
+      tv.setNetRcTree(replacement);
+      tv.setNetRcTreeForCorner(early, customTree(b));
+      // Roll back without evaluating or querying the pending RC edits.
+    }
+    auto verifyRollback = [&] {
+      check(measure(a, late) == before_late && measure(a, early) == before_early,
+            committed_tree ? "unevaluated split lost committed RC tree" : "unevaluated split lost shared SPEF");
+      check(measure(b, late) == b_late && measure(b, early) == b_early, "unevaluated split lost second net SPEF");
+    };
+    verifyRollback();
+    tv.updateIncremental();
+    verifyRollback();
+  }
+  attach(config);
+  auto verifyUntouched = [&] {
+    check(measure(a, late) == a_late && measure(b, late) == b_late && measure(b, early) == b_early,
+          "early split changed untouched detailed SPEF");
+    verifyReduced("early corner split");
+  };
+  {
+    EcoTransaction tx(dv);
+    TimingView::TrialScope scope(tv, {});
+    tv.setNetRcTreeForCorner(early, customTree(a));
+    const auto trial = measure(a, early);
+    check(std::abs(trial.first - 24e-15f) < 1e-18f && std::abs(trial.second - 2.4e-12f) < 1e-15f,
+          "custom early RC must replace only the selected corner");
+    verifyUntouched();
+    check(scope.evaluateTrialDetailed().valid, "evaluate split SPEF trial");
+    verifyUntouched();
+    tx.rollback();
+  }
+  verifyUntouched();
+  check(measure(a, early) == a_early, "rollback lost early SPEF on edited net");
+
+  // A partial early read also splits the shared store.
+  attach(config);
+  const auto partial = work_dir / "partial_early.spef";
+  const std::string partial_spef = header + R"SPEF(*D_NET n_mosi_q 0.020
+*CONN
+*I u_mosi_ff:Q O
+*I u_mosi_buf:A I
+*CAP
+1 u_mosi_buf:A 0.020
+*RES
+1 u_mosi_ff:Q u_mosi_buf:A 100.0
+*END
+)SPEF";
+  writeText(partial, partial_spef);
+  check(tv.readSpef(partial.string(), early), "read partial early SPEF");
+  tv.updateIncremental();
+  verifyUntouched();
+  const auto replaced = measure(a, early);
+  check(std::abs(replaced.first - 24e-15f) < 1e-18f && std::abs(replaced.second - 2.4e-12f) < 1e-15f,
+        "partial early SPEF must replace the named net");
+
+  // Removing the late copy exposes whether the early store received the shared R_NET too.
+  NetRcTree empty;
+  empty.net = net;
+  tv.setNetRcTreeForCorner(late, empty);
+  tv.updateIncremental();
+  check(tv.hasNetRcTree(net), "early split omitted the shared R_NET model");
+  tv.clearNetParasitics(net);
+  check(!tv.hasNetRcTree(net), "pending clear exposed stale R_NET data");
+
+  // The partial file replaces n_mosi_q only. Keep the explicit tree on n_u2.
+  attach(config);
+  tv.setNetRcTree(customTree(b));
+  tv.updateIncremental();
+  const auto committed = measure(b, early);
+  check(std::abs(committed.first - 23e-15f) < 1e-18f && std::abs(committed.second - 2.3e-12f) < 1e-15f,
+        "expected committed shared RC tree on n_u2");
+  check(tv.readSpef(partial.string(), early), "read partial early SPEF over committed RC");
+  tv.updateIncremental();
+  check(measure(b, early) == committed && measure(b, late) == committed,
+        "partial early SPEF lost the committed tree on n_u2");
+  check(measure(a, early) == replaced && measure(a, late) == a_late,
+        "partial early SPEF must replace only the early n_mosi_q tree");
+
+  auto explicit_mosi = customTree(a);
+  explicit_mosi.node_cap_f[1] = 50e-15;
+  // Fail before the header, or after parsing both a replacement and a new annotation.
+  const auto malformed = work_dir / "malformed.spef";
+  const auto malformed_after_net = work_dir / "malformed_after_net.spef";
+  writeText(malformed, "*END\n");
+  writeText(malformed_after_net, partial_spef + R"SPEF(*D_NET n_u1 0.030
+*CONN
+*I u_unrel_ff1:Q O
+*I u_unrel_buf:A I
+*CAP
+1 u_unrel_buf:A 0.030
+*RES
+1 u_unrel_ff1:Q u_unrel_buf:A 100.0
+*END
+*D_NET n_u2
+*END
+)SPEF");
+  const auto unannotated = dv.pinNet(unrelated);
+  for (auto mode : {late, early}) {
+    attach(config);
+    const std::string context = mode == late ? "malformed late SPEF" : "malformed early SPEF";
+    const auto before_late = measure(a, late), before_early = measure(a, early);
+    const float arrival_late = tv.pinArrival(a, late, rise), arrival_early = tv.pinArrival(a, early, rise);
+    check(before_late == before_early && std::abs(before_late.first - 64e-15f) < 1e-18f &&
+              before_late.second > 0 && arrival_late > 0 && arrival_early > 0,
+          "expected 60 fF wire plus 4 fF pin and timed n_mosi_q in both corners");
+    const float pin_cap = tv.pinInputCap(unrelated, late, rise);
+    check(!tv.hasNetRcTree(unannotated) && pin_cap > 0 && tv.netTotalCap(unannotated, late) == pin_cap &&
+              tv.netTotalCap(unannotated, early) == pin_cap, "expected only pin capacitance on n_u1");
+    check(!tv.readSpef(malformed_after_net.string(), mode), context + " should fail");
+    auto checkUnchanged = [&] {
+      check(measure(a, late) == before_late && measure(a, early) == before_early,
+            context + " changed n_mosi_q SPEF capacitance or Elmore delay");
+      check(tv.pinArrival(a, late, rise) == arrival_late && tv.pinArrival(a, early, rise) == arrival_early,
+            context + " changed n_mosi_q arrival");
+      check(!tv.hasNetRcTree(unannotated) && tv.netTotalCap(unannotated, late) == pin_cap &&
+                tv.netTotalCap(unannotated, early) == pin_cap, context + " annotated n_u1");
+    };
+    checkUnchanged();
+    tv.updateIncremental();
+    checkUnchanged();
+
+    // A failed early read must leave the corners sharing subsequent late reads.
+    check(tv.readSpef(partial.string(), late), "read valid late SPEF after failure");
+    tv.updateIncremental();
+    check(measure(a, late) == replaced && measure(a, early) == replaced, context + " split the shared store");
+  }
+
+  for (auto mode : {late, early}) {
+    attach(config);
+    tv.setNetRcTree(explicit_mosi);
+    tv.updateIncremental();
+    const auto before_late = measure(a, late), before_early = measure(a, early);
+    check(before_late == before_early && std::abs(before_late.first - 54e-15f) < 1e-18f &&
+              before_late.second > 0, "expected committed n_mosi_q tree in both corners");
+    for (const auto& path : {malformed, malformed_after_net}) {
+      const std::string context = path.filename().string() + (mode == late ? " late" : " early");
+      check(!tv.readSpef(path.string(), mode), context + " should fail");
+      auto checkRestored = [&] {
+        check(tv.hasNetRcTree(explicit_mosi.net), context + " lost the committed tree");
+        check(measure(a, late) == before_late && measure(a, early) == before_early,
+              context + " changed n_mosi_q capacitance or Elmore delay");
+      };
+      checkRestored();
+      tv.updateIncremental();
+      checkRestored();
+    }
+  }
+
+  // Even a D_NET without devices replaces a committed tree in the shared store.
+  const auto empty_spef = work_dir / "empty_net.spef";
+  writeText(empty_spef, header + "*D_NET n_mosi_q 0.0\n*END\n");
+  attach(config);
+  tv.setNetRcTree(explicit_mosi);
+  tv.updateIncremental();
+  check(tv.readSpef(empty_spef.string(), late), "read empty D_NET over committed RC");
+  tv.updateIncremental();
+  check(tv.hasNetRcTree(explicit_mosi.net), "empty D_NET missing from shared store");
+  for (auto mode : {late, early}) {
+    check(tv.netTotalCap(explicit_mosi.net, mode) == tv.pinInputCap(a, mode, rise),
+          "empty D_NET retained the committed wire capacitance");
+  }
+
+  for (auto mode : {early, late}) {
+    attach(config);
+    tv.setNetRcTree(explicit_mosi);
+    tv.setNetRcTree(customTree(b));
+    tv.updateIncremental();
+    check(std::abs(tv.netTotalCap(explicit_mosi.net, mode) - 54e-15f) < 1e-18f, "committed n_mosi_q tree");
+    check(tv.readSpef(partial.string(), mode), "replace explicit n_mosi_q tree with partial SPEF");
+    auto checkReplacement = [&] {
+      check(std::abs(tv.netTotalCap(explicit_mosi.net, early) - 24e-15f) < 1e-18f, "stale early n_mosi_q tree");
+      const float expected_late = mode == early ? 54e-15f : 24e-15f;
+      check(std::abs(tv.netTotalCap(explicit_mosi.net, late) - expected_late) < 1e-18f, "wrong late n_mosi_q tree");
+    };
+    checkReplacement();
+    tv.updateIncremental();
+    checkReplacement();
+    check(measure(b, early) == committed && measure(b, late) == committed, "partial SPEF lost untouched n_u2 tree");
+    {
+      ScopedCallbackPause pause(session.eventBus());
+      EcoTransaction tx(dv);
+      TimingView::TrialScope scope(tv, {});
+      insertUnrelatedBuffer();
+      checkReplacement();
+      tx.rollback();
+    }
+    if (mode == late) {
+      // Splitting later must not resurrect the old shared tree in the early store.
+      tv.setNetRcTreeForCorner(early, customTree(b));
+      tv.updateIncremental();
+      checkReplacement();
+    }
+  }
+
+  // A late read supersedes pending edits in its own store only.
+  attach(config);
+  check(tv.readSpef(partial.string(), early), "split stores before pending late edits");
+  tv.setNetRcTreeForCorner(late, explicit_mosi);
+  tv.clearNetParasitics(net);
+  check(tv.readSpef(spef.string(), late), "read late SPEF over a pending tree and clear");
+  tv.updateIncremental();
+  check(measure(a, late) == a_late, "pending tree displaced late SPEF");
+  check(measure(a, early) == replaced, "late replacement changed early SPEF");
+  verifyReduced("pending clear before late SPEF");
+
+  attach(config);
+  tv.setNetRcTree(customTree(b));
+  tv.setNetRcTreeForCorner(early, customTree(a));
+  tv.updateIncremental();
+  check(measure(b, early) == committed && measure(b, late) == committed,
+        "early split lost the pending shared RC tree");
+
+  const auto spi_sck = dv.findNet("spi_sck"), spi_port = outputPort(spi_sck);
+  check(spi_port != kInvalidId && dv.netDriverPin(spi_sck) == kInvalidId, "expected INOUT-only spi_sck driver");
+  writeText(spef, header + R"SPEF(*R_NET spi_sck 0.100
+*DRIVER u_spi_sck_pad:PAD
+*CELL PDBSDU
+*C2_R1_C1 0.040 500.0 0.060
+*LOADS
+*RC spi_sck 30.0
+*END
+)SPEF");
+  check(tv.attachFromOpenSta(config), "attach without SPEF for early R_NET");
+  tv.updateIncremental();
+  const auto spi_late = measure(spi_port, late);
+  const float spi_late_fall = tv.elmoreDelay(spi_port, late, RiseFall::kFall);
+  check(tv.readSpef(spef.string(), early), "read INOUT R_NET into early corner");
+  tv.updateIncremental();
+  check(tv.hasNetRcTree(spi_sck), "missing early R_NET on spi_sck");
+  check(std::abs(tv.netTotalCap(spi_sck, early) - 100e-15f) < 1e-18f, "early INOUT R_NET capacitance");
+  for (auto rf : {rise, RiseFall::kFall}) {
+    check(std::abs(tv.elmoreDelay(spi_port, early, rf) - 30e-12f) < 1e-15f, "early INOUT R_NET delay");
+  }
+  check(measure(spi_port, late) == spi_late && tv.elmoreDelay(spi_port, late, RiseFall::kFall) == spi_late_fall,
+        "early R_NET changed late capacitance or delay");
+  {
+    ScopedCallbackPause pause(session.eventBus());
+    EcoTransaction tx(dv);
+    TimingView::TrialScope scope(tv, {});
+    insertUnrelatedBuffer();
+    check(std::abs(tv.netTotalCap(spi_sck, early) - 100e-15f) < 1e-18f, "paused trial lost early INOUT R_NET");
+    tx.rollback();
+  }
+  attach(config);
+  check(tv.hasNetRcTree(spi_sck), "missing R_NET on INOUT-driven spi_sck");
+  check(std::abs(tv.elmoreDelay(spi_port, late, rise) - 30e-12f) < 1e-15f, "INOUT driver R_NET delay");
+  check(std::abs(tv.elmoreDelay(spi_port, late, RiseFall::kFall) - 30e-12f) < 1e-15f, "late falling R_NET delay");
+  check(std::abs(tv.elmoreDelay(spi_port, early, RiseFall::kFall) - 30e-12f) < 1e-15f, "shared falling R_NET delay");
+  const float spi_cap = tv.netTotalCap(spi_sck, late);
+  check(std::abs(spi_cap - 100e-15f) < 1e-18f, "INOUT driver R_NET capacitance");
+  {
+    ScopedCallbackPause pause(session.eventBus());
+    EcoTransaction tx(dv);
+    TimingView::TrialScope scope(tv, {});
+    insertUnrelatedBuffer();
+    check(tv.netTotalCap(spi_sck, late) == spi_cap, "paused trial lost INOUT driver R_NET capacitance");
+    tx.rollback();
+  }
+
+  // Give the bidirectional PAD a separate driver so its load Elmore is observable.
+  tv.detach();
+  const auto pad_pin = dv.findInstPin(pad, "PAD"), pad_net = dv.pinNet(pad_pin);
+  check(dv.pinDir(pad_pin) == PinDir::kInout && dv.connectPin(pad_pin, dv.findNet("n_u3q")),
+        "connect INOUT pad as an R_NET load");
+  writeText(spef, header + R"SPEF(*R_NET n_u3q 0.100
+*DRIVER u_unrel_ff3:Q
+*CELL DFFX1
+*C2_R1_C1 0.040 500.0 0.060
+*LOADS
+*RC u_spi_sck_pad:PAD 30.0
+*END
+)SPEF");
+  attach(config);
+  const auto pad_baseline = measure(pad_pin, late);
+  check(std::abs(pad_baseline.first - 100e-15f) < 1e-18f && std::abs(pad_baseline.second - 30e-12f) < 1e-15f,
+        "expected standalone R_NET on INOUT pad");
+  {
+    TimingView::TrialScope scope(tv, {});
+    EcoTransaction tx(dv);
+    check(dv.replaceMaster(pad, dv.findMaster("PDBSDU_X2")), "resize INOUT pad");
+    const auto result = scope.evaluateTrialDetailed(TrialAccuracy::kFullIncremental);
+    check(result.valid && result.actual_accuracy == TrialAccuracy::kFullIncremental, "full INOUT resize trial");
+    check(measure(pad_pin, late) == pad_baseline, "INOUT resize trial lost R_NET");
+    tx.rollback();
+  }
+  check(measure(pad_pin, late) == pad_baseline, "INOUT resize rollback lost R_NET");
+  tv.updateIncremental();
+  check(measure(pad_pin, late) == pad_baseline, "update after INOUT resize rollback lost R_NET");
+  tv.detach();
+  check(dv.connectPin(pad_pin, pad_net), "restore INOUT pad connection");
+}
+
 }  // namespace
 
 int main() {
@@ -546,6 +1649,8 @@ int main() {
 
     check(tv.isEndpointPin(ff2_d), "u_core/u_ff2/D must be an endpoint");
     check(tv.isClockPin(ff2_ck), "u_core/u_ff2/CK must be a clock pin");
+    for (auto mode : {ieco::CornerMode::kLate, ieco::CornerMode::kEarly})
+      check(tv.isClockPin(ff2_ck, mode) && !tv.isClockPin(ff2_d, mode), "clock and data roles in each OpenSTA corner");
     check(tv.isClockNet(dv.findNet("clk")), "clk must be a clock net");
 
     const auto m_opensta = tv.globalMetrics();
@@ -651,6 +1756,15 @@ int main() {
     // 4. findPathEnds + UsefulSkew + PropagatedClock
     const auto ends = tv.findPathEnds(ieco::CornerMode::kLate, 5);
     check(!ends.empty() && !ends[0].path_pins.empty(), "findPathEnds must return valid path pins");
+    const auto hold_ends = tv.findPathEnds(ieco::CornerMode::kEarly, 1);
+    check(!hold_ends.empty(), "findPathEnds must return a hold path");
+    const auto detail = tv.globalMetricsDetailed();
+    for (const auto& end : {ends.front(), hold_ends.front()}) {
+      const float slack = tv.endpointWorstSlack(end.endpoint_pin, end.mode);
+      const float wns = end.mode == ieco::CornerMode::kLate ? detail.raw_setup_wns : detail.raw_hold_wns;
+      check(std::abs(slack - end.slack_s) < 1e-13f && std::abs(slack - wns) < 1e-13f,
+            "worst endpoint slack must match the first path end and raw WNS");
+    }
 
     const float slk_before_skew = tv.pinWorstSlack(ff2_d, ieco::CornerMode::kLate);
     tv.setClockLatencyOffset(ff2_ck, 25e-12f);
@@ -1577,6 +2691,22 @@ group_path -name reg2out -from [all_registers] -to [all_outputs]
             "group_path structural trial rollback must preserve baseline metrics");
     }
 
+    // The same late-corner pair was equivalent above. Change only ICGX4's early latch polarity.
+    {
+      const auto path = work_dir / "icg_min.lib";
+      auto lib = makeLiberty("icg_min", 0.77, 0.0, 0.55);
+      const auto enable = lib.find("enable : \"!CK\"", lib.find("cell (ICGX4)"));
+      check(enable != std::string::npos, "missing ICGX4 latch enable");
+      lib.erase(lib.find('!', enable), 1);
+      writeText(path, lib);
+      auto cfg = ocfg;
+      cfg.min_lib_paths = {path.string()};
+      check(tv.attachFromOpenSta(cfg) && tv.hasDualCorner(), "attach asymmetric early ICGs");
+      for (auto mid : {m_icg05, m_icg4})
+        check(tv.isMasterClockGating(mid) && tv.equivMasters(mid) == std::vector<ieco::MasterId>{mid},
+              "early latch polarity must isolate otherwise equivalent clock gates");
+    }
+
     // Same physical wires, different input pin capacitance. Compare an
     // early-only reference against concurrent setup/hold RC reductions.
     {
@@ -1683,6 +2813,9 @@ group_path -name reg2out -from [all_registers] -to [all_outputs]
                     "  default_max_transition : 90;\n"
                     "  default_max_fanout : 6;\n");
       limits.insert(limits.find("max_capacitance : 0.100;"), "max_fanout : 12; ");
+      const auto large = limits.find("max_capacitance : 0.250;");
+      limits.replace(limits.find("300.0", large), 5, "450.0");
+      limits.insert(limits.find("capacitance : 0.008;"), "fanout_load : 2; ");
       writeText(defaults_lib, limits);
       cfg.link_lib_paths.clear();
       cfg.max_lib_paths = {defaults_lib.string()};
@@ -1700,6 +2833,70 @@ group_path -name reg2out -from [all_registers] -to [all_outputs]
       check(std::isinf(tv.pinMaxSlewLimit(ap)) && std::isinf(tv.masterMaxSlew(slow, "A")) &&
                 std::isinf(tv.pinMaxCapLimit(ap)) && std::isinf(tv.pinMaxFanoutLimit(ap)),
             "output defaults must not constrain input pins");
+      // Exercise every accessor as the first query after a suppressed callback.
+      const auto input = dv.findInstPin(u_b1, "A"), upstream = dv.pinNet(input);
+      const auto mode = ieco::CornerMode::kLate;
+      const auto rf = ieco::RiseFall::kRise;
+      tv.setNetRcTree({upstream, {dv.netDriverPin(upstream), input, ap}, {0, 10e-15, 0},
+                       {{0, 1, 1000, 0}, {0, 2, 100, 0}}});
+      tv.updateIncremental();
+      const float old_cap = tv.netTotalCap(upstream, mode);
+      const float old_delay = tv.elmoreDelay(input, mode, rf);
+      auto electrical = [&] {
+        return std::vector<float>{tv.pinMaxSlewLimit(b1_y), tv.pinMaxCapLimit(b1_y), tv.pinMaxFanoutLimit(b1_y),
+                                  tv.pinFanoutLoad(input), tv.pinInputCap(input, mode, rf), tv.netTotalCap(upstream, mode),
+                                  tv.elmoreDelay(input, mode, rf)};
+      };
+      const auto baseline = electrical();
+      check(dv.replaceMaster(u_b1, m_b2), "establish upsize reference");
+      tv.updateIncremental();
+      const auto upsized = electrical();
+      check(dv.replaceMaster(u_b1, m_b1), "restore upsize reference");
+      tv.updateIncremental();
+      {
+        ieco::TimingView::TrialScope trial(tv, {});
+        ieco::ScopedCallbackPause pause(sess_opensta.eventBus());
+        ieco::EcoTransaction tx(dv);
+        check(dv.replaceMaster(u_b1, m_b2) && electrical() == upsized, "live trial electrical values");
+        tx.rollback();
+      }
+      check(electrical() == baseline, "trial rollback changed electrical values");
+      auto pausedQuery = [&](auto query, float expected, float tolerance, const std::string& name) {
+        const float original = query();
+        {
+          ieco::TimingView::TrialScope trial(tv, {});
+          ieco::ScopedCallbackPause pause(sess_opensta.eventBus());
+          ieco::EcoTransaction tx(dv);
+          check(dv.replaceMaster(u_b1, m_b2), "paused trial upsize for " + name);
+          check(std::abs(query() - expected) < tolerance, "stale trial " + name + " before evaluation");
+          tx.rollback();
+        }
+        check(query() == original, "trial rollback lost original " + name);
+        {
+          ieco::ScopedCallbackPause pause(sess_opensta.eventBus());
+          check(dv.replaceMaster(u_b1, m_b2), "paused upsize for " + name);
+        }
+        const float value = query();
+        check(tv.isAttached() && std::abs(value - expected) < tolerance, "stale " + name + " after paused upsize");
+        check(dv.replaceMaster(u_b1, m_b1), "restore after " + name);
+        tv.updateIncremental();
+      };
+      pausedQuery([&] { return tv.pinMaxSlewLimit(b1_y); }, 450e-12f, 1e-14f, "slew limit");
+      pausedQuery([&] { return tv.pinMaxCapLimit(b1_y); }, 250e-15f, 1e-17f, "cap limit");
+      pausedQuery([&] { return tv.pinMaxFanoutLimit(b1_y); }, 6, 1e-5f, "fanout limit");
+      pausedQuery([&] { return tv.pinFanoutLoad(input); }, 2, 1e-5f, "fanout load");
+      pausedQuery([&] { return tv.pinInputCap(input, mode, rf); }, 8e-15f, 1e-17f, "input cap");
+      pausedQuery([&] { return tv.netTotalCap(upstream, mode); }, old_cap + 4e-15f, 1e-17f, "net capacitance");
+      pausedQuery([&] { return tv.elmoreDelay(input, mode, rf); }, old_delay + 4e-12f, 1e-14f, "Elmore delay");
+      {
+        ieco::EcoTransaction tx(dv);
+        check(dv.destroyNet(upstream), "temporarily delete a net with RC");
+        (void)tv.isClockPin(input);
+        check(!tv.hasNetRcTree(upstream), "deleted net exposed stale RC");
+        tx.rollback();
+      }
+      check(std::abs(tv.elmoreDelay(input, mode, rf) - old_delay) < 1e-14f && tv.hasNetRcTree(upstream),
+            "query during transaction lost RC on rollback");
       const auto drv_sdc = work_dir / "drv.sdc";
       writeText(drv_sdc, std::string(kSdcBase) +
                          "set_max_capacitance 0.060 [current_design]\n"
@@ -2262,7 +3459,7 @@ library(hfn_drv_lib) {
   }
   cell(BUFX4) {
     area : 4.0;
-    pin(A) { direction : input; capacitance : 0.010; max_transition : 100.0; }
+    pin(A) { direction : input; capacitance : 0.020; max_transition : 100.0; }
     pin(Y) {
       direction : output; function : "A"; max_capacitance : 10.0; max_transition : 100.0;
       timing() {
@@ -2540,6 +3737,52 @@ END LIBRARY
         tv.rebuildAllDrvSets();
         check(tv.globalMetricsDetailed().metrics.slew_violations == 0u,
               "syncFromAuthoritativeSta must reconcile paused-callback master swap before advancing seq");
+        // Keep 36 loads, above the fast swap's input invalidation threshold.
+        for (int i = 36; i < kLoads; ++i)
+          check(dv.disconnectPin(dv.findInstPin(dv.findInst("u_ld_" + std::to_string(i)), "A")), "trim fanout");
+        const auto load = dv.findInst("u_ld_0"), sink = dv.findInstPin(load, "A");
+        ieco::NetRcTree tree;
+        tree.net = n_big;
+        tree.node_pins.push_back(dv.netDriverPin(n_big));
+        for (auto pin : dv.netPins(n_big)) {
+          if (pin == tree.node_pins.front()) continue;
+          tree.segments.push_back({0, static_cast<uint32_t>(tree.node_pins.size()), 1000.0, 0.0});
+          tree.node_pins.push_back(pin);
+        }
+        check(tree.segments.size() == 36, "expected 36 resistive branches");
+        tree.node_cap_f.resize(tree.node_pins.size(), 5e-15);
+        tv.setNetRcTree(tree);
+        tv.updateIncremental();
+        auto delay = [&] { return tv.elmoreDelay(sink, ieco::CornerMode::kLate, ieco::RiseFall::kRise); };
+        const float baseline = delay();
+        check(std::abs(baseline - 15e-12f) < 1e-15f, "36-load baseline Elmore delay");
+        for (auto accuracy : {ieco::TrialAccuracy::kLocalProjection, ieco::TrialAccuracy::kFullIncremental}) {
+          {
+            ieco::ScopedCallbackPause pause(sess_opensta.eventBus());
+            ieco::EcoTransaction tx(dv);
+            ieco::TimingView::TrialScope scope(tv, std::span<const ieco::InstId>(&load, 1));
+            check(dv.replaceMaster(load, m_buf4), "upsize high-fanout sink");
+            check(std::abs(delay() - (baseline + 10e-12f)) < 1e-15f, "stale speculative Elmore delay");
+            const auto result = scope.evaluateTrialDetailed(accuracy);
+            check(result.valid && result.actual_accuracy == accuracy, "unexpected high-fanout trial accuracy");
+            tx.rollback();
+          }
+          check(delay() == baseline, "high-fanout rollback retained speculative Elmore delay");
+        }
+        {
+          ieco::ScopedCallbackPause pause(sess_opensta.eventBus());
+          ieco::EcoTransaction outer_tx(dv);
+          ieco::TimingView::TrialScope outer(tv, {});
+          {
+            ieco::EcoTransaction inner_tx(dv);
+            ieco::TimingView::TrialScope inner(tv, std::span<const ieco::InstId>(&load, 1));
+            check(dv.replaceMaster(load, m_buf4) && delay() > baseline, "nested sink upsize");
+            check(inner.evaluateTrialDetailed().valid, "nested Elmore evaluation");
+            inner_tx.commit();
+          }
+          outer_tx.rollback();
+        }
+        check(delay() == baseline, "outer rollback retained child Elmore delay");
         // Detach before drv_builder goes out of scope so flushAllAndDetach never touches freed iDB.
         sess_opensta.flushAllAndDetach();
       }
@@ -2948,12 +4191,17 @@ MACRO PDBSDU
   PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.1 0.1 0.2 0.2 ; END END A
   PIN PAD DIRECTION INOUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 1.8 0.1 1.9 0.2 ; END END PAD
 END PDBSDU
+MACRO PDBSDU_X2
+  CLASS PAD ; SIZE 2.0 BY 2.0 ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.1 0.1 0.2 0.2 ; END END A
+  PIN PAD DIRECTION INOUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 1.8 0.1 1.9 0.2 ; END END PAD
+END PDBSDU_X2
 END LIBRARY
 )LEF");
 
-        auto makeGcLib = [](const std::string& name, double scale) {
+        auto makeGcLib = [](const std::string& name, double scale, const char* large_pad_cap = "0.020") {
           auto d = [&](double v) { return std::to_string(v * scale); };
-          return "library(" + name + ") {\n"
+          std::string lib = "library(" + name + ") {\n"
               "  delay_model : table_lookup;\n"
               "  time_unit : \"1ps\";\n"
               "  voltage_unit : \"1V\";\n"
@@ -3061,11 +4309,13 @@ END LIBRARY
               "        fall_transition(t2x2) { values(\"" + d(19) + ", " + d(48) + "\", \"" + d(24) + ", " + d(62) + "\"); }\n"
               "      }\n"
               "    }\n"
-              "  }\n"
-              "  cell(PDBSDU) {\n"
+              "  }\n";
+          for (auto [pad, cap] : {std::pair{"PDBSDU", "0.010"}, std::pair{"PDBSDU_X2", large_pad_cap}}) {
+            lib +=
+              "  cell(" + std::string(pad) + ") {\n"
               "    area : 20.0;\n"
               "    pad_cell : true;\n"
-              "    pin(A) { direction : input; capacitance : 0.010; }\n"
+              "    pin(A) { direction : input; capacitance : " + std::string(cap) + "; }\n"
               "    pin(PAD) { direction : inout; function : \"A\"; max_capacitance : 1.000;\n"
               "      timing() { related_pin : \"A\"; timing_sense : positive_unate;\n"
               "        cell_rise(t2x2) { values(\"" + d(60) + ", " + d(110) + "\", \"" + d(75) + ", " + d(135) + "\"); }\n"
@@ -3074,8 +4324,9 @@ END LIBRARY
               "        fall_transition(t2x2) { values(\"" + d(24) + ", " + d(52) + "\", \"" + d(30) + ", " + d(68) + "\"); }\n"
               "      }\n"
               "    }\n"
-              "  }\n"
-              "}\n";
+              "  }\n";
+          }
+          return lib + "}\n";
         };
         writeText(gc_lib, makeGcLib("genclk_lib", 1.0));
         writeText(gc_lib_min, makeGcLib("genclk_min_lib", 0.6));
@@ -3174,6 +4425,14 @@ set_output_delay 20.0 -clock SYS [get_ports {dout spi_mosi}]
         check(gdv.attach(gc_builder.get_def_service()->get_design(),
                          gc_builder.get_def_service()->get_layout()),
               "genclk test attach design failed");
+        const auto trial_lib = work_dir / "spef_trial.lib";
+        writeText(trial_lib, makeGcLib("spef_trial", 1.0, "0.150"));
+        ieco::OpenStaAttachConfig trial_cfg;
+        trial_cfg.max_lib_paths = {trial_lib.string()};
+        trial_cfg.sdc_path = gc_sdc_setup_nogen.string();
+        trial_cfg.thread_count = 2;
+        checkSpefTrials(work_dir, gc_sess, trial_cfg);
+
         ieco::OpenStaAttachConfig gc_cfg;
         gc_cfg.max_lib_paths = {gc_lib.string()};
         gc_cfg.min_lib_paths = {gc_lib_min.string()};
@@ -3586,6 +4845,35 @@ set_output_delay 20.0 -clock SYS [get_ports {dout spi_mosi}]
                 gtv.pinArrival(g_pad_a, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
             check(spef_late_only_cap > 0.10e-12f && (spef_late_pad_arr - pre_pad_arr) > 100e-12f,
                   "12e-1c kLate-only SPEF must shift late cap & u_spi_sck_pad/A arrival");
+            // Only the late scene has wire capacitance. Both scenes must
+            // follow the live sink even before paused edits are evaluated.
+            for (bool resize : {false, true}) {
+              {
+                ieco::ScopedCallbackPause pause(gc_sess.eventBus());
+                ieco::EcoTransaction tx(gdv);
+                ieco::TimingView::TrialScope scope(gtv, {});
+                if (resize) {
+                  check(gdv.replaceMaster(g_pad, gdv.findMaster("PDBSDU_X2")), "resize SPEF sink");
+                } else {
+                  check(gdv.insertBuffer(g_n_u1, std::span<const ieco::PinId>(&g_ubuf_a, 1), gm_b1).ok(),
+                        "unrelated topology edit during SPEF trial");
+                }
+                auto verifyCap = [&] {
+                  const float pin_cap = resize ? 20e-15f : 10e-15f;
+                  check(std::abs(gtv.netTotalCap(g_n_sck_a, ieco::CornerMode::kLate) - (120e-15f + pin_cap)) < 1e-18f,
+                        "trial lost late SPEF wire or live pin cap");
+                  check(std::abs(gtv.netTotalCap(g_n_sck_a, ieco::CornerMode::kEarly) - pin_cap) < 1e-18f,
+                        "late SPEF leaked into early trial cap");
+                };
+                verifyCap();
+                check(scope.evaluateTrialDetailed().valid, "evaluate paused SPEF trial");
+                verifyCap();
+                tx.rollback();
+              }
+              check(gtv.netTotalCap(g_n_sck_a, ieco::CornerMode::kLate) == spef_late_only_cap &&
+                        gtv.netTotalCap(g_n_sck_a, ieco::CornerMode::kEarly) == pre_sck_cap_e,
+                    "SPEF rollback changed baseline capacitance");
+            }
             {
               ieco::EcoTransaction tx(gdv);
               ieco::TimingView::TrialScope scope(gtv, std::span<const ieco::InstId>(&g_sck_drv, 1));
@@ -5419,6 +6707,8 @@ set_output_delay -clock clk 10.0 [get_ports dout]
     }
     sess_opensta.flushAllAndDetach();
     sess_ista.flushAllAndDetach();
+    testPinThreeStateAndSequentialSync(work_dir);
+    testLinkAndCornerChecks(work_dir);
     fs::remove_all(work_dir);
     std::cout << "ieco_opensta_inc_test PASSED\n";
     return 0;

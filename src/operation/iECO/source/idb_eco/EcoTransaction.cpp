@@ -195,6 +195,7 @@ void DesignView::rollbackTransaction(uint64_t tx_id) {
             }
           }
           ir.master_id = cmd.aux_id;
+          ir.is_sequential = cmd.old_flag;
           ir.pins = cmd.saved_pins;
           impl_->markInstDirty(cmd.id);
           impl_->recordTopoInst(cmd.id);

@@ -186,6 +186,7 @@ InstId DesignView::createInst(std::string_view name, MasterId master, PointDbu l
   ir.dirty_idb = true;
 
   const auto& mr = impl_->masters[master];
+  ir.is_sequential = mr.lef_sequential;
   for (const auto& t : mr.terms) {
     if (t.is_pg) continue;
     const PinId pid = static_cast<PinId>(impl_->pins.size());
@@ -373,6 +374,7 @@ bool DesignView::replaceMaster(InstId inst, MasterId target_master) {
   cmd.kind = Impl::UndoKind::kReplaceMaster;
   cmd.id = inst;
   cmd.aux_id = old_master;
+  cmd.old_flag = ir.is_sequential;
   cmd.saved_pins = ir.pins;
   for (PinId pid : ir.pins) {
     if (pid < impl_->pins.size()) {
@@ -429,6 +431,7 @@ bool DesignView::replaceMaster(InstId inst, MasterId target_master) {
   }
 
   ir.master_id = target_master;
+  ir.is_sequential = target_mr.lef_sequential;
   ir.pins = std::move(new_pins);
   impl_->markInstDirty(inst);
   impl_->recordTopoInst(inst);
@@ -508,6 +511,13 @@ BufferInsertionResult DesignView::insertBuffer(NetId net, std::span<const PinId>
       res.message = "load pin does not belong to net or is the driver";
       return res;
     }
+    const bool is_valid_sink = impl_->pins[lp].is_io ? impl_->pins[lp].dir == PinDir::kOutput
+                                                    : impl_->pins[lp].dir == PinDir::kInput;
+    if (!is_valid_sink) {
+      res.status = BufferInsertionStatus::kInvalidLoad;
+      res.message = "load pin must be an instance input or IO output port";
+      return res;
+    }
     if (seen.insert(lp).second) {
       unique_loads.push_back(lp);
     }
@@ -581,6 +591,8 @@ bool DesignView::removeBuffer(InstId buf_inst) {
     } else if (d == PinDir::kOutput) {
       out_pin = pid;
       ++out_cnt;
+    } else {
+      return false;
     }
   }
   if (in_cnt != 1 || out_cnt != 1) return false;
@@ -592,14 +604,20 @@ bool DesignView::removeBuffer(InstId buf_inst) {
   }
   if (impl_->nets[in_net].dont_touch || impl_->nets[out_net].dont_touch) return false;
 
-  auto netHasIoPort = [&](NetId nid) {
+  auto canMerge = [&](NetId nid, bool& has_io) {
+    int drivers = 0;
     for (PinId pid : impl_->nets[nid].pins) {
-      if (impl_->isValidPin(pid) && impl_->pins[pid].is_io) return true;
+      if (!impl_->isValidPin(pid)) continue;
+      const auto& pin = impl_->pins[pid];
+      if (pin.dir == PinDir::kInout || pin.dir == PinDir::kUnknown) return false;
+      has_io |= pin.is_io;
+      if (pin.dir != (pin.is_io ? PinDir::kInput : PinDir::kOutput)) continue;
+      if (++drivers > 1 || (nid == out_net && pid != out_pin)) return false;
     }
-    return false;
+    return drivers == 1;
   };
-  const bool in_has_io = netHasIoPort(in_net);
-  const bool out_has_io = netHasIoPort(out_net);
+  bool in_has_io = false, out_has_io = false;
+  if (!canMerge(in_net, in_has_io) || !canMerge(out_net, out_has_io)) return false;
   if (in_has_io && out_has_io) return false;
 
   EcoTransaction tx(*this);

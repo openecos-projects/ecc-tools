@@ -210,8 +210,15 @@ struct DesignView::Impl {
     SizeDbu size;
     MasterClass master_class = MasterClass::kUnknown;
     bool dont_use = false;
+    int8_t lib_sequential = -1;  // -1 uses the LEF fallback, 0/1 override it from Liberty.
+    bool lef_sequential = false;
     std::vector<TermRec> terms;
     std::unordered_map<std::string, uint32_t> term_map;
+  };
+
+  struct SeqOverrideLayer {
+    const void* owner = nullptr;  // Timing backend identity, or nullptr for manual overrides.
+    std::vector<int8_t> values;    // Per MasterId: -1 unset, 0 false, 1 true.
   };
 
   struct InstRec {
@@ -318,6 +325,7 @@ struct DesignView::Impl {
   std::vector<BoxDbu> placement_blockages;
 
   std::vector<MasterRec> masters;
+  std::vector<SeqOverrideLayer> seq_override_layers;
   std::vector<InstRec> insts;
   std::vector<NetRec> nets;
   std::vector<PinRec> pins;
@@ -389,6 +397,8 @@ struct DesignView::Impl {
 
   void clearAll();
   void loadFromIdb();
+  SeqOverrideLayer& getOrCreateSeqOverrideLayer(const void* owner);
+  void recomputeMasterSequentialOverrides();
 
   void markInstDirty(InstId iid) {
     if (iid < insts.size()) {

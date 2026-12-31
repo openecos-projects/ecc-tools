@@ -33,9 +33,11 @@ class LibertyPort
   LibertyPort() = default;
   ~LibertyPort() = default;
   // getter
+  bool get_has_min_capacitance() const { return _has_min_capacitance; }
   std::string& get_port_name() { return _port_name; }
   int32_t get_declaration_index() const { return _declaration_index; }
   double get_capacitance() const { return _capacitance; }
+  bool has_capacitance() const { return _has_capacitance; }
   double get_drive_resistance() const { return _drive_resistance; }
   AnalysisEdgeValues& get_trans_capacitance_map() { return _trans_capacitance_map; }
   LogicExpression& get_function_expression() { return _function_expression; }
@@ -53,10 +55,15 @@ class LibertyPort
   std::optional<double>& get_max_transition() { return _max_transition; }
   const std::optional<double>& get_max_transition() const { return _max_transition; }
   // setter
+  void set_has_min_capacitance(bool v) { _has_min_capacitance = v; }
   void set_three_state_expression(const LogicExpression& expression) { _three_state_expression = expression; }
   void set_port_name(const std::string& port_name) { _port_name = port_name; }
   void set_declaration_index(int32_t index) { _declaration_index = index; }
-  void set_capacitance(const double capacitance) { _capacitance = capacitance; }
+  void set_capacitance(const double capacitance)
+  {
+    _capacitance = capacitance;
+    _has_capacitance = true;
+  }
   void set_drive_resistance(const double drive_resistance) { _drive_resistance = drive_resistance; }
   template <typename Values> void set_trans_capacitance_map(const Values& trans_capacitance_map)
   {
@@ -83,6 +90,8 @@ class LibertyPort
   bool _is_input = false;
   bool _is_output = false;
   bool _is_clock = false;
+  bool _has_capacitance = false;
+  bool _has_min_capacitance = false;
   double _fanout_load = 1.0;
   std::optional<double> _max_fanout;
   std::optional<double> _max_capacitance;

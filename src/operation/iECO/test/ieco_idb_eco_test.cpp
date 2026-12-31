@@ -207,6 +207,49 @@ int main() {
   check(dv.rows().size() == 6 && dv.siteWidthDbu() == 200 && dv.rowHeightDbu() == 1000,
         "row metadata mismatch");
 
+  // Neither another driver nor a bidirectional pin can be moved behind a buffer.
+  {
+    ieco::EcoTransaction tx(dv);
+    const auto net = dv.findNet("n_mid");
+    const auto driver = dv.netDriverPin(net);
+    const auto second = dv.findInstPin(dv.findInst("u_g3"), "Y");
+    const auto pad = dv.findInstPin(dv.findInst("u_pad"), "PAD");
+    check(dv.connectPin(second, net) && dv.disconnectPin(pad) && dv.connectPin(pad, net), "create multi-driver net");
+    check(dv.netDriverPin(net) == driver && dv.pinDir(second) == ieco::PinDir::kOutput &&
+              dv.pinDir(pad) == ieco::PinDir::kInout, "unexpected driver or pin directions");
+    const auto before = dv.computeStructureHash();
+    for (auto invalid : {second, pad}) {
+      const ieco::PinId loads[] = {dv.findInstPin(dv.findInst("u_g1"), "A"), invalid};
+      const auto result = dv.insertBuffer(net, loads, dv.findMaster("BUFX1"));
+      check(result.status == ieco::BufferInsertionStatus::kInvalidLoad && dv.computeStructureHash() == before,
+            "invalid load must reject the whole insertion without editing the net");
+    }
+    tx.rollback();
+  }
+
+  {
+    ieco::EcoTransaction tx(dv);
+    check(dv.disconnectPin(dv.netDriverPin(dv.findNet("n_cone2"))), "disconnect buffer input driver");
+    const auto before = dv.computeStructureHash();
+    check(!dv.removeBuffer(dv.findInst("u_out_buf")) && dv.computeStructureHash() == before,
+          "removeBuffer must reject an undriven input without edits");
+    tx.rollback();
+  }
+
+  for (const auto* net_name : {"n_cone2", "n_out"}) {
+    for (bool bidirectional : {false, true}) {
+      ieco::EcoTransaction tx(dv);
+      const auto extra = bidirectional ? dv.findInstPin(dv.findInst("u_pad"), "PAD")
+                                       : dv.findInstPin(dv.findInst("u_g3"), "Y");
+      if (bidirectional) check(dv.disconnectPin(extra), "disconnect pad");
+      check(dv.connectPin(extra, dv.findNet(net_name)), "connect unsafe pin to buffer net");
+      const auto before = dv.computeStructureHash();
+      check(!dv.removeBuffer(dv.findInst("u_out_buf")) && dv.computeStructureHash() == before,
+            "removeBuffer must reject multi-driver and INOUT nets without edits");
+      tx.rollback();
+    }
+  }
+
   // 1. Pad-only / INOUT dont_touch auto-marking
   const uint32_t pad_marked = dv.markExternalPadOnlyNetsDontTouch();
   check(pad_marked == 1 && dv.isDontTouchNet(dv.findNet("n_pad")),
