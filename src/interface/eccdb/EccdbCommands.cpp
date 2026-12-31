@@ -424,12 +424,23 @@ using ConfigMap = std::map<std::string, std::any>;
   return paths;
 }
 
+[[nodiscard]] std::size_t libertyLoaderWorkers(const ConfigMap& config) noexcept
+{
+  if (const auto it = config.find("-thread_number"); it != config.end()) {
+    if (const auto* threads = std::any_cast<int32_t>(&it->second); threads != nullptr && *threads > 0) {
+      return std::clamp<std::size_t>(static_cast<std::size_t>(*threads), 1, 4);
+    }
+  }
+  return 4;
+}
+
 class LibertyInputs
 {
  public:
   LibertyInputs() = default;
 
-  explicit LibertyInputs(const std::vector<std::string>& paths) : _libraries(eccdb::adapters::loadLibertyLibrariesParallel(paths))
+  explicit LibertyInputs(const std::vector<std::string>& paths, std::size_t max_workers = 4)
+      : _libraries(eccdb::adapters::loadLibertyLibrariesParallel(paths, max_workers))
   {
     _raw.reserve(_libraries.size());
     for (const auto& library : _libraries) {
@@ -530,7 +541,7 @@ struct LibertyCache
     inputs.clear();
   }
 
-  [[nodiscard]] const LibertyInputs& load(const Json& options, LibertyInputs& local)
+  [[nodiscard]] const LibertyInputs& load(const Json& options, LibertyInputs& local, std::size_t max_workers = 4)
   {
     const auto paths = stringList(options, "liberty_files");
     const bool reuse = boolOption(options, "reuse_liberty", false);
@@ -547,10 +558,10 @@ struct LibertyCache
       throw std::invalid_argument("EccDB native stage requires option 'liberty_files' with at least one path");
     }
     if (!key) {
-      local = LibertyInputs(paths);
+      local = LibertyInputs(paths, max_workers);
       return local;
     }
-    inputs = LibertyInputs(paths);
+    inputs = LibertyInputs(paths, max_workers);
     signature = std::move(*key);
     return inputs;
   }
@@ -655,7 +666,7 @@ void runCts(eccdb::DatabaseContext& context, const std::filesystem::path& config
   }
   const auto workers = worker_option ? std::max(1, jsonInt32(*worker_option, "thread_number")) : 4;
   liberty_cache.clear();
-  LibertyInputs liberty{liberty_paths};
+  LibertyInputs liberty{liberty_paths, std::clamp<std::size_t>(static_cast<std::size_t>(workers), 1, 4)};
   auto source = std::make_shared<eccdb::adapter::icts::CtsEccdbAdapter>(
       context, [&liberty](const std::string& master_name) { return liberty.findCell(master_name); }, sdc_path, liberty.raw(), std::move(anchor), workers);
   auto& api = icts::CTSAPI::getInst();
@@ -755,7 +766,7 @@ void runSta(eccdb::DatabaseContext& context, const Json& options, const ConfigMa
             std::unique_ptr<eccdb::ClockTreePack>* out_clock_tree)
 {
   LibertyInputs liberty;
-  const auto& inputs = liberty_cache.load(options, liberty);
+  const auto& inputs = liberty_cache.load(options, liberty, libertyLoaderWorkers(config));
   auto spef = loadSpef(options);
   const bool extract_lib = boolOption(options, "extract_lib");
   std::optional<ClockTreeMetadata> metadata;
@@ -815,7 +826,7 @@ std::filesystem::path runPw(eccdb::DatabaseContext& context, const Json& options
   }
   std::filesystem::path dataset;
   LibertyInputs liberty;
-  const auto& inputs = liberty_cache.load(options, liberty);
+  const auto& inputs = liberty_cache.load(options, liberty, libertyLoaderWorkers(config));
   auto spef = loadSpef(options);
   // Windowed analysis streams the trace directly from the source path.
   auto vcd = mode == ecc::PowerMode::kAverage ? loadVcd(options) : nullptr;

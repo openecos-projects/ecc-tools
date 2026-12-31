@@ -97,6 +97,35 @@ def test_sta_and_power_share_liberty(design, tmp_path):
     }
 
 
+@pytest.mark.parametrize("tool", ["sta", "pw"])
+@pytest.mark.parametrize("thread_number", [1, 2])
+def test_liberty_loader_respects_thread_number(design, tmp_path, capfd, tool, thread_number):
+    db, options, _ = design
+    options["thread_number"] = thread_number
+    for name in ("extra1", "extra2"):
+        lib = tmp_path / f"{name}.lib"
+        lib.write_text(LIBERTY.replace("buffers", name).replace("BUF", name.upper()))
+        options["liberty_files"].append(str(lib))
+
+    run = getattr(db, f"run_{tool}")
+    before = eccdb.liberty_cache_stats()
+    run(options={**options, "temp_directory_path": str(tmp_path / "first")})
+    captured = capfd.readouterr()
+    log = captured.out + captured.err
+    if thread_number == 1:
+        assert "Loaded 3 Liberty files with" not in log
+    elif (os.cpu_count() or 1) >= 2:
+        assert "Loaded 3 Liberty files with 2 workers" in log
+    loaded = {**before, "cached": True, "file_count": 3, "misses": before["misses"] + 1}
+    assert eccdb.liberty_cache_stats() == loaded
+
+    run(options={**options, "temp_directory_path": str(tmp_path / "second")})
+    reused = {**loaded, "hits": before["hits"] + 1}
+    assert eccdb.liberty_cache_stats() == reused
+    eccdb.clear_liberty_cache()
+    assert eccdb.liberty_cache_stats() == {**reused, "cached": False, "file_count": 0}
+
+
 def test_reload_on_edit_replacement_and_reordering(design, tmp_path):
     db, options, lib = design
     misses = eccdb.liberty_cache_stats()["misses"]
