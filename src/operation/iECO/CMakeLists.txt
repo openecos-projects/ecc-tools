@@ -31,7 +31,7 @@ if(IECO_HAS_OPENSTA)
         PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/include
             ${CMAKE_CURRENT_SOURCE_DIR}/source
-            ${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/OpenSTA
+            "${IECO_OPENSTA_RESOLVED_SOURCE_DIR}"
     )
 
     target_link_libraries(ieco_opensta_backend

@@ -11,11 +11,13 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <map>
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "PlaceDB.h"
@@ -23,7 +25,235 @@
 #include "PlaceDBRoutability.h"
 #include "PlaceDBTiming.h"
 
+#define ECC_TOOLS_PLACEOPT_API_VERSION 2
+
 namespace ecc_placeopt_native {
+
+constexpr int placeoptApiVersion() noexcept { return ECC_TOOLS_PLACEOPT_API_VERSION; }
+bool hasActiveDesign();
+std::size_t pruneEmptyPowerGroundStubNets();
+
+struct RectDbu
+{
+  int32_t lx = 0;
+  int32_t ly = 0;
+  int32_t hx = 0;
+  int32_t hy = 0;
+};
+
+struct LayerFixedMetalRects
+{
+  std::string layer_name;
+  std::vector<RectDbu> rects;
+};
+
+std::vector<LayerFixedMetalRects> queryFixedMetalRectsByLayer();
+
+enum class PlacementStatus : uint8_t
+{
+  kUnplaced = 0,
+  kPlaced = 1,
+  kFixed = 2,
+  kCover = 3,
+};
+
+struct RoutingLayerSnapshot
+{
+  std::string name;
+  bool is_horizontal = true;
+  bool has_explicit_direction = false;
+  int32_t pitch_x_dbu = 0;
+  int32_t pitch_y_dbu = 0;
+  int32_t width_dbu = 0;
+  int32_t min_width_dbu = 0;
+  int32_t default_spacing_dbu = 0;
+  int32_t eol_spacing_dbu = 0;
+  int32_t eol_width_dbu = 0;
+  std::vector<int32_t> prl_widths_dbu;
+  std::vector<std::vector<int32_t>> prl_table_dbu;
+};
+
+struct RowSnapshot
+{
+  std::string name;
+  std::string site_name;
+  int32_t orig_x = 0;
+  int32_t orig_y = 0;
+  int32_t num_x = 0;
+  int32_t num_y = 0;
+  int orient_def = -1;  // 0=N,1=W,2=S,3=E,4=FN,5=FW,6=FS,7=FE,-1=unknown
+  int32_t step_x = 0;
+  int32_t step_y = 0;
+};
+
+struct TrackGridSnapshot
+{
+  char direction = 'x';  // 'v' = kDirectionX, 'h' = kDirectionY, 'x' = other
+  int32_t start = 0;
+  int32_t count = 0;
+  int32_t step = 0;
+  std::vector<std::string> layer_names;
+};
+
+struct GCellGridSnapshot
+{
+  bool is_x = true;
+  int32_t start = 0;
+  int32_t num = 0;
+  int32_t step = 0;
+};
+
+struct LayerRectSnapshot
+{
+  std::string layer_name;
+  RectDbu rect;
+};
+
+struct ViaDefSnapshot
+{
+  std::string name;
+  bool is_generate = false;
+  std::string rule_name;
+  int32_t cut_size_x = 0;
+  int32_t cut_size_y = 0;
+  int32_t cut_spacing_x = 0;
+  int32_t cut_spacing_y = 0;
+  int32_t bot_enclosure_x = 0;
+  int32_t bot_enclosure_y = 0;
+  int32_t top_enclosure_x = 0;
+  int32_t top_enclosure_y = 0;
+  std::string bot_layer;
+  std::string cut_layer;
+  std::string top_layer;
+  int32_t cut_rows = 1;
+  int32_t cut_cols = 1;
+  std::vector<LayerRectSnapshot> fixed_rects;
+};
+
+struct RegionSnapshot
+{
+  std::string name;
+  bool is_guide = false;
+  std::vector<RectDbu> rects;
+};
+
+struct MasterObsSnapshot
+{
+  std::string name;
+  int32_t width = 0;
+  int32_t height = 0;
+  int32_t origin_x = 0;
+  int32_t origin_y = 0;
+  bool is_core_or_block = false;
+  std::vector<LayerRectSnapshot> obs_and_pin_rects;
+};
+
+struct InstanceSnapshot
+{
+  std::string name;
+  std::string master_name;
+  int32_t master_index = -1;
+  int32_t x = 0;
+  int32_t y = 0;
+  int orient_def = 0;
+  PlacementStatus status = PlacementStatus::kUnplaced;
+  bool has_coordinate = false;
+  std::string region_name;
+};
+
+struct IoPortSnapshot
+{
+  bool placed = false;
+  PlacementStatus status = PlacementStatus::kUnplaced;
+  bool has_coordinate = false;
+  int32_t x = 0;
+  int32_t y = 0;
+  int orient_def = 0;
+  std::vector<LayerRectSnapshot> shapes;
+};
+
+struct IoPinSnapshot
+{
+  std::string pin_name;
+  std::string net_name;
+  char xplace_direction = 'x';  // 'o' for kInput, 'i' for kOutput, 'x' otherwise
+  bool is_special_or_pg = false;
+  bool is_port_exist = false;
+  PlacementStatus term_status = PlacementStatus::kUnplaced;
+  bool term_placed = false;
+  bool has_location = false;
+  int32_t loc_x = 0;
+  int32_t loc_y = 0;
+  int orient_def = 0;
+  std::vector<IoPortSnapshot> ports;
+};
+
+struct SpecialNetRectSnapshot
+{
+  std::string layer_name;
+  RectDbu rect;
+  bool is_horizontal_rail = false;
+  int32_t rail_y = 0;
+};
+
+struct SpecialNetViaSnapshot
+{
+  std::string via_name;
+  int32_t x = 0;
+  int32_t y = 0;
+};
+
+struct SpecialNetSnapshot
+{
+  std::string name;
+  char type = 'x';  // 'p' = VDD, 'g' = VSS, 'x' = other
+  std::vector<SpecialNetRectSnapshot> rects;
+  std::vector<SpecialNetViaSnapshot> vias;
+};
+
+struct RegularWireSegmentSnapshot
+{
+  std::string layer_name;
+  int32_t fx = 0, fy = 0, fz = 0;
+  int32_t tx = 0, ty = 0, tz = -1;
+};
+
+struct RegularNetSnapshot
+{
+  std::string name;
+  char connect_type = 's';  // 'p','g','s','c','x'
+  std::vector<std::string> io_pin_names;
+  std::vector<std::pair<std::string, std::string>> inst_pins;  // (inst_name, pin_name), non-PG
+  std::vector<RegularWireSegmentSnapshot> wires;
+};
+
+struct RoutingResourceSnapshot
+{
+  bool valid = false;
+  uint32_t dbu_per_micron = 0;
+  std::string design_name;
+  bool has_die = false;
+  RectDbu die;
+  std::vector<RoutingLayerSnapshot> routing_layers;
+  std::vector<RowSnapshot> rows;
+  std::vector<TrackGridSnapshot> track_grids;
+  std::vector<GCellGridSnapshot> gcell_grids;
+  std::vector<ViaDefSnapshot> vias;
+  std::vector<RegionSnapshot> regions;
+  std::vector<MasterObsSnapshot> masters;
+  std::vector<InstanceSnapshot> instances;
+  std::vector<IoPinSnapshot> io_pins;
+  std::vector<LayerRectSnapshot> routing_blockages;
+  std::vector<RectDbu> placement_blockages;
+  std::vector<SpecialNetSnapshot> special_nets;
+  std::vector<RegularNetSnapshot> regular_nets;
+};
+
+/// Owned data in iDB order. Names are unchanged, including DEF escapes.
+RoutingResourceSnapshot queryRoutingResourceSnapshot();
+/// Copy original slots simultaneously. Only single-port, PLACED signal pins are eligible.
+std::size_t permutePlacedIoPinSlots(const std::vector<std::pair<std::string, std::string>>& target_to_source_pin_names);
+
 
 struct DbPaths
 {
@@ -85,6 +315,7 @@ python_interface::PlaceDBRoutability buildPlaceDBRoutability(const python_interf
                                                              int num_routing_grids_y);
 
 /// DataManager::write_placement_back: x/y for the first len iDB instances.
+void writePlacementBack(const std::vector<double>& x, const std::vector<double>& y);
 void writePlacementBack(const std::vector<float>& x, const std::vector<float>& y);
 
 /// PyPlaceDB::syncPlacementFromIdb: refresh movable coordinates, orientations
@@ -93,6 +324,8 @@ void syncPlacementFromIdb(python_interface::PlaceDB& geometry);
 
 /// PyPlaceDB::writeMacroPlacementBack: commit the frozen macro candidates of
 /// geometry using movable-node coordinates. Returns the number of updates.
+std::size_t writeMacroPlacementBack(const python_interface::PlaceDB& geometry, const std::vector<double>& movable_x,
+                                    const std::vector<double>& movable_y);
 std::size_t writeMacroPlacementBack(const python_interface::PlaceDB& geometry, const std::vector<float>& movable_x,
                                     const std::vector<float>& movable_y);
 
@@ -116,11 +349,108 @@ bool saveDef(const std::filesystem::path& def);
 bool saveNetlist(const std::filesystem::path& verilog, std::set<std::string> exclude_cell_names = {});
 bool saveMacroTcl(const std::filesystem::path& tcl);
 
+struct ClockTreeTimingState
+{
+  std::string analysis;
+  std::string source_edge;
+  std::string local_edge;
+  uint64_t predecessor = UINT64_MAX;
+  double arrival_ns = 0.0;
+  double slew_ns = 0.0;
+  bool arrival_valid = false;
+  bool slew_valid = false;
+};
+
+struct ClockTreeNode
+{
+  uint64_t id = 0;
+  std::string name;
+  std::string instance_name;
+  std::string pin_name;
+  std::string master;
+  std::string kind;
+  std::string cell_role;
+  int32_t x_dbu = 0;
+  int32_t y_dbu = 0;
+  bool position_valid = false;
+  bool sink = false;
+  bool inactive = false;
+  bool arrival_valid = false;
+  bool slew_valid = false;
+  double arrival_ns = 0.0;
+  double slew_ns = 0.0;
+  std::vector<ClockTreeTimingState> timing_states;
+};
+
+struct ClockTreeEdge
+{
+  uint64_t from = 0;
+  uint64_t to = 0;
+  bool cell_arc = false;
+  bool negative_unate = false;
+  std::string net_name;
+  std::string cell_master;
+};
+
+struct ClockTreeNetwork
+{
+  std::string name;
+  std::string net_name;
+  std::vector<uint64_t> roots;
+  std::vector<ClockTreeNode> nodes;
+  std::vector<ClockTreeEdge> edges;
+  bool timing_available = false;
+  std::string diagnostic;
+};
+
+struct CapturedClockTree
+{
+  std::string timing_source = "cts_fast_sta";
+  std::string arrival_reference = "source_rise_late_physical_insertion";
+  std::vector<ClockTreeNetwork> clocks;
+  bool valid() const { return !clocks.empty(); }
+};
+
 struct NativeCtsResult
 {
   bool ok = false;
   std::string message;
+  bool has_clock_tree = false;
+  CapturedClockTree clock_tree;
 };
+
+std::optional<CapturedClockTree> lastCapturedClockTree();
+void clearCapturedClockTree();
+bool reconcileClockTreeWithIdb(CapturedClockTree& tree);
+
+struct GeometrySnapshotOptions
+{
+  std::filesystem::path output_dir;
+  std::filesystem::path thumbnail_path;
+  std::string clock_tree_stage;  // "", "post_floorplan", "cts", "filler"
+  bool use_last_captured_clock_tree = true;
+  bool reconcile_clock_tree_with_idb = true;
+  int schema_version = 2;
+};
+
+struct GeometrySnapshotResult
+{
+  bool ok = false;
+  std::filesystem::path manifest_path;
+  uint64_t clock_tree_clock_count = 0;
+  uint64_t clock_tree_node_count = 0;
+  uint64_t clock_tree_edge_count = 0;
+  uint64_t clock_tree_timing_count = 0;
+  std::string message;
+};
+
+GeometrySnapshotResult saveGeometrySnapshot(const GeometrySnapshotOptions& options,
+                                            const CapturedClockTree* explicit_clock_tree = nullptr);
+
+GeometrySnapshotResult saveClockTreeBinary(const std::filesystem::path& output_dir,
+                                           const std::string& stage = "cts",
+                                           const CapturedClockTree* explicit_clock_tree = nullptr,
+                                           bool reconcile_with_idb = true);
 
 /// Thin C++ wrapper invoking iCTS on the live iDB design (no iCTS algorithm changes).
 /// Callers MUST follow the Exclusive Writer Protocol: flushAndDetach() iECO before calling,
@@ -131,6 +461,13 @@ struct NativeRtResult
 {
   bool ok = false;
   std::string message;
+  bool has_dr_summary = false;
+  uint64_t within_net_violations = 0;
+  uint64_t among_net_violations = 0;
+  uint64_t total_violations = 0;
+  uint64_t total_vias = 0;
+  uint64_t total_patches = 0;
+  double total_wirelength_um = 0.0;
 };
 
 /// Thin C++ wrapper invoking iRT detailed routing (initRT -> runRT -> destroyRT) on the live iDB design.

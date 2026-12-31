@@ -471,7 +471,11 @@ CornerResult evaluateCorner(Database& db, SharedGeometry& shared, const CornerDa
   auto& pool = shared.patches.topology;
   const auto* edge_base = pool.get_edge_pool().data();
   const int32_t nets = layout.get_regular_net_num();
-  const CapResponseEvaluator evaluator(corner.get_cap_library(), *corner.get_process_technology(), db.get_layer_table());
+  const auto& process = *corner.get_process_technology();
+  auto& layers = db.get_layer_table();
+  const auto& library = corner.get_cap_library();
+  const auto evaluator = library ? CapResponseEvaluator(library, process, layers)
+                                 : CapResponseEvaluator(corner.get_legacy_pattern_grid(), process, layers);
   const CornerGeometry geometry(db, corner, shared);
   const auto& neighbors = shared.neighbors;
   const double unit = geometry.micron_per_dbu;
@@ -537,8 +541,11 @@ CornerResult evaluateCorner(Database& db, SharedGeometry& shared, const CornerDa
             if (response)
               fold(part.finite, response->c_finite);
           }
-          const auto shield = lateralShield(evaluator, edge, cs, edge.get_width() * unit, vertical, length);
-          evaluateCrossLayer(neighbors, geometry, evaluator, edge, cs, shield, id, edge_base, g, result.cross[net]);
+          // Only binary tables model separate cross-layer pairs and their shielding.
+          if (library) {
+            const auto shield = lateralShield(evaluator, edge, cs, edge.get_width() * unit, vertical, length);
+            evaluateCrossLayer(neighbors, geometry, evaluator, edge, cs, shield, id, edge_base, g, result.cross[net]);
+          }
         }
       }
       geometry.addViaCapacitance(layout.get_net_list()[net], edges, ground);

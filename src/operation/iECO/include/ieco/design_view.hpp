@@ -229,6 +229,9 @@ class DesignView {
   void preserveNetPinOrder(uint64_t tx_id, NetId net);
   void commitTransaction(uint64_t tx_id);
   void rollbackTransaction(uint64_t tx_id);
+  uint64_t currentTransactionId() const;
+  uint64_t lastEndedTransactionId() const;
+  bool lastEndedTransactionCommitted() const;
 
   // Sparse topology mutation log (inst create/destroy/replaceMaster, net create/destroy/connect/disconnect/clock).
   uint64_t topologyMutationSeq() const;

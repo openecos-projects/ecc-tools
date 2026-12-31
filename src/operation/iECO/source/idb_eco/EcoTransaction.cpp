@@ -100,10 +100,24 @@ void DesignView::preserveNetPinOrder(uint64_t tx_id, NetId net) {
   }
 }
 
+uint64_t DesignView::currentTransactionId() const {
+  return (impl_ && !impl_->tx_stack.empty()) ? impl_->tx_stack.back().tx_id : 0;
+}
+
+uint64_t DesignView::lastEndedTransactionId() const {
+  return impl_ ? impl_->last_ended_tx_id : 0;
+}
+
+bool DesignView::lastEndedTransactionCommitted() const {
+  return impl_ ? impl_->last_ended_tx_committed : false;
+}
+
 void DesignView::commitTransaction(uint64_t tx_id) {
   if (impl_->tx_stack.empty() || impl_->tx_stack.back().tx_id != tx_id) return;
   Impl::TxFrame top = std::move(impl_->tx_stack.back());
   impl_->tx_stack.pop_back();
+  impl_->last_ended_tx_id = tx_id;
+  impl_->last_ended_tx_committed = true;
   if (!impl_->tx_stack.empty()) {
     auto& parent = impl_->tx_stack.back();
     const size_t needed = parent.cmds.size() + top.cmds.size();
@@ -130,6 +144,8 @@ void DesignView::rollbackTransaction(uint64_t tx_id) {
   if (impl_->tx_stack.empty() || impl_->tx_stack.back().tx_id != tx_id) return;
   Impl::TxFrame top = std::move(impl_->tx_stack.back());
   impl_->tx_stack.pop_back();
+  impl_->last_ended_tx_id = tx_id;
+  impl_->last_ended_tx_committed = false;
 
   const bool prev_rollback = impl_->in_rollback;
   impl_->in_rollback = true;

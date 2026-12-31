@@ -31,6 +31,7 @@
 #include "ircx/itf/Technology.hpp"
 #include "signoff/CapLibrary.hpp"
 #include "signoff/CapResponse.hpp"
+#include "signoff/PatternGrid.hpp"
 
 namespace ircx::pattern_cap {
 
@@ -73,7 +74,49 @@ class CapResponseEvaluator
     }
   }
 
-  double lateralWindowUm() const { return lib_->header.lateral_window_um; }
+  CapResponseEvaluator(std::shared_ptr<const pattern::PatternGrid> grid, const itf::Technology& process,
+                       LayerTable& layer_table)
+      : legacy_grid_(std::move(grid)), half_node_scale_(process.globals.half_node_scale)
+  {
+    if (auto status = process::validateProcessEvaluation(process, itf::EffectDomain::kCapacitance, itf::EvaluationStage::kExtraction,
+                                                         process::CapacitanceScope::kWiresOnly);
+        !status)
+      throw std::runtime_error("CapResponseEvaluator: " + status.error);
+    if (!legacy_grid_) throw std::runtime_error("missing legacy PatternGrid");
+    if (!(half_node_scale_ > 0.0 && std::isfinite(half_node_scale_)))
+      throw std::runtime_error("CapResponseEvaluator: HALF_NODE_SCALE_FACTOR must be positive and finite");
+
+    std::size_t matched_masters = 0;
+    for (const auto& [design_lid, design_name] : layer_table.get_design_idx_to_name_map()) {
+      if (design_lid <= 0) continue;
+      const auto* proc_name = findProcessLayerName(layer_table, design_lid);
+      if (!proc_name) continue;
+      const auto cond = std::ranges::find(process.conductors, *proc_name, &itf::Conductor::name);
+      if (cond == process.conductors.end() || cond->layer_type != itf::LayerType::kRouting) continue;
+
+      const auto index = static_cast<std::uint16_t>(cond - process.conductors.begin());
+      design_to_process_[design_lid] = index;
+      process_to_design_[index] = design_lid;
+      design_to_cond_[design_lid] = &*cond;
+      design_has_etch_[design_lid] = std::abs(cond->etch + cond->capacitive_only_etch) > 1e-12 || !cond->etch_tables.empty();
+
+      std::string grid_name = design_name;
+      if (legacy_grid_->hasLayer(design_name))
+        grid_name = design_name;
+      else if (legacy_grid_->hasLayer(*proc_name))
+        grid_name = *proc_name;
+      if (legacy_grid_->hasMaster(grid_name))
+        ++matched_masters;
+      design_to_grid_name_[design_lid] = std::move(grid_name);
+    }
+    if (design_to_process_.empty() || matched_masters == 0)
+      throw std::runtime_error("CapResponseEvaluator: no design routing layers matched the legacy PatternGrid");
+  }
+
+  double lateralWindowUm() const
+  {
+    return legacy_grid_ ? std::clamp(legacy_grid_->maxGapUm() * half_node_scale_, 1.0, 1e6) : lib_->header.lateral_window_um;
+  }
 
   std::optional<std::uint16_t> toProcessLayer(int32_t design_lid) const
   {
@@ -85,6 +128,7 @@ class CapResponseEvaluator
   std::vector<std::pair<int32_t, double>> adjacentFiniteLayers(int32_t master_lid, int32_t below_lid,
                                                                int32_t above_lid) const
   {
+    if (legacy_grid_) return {};
     std::vector<std::pair<int32_t, double>> out;
     const auto m_opt = toProcessLayer(master_lid);
     if (!m_opt) return out;
@@ -129,23 +173,6 @@ class CapResponseEvaluator
   {
     const auto m_opt = toProcessLayer(drawn.master_lid);
     if (!m_opt) return {};
-    signoff::ContextId ctx;
-    ctx.master = *m_opt;
-    if (drawn.below_lid > 0) {
-      const auto lo_opt = toProcessLayer(drawn.below_lid);
-      if (!lo_opt) return {};
-      ctx.lower = *lo_opt;
-    } else {
-      ctx.lower = signoff::ContextId::kSubstrate;
-    }
-    if (drawn.above_lid > 0) {
-      const auto hi_opt = toProcessLayer(drawn.above_lid);
-      if (!hi_opt) return {};
-      ctx.upper = *hi_opt;
-    } else {
-      ctx.upper = signoff::ContextId::kOpen;
-    }
-
     // Apply canonical ordered capacitive etch (VWS stages -> scalar etch) to obtain silicon geometry.
     double mw = drawn.master_width_um;
     double master_shift = 0.0;
@@ -215,6 +242,30 @@ class CapResponseEvaluator
       }
     }
 
+    if (legacy_grid_) {
+      const auto base = evaluateLegacy(drawn.master_lid, drawn.below_lid, drawn.above_lid, mw,
+                                       left_phys ? left_phys->gap_um : -1.0, right_phys ? right_phys->gap_um : -1.0);
+      if (base.status != signoff::QueryStatus::kOk) return {};
+      return PieceResponse{base, 0.0};
+    }
+
+    signoff::ContextId ctx;
+    ctx.master = *m_opt;
+    if (drawn.below_lid > 0) {
+      const auto lo_opt = toProcessLayer(drawn.below_lid);
+      if (!lo_opt) return {};
+      ctx.lower = *lo_opt;
+    } else {
+      ctx.lower = signoff::ContextId::kSubstrate;
+    }
+    if (drawn.above_lid > 0) {
+      const auto hi_opt = toProcessLayer(drawn.above_lid);
+      if (!hi_opt) return {};
+      ctx.upper = *hi_opt;
+    } else {
+      ctx.upper = signoff::ContextId::kOpen;
+    }
+
     signoff::BaseCapResult base = signoff::evaluateBase(*lib_, {ctx, mw, left_phys, right_phys});
     if (base.status != signoff::QueryStatus::kOk) {
       return {};
@@ -256,6 +307,10 @@ class CapResponseEvaluator
   signoff::BaseCapResult evaluateFallback(int32_t master_lid, int32_t below_lid, int32_t above_lid, double master_width_um,
                                           double left_gap_um, double right_gap_um) const
   {
+    if (legacy_grid_) {
+      const auto gap = [](double g) { return g < 0.0 ? -1.0 : std::max(1e-12, g); };
+      return evaluateLegacy(master_lid, below_lid, above_lid, std::max(1e-12, master_width_um), gap(left_gap_um), gap(right_gap_um));
+    }
     signoff::BaseCapResult res;
     const auto m_opt = toProcessLayer(master_lid);
     if (!m_opt) {
@@ -284,6 +339,7 @@ class CapResponseEvaluator
   // Takes true center-to-center offset `abs_offset_um` so direct vertical overlaps (gap == 0) are exact.
   double evaluateCrossLayerCoupling(int32_t lid_a, int32_t lid_b, double w_a_um, double w_b_um, double abs_offset_um) const
   {
+    if (legacy_grid_) return 0.0;
     const auto a_opt = toProcessLayer(lid_a);
     const auto b_opt = toProcessLayer(lid_b);
     if (!a_opt || !b_opt || *a_opt == *b_opt) return 0.0;
@@ -329,6 +385,7 @@ class CapResponseEvaluator
       if (!g || !(g->width > 0.0)) return 0.0;
       mw = g->width;
     }
+    if (legacy_grid_) return evaluateLegacy(master_lid, below_lid, above_lid, mw, -1.0, -1.0).c_ref;
     signoff::ContextId ctx;
     ctx.master = *m_opt;
     ctx.lower = (below_lid > 0 && toProcessLayer(below_lid).has_value()) ? *toProcessLayer(below_lid)
@@ -344,7 +401,7 @@ class CapResponseEvaluator
                                       const std::vector<std::pair<int32_t, double>>& screen_coverages,
                                       double alignment = 0.5, double pitch_over_h = -1.0) const
   {
-    if (screen_coverages.empty()) return 1.0;
+    if (legacy_grid_ || screen_coverages.empty()) return 1.0;
     const auto a_opt = toProcessLayer(lid_a);
     const auto b_opt = toProcessLayer(lid_b);
     if (!a_opt || !b_opt) return 1.0;
@@ -386,7 +443,41 @@ class CapResponseEvaluator
   }
 
  private:
+  signoff::BaseCapResult evaluateLegacy(int32_t master_lid, int32_t below_lid, int32_t above_lid, double width,
+                                        double left_gap, double right_gap) const
+  {
+    const auto master = design_to_grid_name_.find(master_lid);
+    if (master == design_to_grid_name_.end() || !legacy_grid_->hasMaster(master->second))
+      return {signoff::QueryStatus::kMissingContext};
+    const auto below = design_to_grid_name_.find(below_lid);
+    const auto above = design_to_grid_name_.find(above_lid);
+    // PatternGrid coordinates and fF/um use layout microns. Extraction lengths use process microns.
+    const double w = width / half_node_scale_;
+    const double l = left_gap < 0.0 ? -1.0 : left_gap / half_node_scale_;
+    const double r = right_gap < 0.0 ? -1.0 : right_gap / half_node_scale_;
+    std::string error;
+    auto query = [&](const std::string& lo, const std::string& hi) {
+      return legacy_grid_->queryChecked(master->second, lo, hi, w, l, r, error);
+    };
+    // Sparse tables may omit the upper plane or both planes.
+    std::optional<pattern::GridCaps> caps;
+    if (above != design_to_grid_name_.end()) {
+      if (below_lid <= 0)
+        caps = query("SUBSTRATE", above->second);
+      else if (below != design_to_grid_name_.end())
+        caps = query(below->second, above->second);
+    }
+    if (!caps && below != design_to_grid_name_.end()) caps = query(below->second, "-");
+    if (!caps) caps = query("SUBSTRATE", "-");
+    if (!caps) return {signoff::QueryStatus::kMissingContext};
+    return {signoff::QueryStatus::kOk, caps->ground / half_node_scale_, 0.0, 0.0,
+            caps->left / half_node_scale_, caps->right / half_node_scale_};
+  }
+
   std::shared_ptr<const signoff::CapLibrary> lib_;
+  std::shared_ptr<const pattern::PatternGrid> legacy_grid_;
+  double half_node_scale_ = 1.0;
+  std::unordered_map<int32_t, std::string> design_to_grid_name_;
   std::unordered_map<int32_t, std::uint16_t> design_to_process_;
   std::unordered_map<std::uint16_t, int32_t> process_to_design_;
   std::unordered_map<int32_t, const itf::Conductor*> design_to_cond_;

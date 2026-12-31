@@ -39,6 +39,7 @@ fi
 cmake -B build -G Ninja \
     -DBUILD_ECOS=ON \
     -DBUILD_PYTHON=ON \
+    -DIECO_ENABLE_OPENSTA=OFF \
     -DLINKER=lld \
     -DBUILD_STATIC_LIB=OFF \
     -DCOMPATIBILITY_MODE=ON \

@@ -13,6 +13,7 @@ dependencies = [
 
 [tool.scikit-build]
 cmake.define.BUILD_ECOS = 1
+cmake.define.IECO_ENABLE_OPENSTA = "OFF"
 build.verbose = true
 build.targets = ["ecc_py"]
 # Rebuilding and reinstalling the extension while Python is importing it can

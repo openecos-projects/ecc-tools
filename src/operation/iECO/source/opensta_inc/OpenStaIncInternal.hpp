@@ -225,10 +225,35 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
   void onFullResync() override;
 
  private:
+  struct SavedPiElmoreEntry {
+    PinId drvr_pin = kInvalidId;
+    int rf_idx = 0;
+    int mm_idx = 0;
+    float c2 = 0.0f;
+    float rpi = 0.0f;
+    float c1 = 0.0f;
+    std::vector<std::pair<PinId, float>> load_elmores;
+  };
+
   struct SavedRcSnapshot {
     std::shared_ptr<const NetRcTree> rc[2];
     bool has_rc[2] = {false, false};
     bool was_dirty[2] = {false, false};
+    std::shared_ptr<const NetRcTree> spef_net_rc[2];
+    std::vector<SavedPiElmoreEntry> spef_pi_elmore[2];
+  };
+
+  struct SoftReplacedInstRec {
+    sta::Instance* orig_sinst = nullptr;
+    MasterId orig_mid = kInvalidId;
+    std::vector<PinId> orig_pins;
+  };
+
+  struct SeedPose {
+    InstId iid = kInvalidId;
+    PointDbu loc{};
+    Orient ori = Orient::kN;
+    bool valid = false;
   };
 
   struct FastEquivSwapRec {
@@ -252,7 +277,10 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
 
   struct TrialFrame {
     uint64_t scope_id = 0;
+    uint64_t orig_tx_id = 0;
+    uint64_t orig_last_ended_tx_id = 0;
     std::vector<InstId> seed_insts;
+    std::vector<SeedPose> seed_poses;
     std::unordered_set<InstId> touched_insts;
     std::unordered_set<NetId> touched_nets;
     std::unordered_map<NetId, SavedRcSnapshot> saved_rc;
@@ -264,6 +292,7 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
     std::vector<PinId> seq_check_endpoint_pins;
     std::vector<PinId> trial_recomputed_ep_pins;
     std::unordered_set<InstId> soft_deleted_insts;
+    std::unordered_map<InstId, SoftReplacedInstRec> soft_replaced_insts;
     std::vector<FastEquivSwapRec> fast_equiv_swaps;
     std::vector<SavedVertexSlew> saved_vertex_slews;
     std::vector<SavedEdgeDelay> saved_edge_delays;
@@ -271,6 +300,7 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
     std::unordered_map<PinId, std::array<std::array<float, 2>, 2>> local_pin_req;
     std::unordered_map<PinId, std::array<std::array<PinPathTiming, 2>, 2>> local_pin_worst;
     std::unordered_map<sta::Vertex*, std::array<std::array<float, 2>, 2>> saved_reg_clk_q_delay;
+    std::unordered_map<InstId, std::pair<PointDbu, Orient>> saved_inst_loc;
     size_t orig_inst_slots = 0;
     size_t orig_net_slots = 0;
     size_t orig_pin_slots = 0;
@@ -283,6 +313,9 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
     bool used_full_drv = false;
     bool graph_snapshot_valid = false;
     bool sta_mutated_in_trial = false;
+    bool genclk_invalidated = false;
+    bool any_design_mutated_in_trial = false;
+    bool had_topology_or_master_mutation = false;
     uint32_t eval_count = 0;
   };
 
@@ -396,6 +429,30 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
   // --- Engine & Analysis Helpers (OpenStaIncBackend.cpp) ---
   bool evalTclCommand(const std::string& cmd, std::string* err_out = nullptr);
   void pullDesignLimitsAndClocks();
+  bool detectGeneratedClocks() const;
+  bool isClockDefinitionPin(const sta::Pin* pin) const;
+  bool instOwnsClockDefinitionPin(const sta::Instance* inst) const;
+  bool instHasPinClockAnnotation(const sta::Instance* inst) const;
+  bool instHasPinnedSdcLatency(const sta::Instance* inst) const;
+  void removeClocksReferencingInst(sta::Instance* inst) noexcept;
+  void retireStaInstance(sta::Instance* inst) noexcept;
+  std::string makeUniqueStaChildName(const std::string& base);
+  SavedRcSnapshot captureTrialRcSnapshot(NetId nid) const;
+  void restoreSpefSnapshotToParasitics(NetId nid, int corner_idx, const SavedRcSnapshot& snap,
+                                       sta::Parasitics* parasitics);
+  void rebuildGenclkProtectionCache();
+  void refreshGeneratedClockMastersAndWaveforms();
+  bool pinTouchesGenclks(const sta::Pin* pin) const;
+  bool pinAffectsPropagatedGenclkLoadCap(const sta::Pin* pin) const;
+  bool instTouchesGenclks(const sta::Instance* inst) const;
+  bool instAffectsPropagatedGenclk(const sta::Instance* inst) const;
+  bool netTouchesGenclks(const sta::Net* net) const;
+  void invalidateGenclksAndArrivals();
+  void invalidateGenclksIfPinTouched(const sta::Pin* pin);
+  void invalidateGenclksIfPinOrPropCapTouched(const sta::Pin* pin);
+  void invalidateGenclksIfInstTouched(const sta::Instance* inst);
+  void invalidateGenclksIfInstOrPropCapTouched(const sta::Instance* inst);
+  void invalidateGenclksIfNetTouched(const sta::Net* net);
   void ensureTimingUpdated(bool need_requireds) const;
   void runIncrementalUpdateImpl(bool need_requireds);
   void refreshPinSlewViol(PinId pid);
@@ -428,6 +485,8 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
   bool attached_ = false;
   bool dual_corner_ = false;
   bool propagated_clock_ = false;
+  bool has_generated_clocks_ = false;
+  bool genclk_masters_dirty_ = false;
   bool metrics_dirty_ = true;
   bool requireds_dirty_ = true;
   bool drv_sets_dirty_ = true;
@@ -523,8 +582,31 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
   std::vector<uint8_t> cached_is_clk_net_;
   uint64_t reconciled_topo_seq_ = 0;
 
+  // Cached O(1) generated-clock protection index rebuilt after timing/Genclks updates
+  // and cleared immediately before any protected graph mutation invalidates entries.
+  struct GenclkProtectionCache {
+    bool valid = false;
+    bool any_propagated_genclk = false;
+    std::unordered_set<const sta::Vertex*> vertices;
+    std::unordered_set<const sta::Pin*> pins;
+    std::unordered_set<const sta::Net*> protected_load_nets;
+    std::unordered_set<const sta::Net*> prop_src_nets;
+    void clear() {
+      valid = false;
+      any_propagated_genclk = false;
+      vertices.clear();
+      pins.clear();
+      protected_load_nets.clear();
+      prop_src_nets.clear();
+    }
+  };
+  GenclkProtectionCache genclk_cache_;
+
   // TrialScope stack
   uint64_t next_scope_id_ = 1;
+  uint64_t unique_sta_child_seq_ = 1;
+  std::unordered_set<const sta::Instance*> sdc_clock_or_annot_insts_;
+  std::unordered_set<const sta::Instance*> tombstoned_sta_insts_;
   std::vector<TrialFrame> trial_stack_;
   LocalEvalScratch eval_scratch_;
 };

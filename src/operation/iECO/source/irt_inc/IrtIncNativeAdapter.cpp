@@ -30,7 +30,13 @@ namespace ieco {
 
 namespace {
 
-bool parseRtConfigToAnyMap(const RoutingConfig& cfg, std::map<std::string, std::any>& out) {
+bool parseRtConfigToAnyMap(const RoutingConfig& cfg, const DesignView& design,
+                           std::map<std::string, std::any>& out) {
+  auto parseBoolOrInt = [](const std::string& raw) -> int {
+    if (raw == "true" || raw == "TRUE" || raw == "True") return 1;
+    if (raw == "false" || raw == "FALSE" || raw == "False") return 0;
+    return std::stoi(raw);
+  };
   if (!cfg.rt_config_file.empty()) {
     std::ifstream ifs(cfg.rt_config_file);
     if (!ifs.is_open()) return false;
@@ -39,9 +45,10 @@ bool parseRtConfigToAnyMap(const RoutingConfig& cfg, std::map<std::string, std::
     if (j.contains("RT") && j["RT"].is_object()) {
       const auto& rt = j["RT"];
       auto readStr = [&](const char* k) -> std::string {
-        if (!rt.contains(k)) return "";
+        if (!rt.contains(k) || rt[k].is_null()) return "";
         const auto& v = rt[k];
         if (v.is_string()) return v.get<std::string>();
+        if (v.is_boolean()) return v.get<bool>() ? "1" : "0";
         if (v.is_number_integer()) return std::to_string(v.get<int64_t>());
         return "";
       };
@@ -51,15 +58,24 @@ bool parseRtConfigToAnyMap(const RoutingConfig& cfg, std::map<std::string, std::
       }
       for (const char* k : {"-thread_number", "-output_inter_result", "-enable_timing", "-output_csv"}) {
         const std::string v = readStr(k);
-        if (!v.empty()) out[k] = std::stoi(v);
+        if (!v.empty()) out[k] = parseBoolOrInt(v);
       }
     }
+  }
+  const auto& rlayers = design.routingLayers();
+  if (cfg.bottom_layer > 0 && static_cast<size_t>(cfg.bottom_layer) < rlayers.size()) {
+    out["-bottom_routing_layer"] = rlayers[static_cast<size_t>(cfg.bottom_layer)].name;
+  } else if (cfg.bottom_layer == 0 && !out.count("-bottom_routing_layer") && !rlayers.empty()) {
+    out["-bottom_routing_layer"] = rlayers[0].name;
+  }
+  if (cfg.top_layer >= 0 && static_cast<size_t>(cfg.top_layer) < rlayers.size()) {
+    out["-top_routing_layer"] = rlayers[static_cast<size_t>(cfg.top_layer)].name;
   }
   for (const auto& [k, v] : cfg.rt_overrides) {
     if (v.empty()) continue;
     if (k == "-thread_number" || k == "-output_inter_result" || k == "-enable_timing" ||
         k == "-output_csv") {
-      out[k] = std::stoi(v);
+      out[k] = parseBoolOrInt(v);
     } else {
       out[k] = v;
     }
@@ -492,6 +508,8 @@ IrtIncNativeAdapter::~IrtIncNativeAdapter() {
 bool IrtIncNativeAdapter::attach(const RoutingConfig& cfg) {
   detach();
   cfg_ = cfg;
+  skip_timing_rc_extract_ = cfg.skip_timing_rc_extract;
+  last_touched_nets_.clear();
   if (!design_.isAttached()) return false;
 
   bool want_exact_egr = cfg.use_exact_egr;
@@ -511,7 +529,7 @@ bool IrtIncNativeAdapter::attach(const RoutingConfig& cfg) {
   if (cfg.rt_config_file.empty()) return false;
 
   std::map<std::string, std::any> cfg_map;
-  if (!parseRtConfigToAnyMap(cfg, cfg_map)) return false;
+  if (!parseRtConfigToAnyMap(cfg, design_, cfg_map)) return false;
 
   // Flush any pending DesignView edits incrementally to iDB before running real iRT PA + GR.
   design_.flushDirtyToIdb();
@@ -562,7 +580,8 @@ bool IrtIncNativeAdapter::attach(const RoutingConfig& cfg) {
                (cfg_.route_clock_nets || !design_.isClockNet(nid))) {
       impl_->cached_trees[nid] = impl_->convertGrTreeToRouteTree3D(design_, nid, nullptr);
     }
-    if (timing_.isAttached() && (cfg_.route_clock_nets || !design_.isClockNet(nid))) {
+    if (timing_.isAttached() && !skip_timing_rc_extract_ &&
+        (cfg_.route_clock_nets || !design_.isClockNet(nid))) {
       extractNetRcToTiming(nid);
     }
   }
@@ -652,13 +671,27 @@ bool IrtIncNativeAdapter::handoffToDetailedRouter(bool run_detailed_route) {
   impl_->orig_gr_net_count = 0;
   impl_->mutated_gr_indices.clear();
 
-  return RTI.finishDetailedRouteFromResidentGr(preserved_trees, mutated);
+  last_dr_summary_ = {};
+  RTI.clearLastDetailedRouteSummary();
+  const bool ok = RTI.finishDetailedRouteFromResidentGr(preserved_trees, mutated);
+  const auto rt_sum = RTI.getLastDetailedRouteSummary();
+  if (rt_sum.measured) {
+    last_dr_summary_.measured = true;
+    last_dr_summary_.within_net_violations = rt_sum.within_net_violations;
+    last_dr_summary_.among_net_violations = rt_sum.among_net_violations;
+    last_dr_summary_.total_violations = rt_sum.total_violations;
+    last_dr_summary_.total_vias = rt_sum.total_vias;
+    last_dr_summary_.total_patches = rt_sum.total_patches;
+    last_dr_summary_.total_wirelength_um = rt_sum.total_wirelength_um;
+  }
+  return ok;
 }
 
 void IrtIncNativeAdapter::detach() {
   if (!attached_) return;
   attached_ = false;
   dirty_nets_.clear();
+  last_touched_nets_.clear();
   if (exact_egr_) {
     exact_egr_->detach();
     exact_egr_.reset();
@@ -697,8 +730,26 @@ const std::unordered_set<NetId>& IrtIncNativeAdapter::dirtyNets() const {
   return exact_egr_ ? exact_egr_->dirtyNets() : dirty_nets_;
 }
 
-uint32_t IrtIncNativeAdapter::updateDirtyNets(uint32_t max_overflow_iters) {
-  if (exact_egr_) return exact_egr_->updateDirtyNets(max_overflow_iters);
+void IrtIncNativeAdapter::setSkipTimingRcExtract(bool skip) {
+  skip_timing_rc_extract_ = skip;
+  cfg_.skip_timing_rc_extract = skip;
+  if (exact_egr_) exact_egr_->setSkipTimingRcExtract(skip);
+}
+
+bool IrtIncNativeAdapter::skipTimingRcExtract() const {
+  return exact_egr_ ? exact_egr_->skipTimingRcExtract() : skip_timing_rc_extract_;
+}
+
+std::vector<NetId> IrtIncNativeAdapter::lastTouchedNets() const {
+  if (!attached_) return {};
+  return exact_egr_ ? exact_egr_->lastTouchedNets() : last_touched_nets_;
+}
+
+uint32_t IrtIncNativeAdapter::updateDirtyNets(uint32_t max_overflow_iters,
+                                              std::vector<NetId>* touched_nets_out) {
+  last_touched_nets_.clear();
+  if (touched_nets_out) touched_nets_out->clear();
+  if (exact_egr_) return exact_egr_->updateDirtyNets(max_overflow_iters, touched_nets_out);
   if (!attached_ || dirty_nets_.empty()) return 0;
   if (!irt::GlobalRouter::hasInst() || !design_.isAttached()) {
     dirty_nets_.clear();
@@ -739,7 +790,13 @@ uint32_t IrtIncNativeAdapter::updateDirtyNets(uint32_t max_overflow_iters) {
         }
       }
       impl_->cached_trees[nid] = RouteTree3D{nid, {}};
-      if (timing_.isAttached()) timing_.clearNetParasitics(nid);
+      if (design_.isNetAlive(nid) && (cfg_.route_clock_nets || !design_.isClockNet(nid))) {
+        touched.insert(nid);
+      }
+      if (timing_.isAttached() &&
+          (!design_.isNetAlive(nid) || cfg_.route_clock_nets || !design_.isClockNet(nid))) {
+        timing_.clearNetParasitics(nid);
+      }
       continue;
     }
 
@@ -848,14 +905,28 @@ uint32_t IrtIncNativeAdapter::updateDirtyNets(uint32_t max_overflow_iters) {
     grid.clearHistoryCost();
   }
 
-  // 3. Refresh cached RouteTree3D & extract RC directly into TimingView
-  for (NetId nid : touched) {
+  // 3. Refresh cached RouteTree3D & optionally extract RC directly into TimingView
+  std::vector<NetId> sorted_touched(touched.begin(), touched.end());
+  std::sort(sorted_touched.begin(), sorted_touched.end());
+  last_touched_nets_ = sorted_touched;
+  if (touched_nets_out) *touched_nets_out = sorted_touched;
+
+  for (NetId nid : sorted_touched) {
     const int32_t gidx = impl_->net_to_gr_idx[nid];
     const irt::GRNet* gnet =
         (gidx >= 0 && static_cast<size_t>(gidx) < gr_nets.size()) ? &gr_nets[static_cast<size_t>(gidx)] : nullptr;
-    impl_->cached_trees[nid] = impl_->convertGrTreeToRouteTree3D(design_, nid, gnet);
+    if (design_.isNetAlive(nid) && design_.netPins(nid).size() >= 2 &&
+        (cfg_.route_clock_nets || !design_.isClockNet(nid))) {
+      impl_->cached_trees[nid] = impl_->convertGrTreeToRouteTree3D(design_, nid, gnet);
+    } else {
+      impl_->cached_trees[nid] = RouteTree3D{nid, {}};
+    }
     if (timing_.isAttached()) {
-      extractNetRcToTiming(nid);
+      if (!impl_->cached_trees[nid].valid()) {
+        timing_.clearNetParasitics(nid);
+      } else if (!skip_timing_rc_extract_) {
+        extractNetRcToTiming(nid);
+      }
     }
   }
   // Preserve the number of actual reroutes, excluding pin-only refreshes.
@@ -908,8 +979,11 @@ RouteSnapshot IrtIncNativeAdapter::snapshotRoutes(std::span<const NetId> nets) {
   return snap;
 }
 
-bool IrtIncNativeAdapter::restoreRoutes(const RouteSnapshot& snapshot) {
-  if (exact_egr_) return exact_egr_->restoreRoutes(snapshot);
+bool IrtIncNativeAdapter::restoreRoutes(const RouteSnapshot& snapshot,
+                                        std::vector<NetId>* touched_nets_out) {
+  last_touched_nets_.clear();
+  if (touched_nets_out) touched_nets_out->clear();
+  if (exact_egr_) return exact_egr_->restoreRoutes(snapshot, touched_nets_out);
   if (!attached_ || !irt::GlobalRouter::hasInst()) return false;
   auto it = impl_->snapshots.find(snapshot.snapshot_id);
   if (it == impl_->snapshots.end()) return false;
@@ -940,6 +1014,8 @@ bool IrtIncNativeAdapter::restoreRoutes(const RouteSnapshot& snapshot) {
   }
 
   // Pass 2: Restore exact saved GRPin + GRTree and re-commit onto real GRGridGraph
+  std::vector<NetId> restored_nets;
+  restored_nets.reserve(it->second.size());
   for (const auto& entry : it->second) {
     impl_->ensureNetSlot(entry.net);
     impl_->net_to_gr_idx[entry.net] = entry.gr_idx;
@@ -957,14 +1033,21 @@ bool IrtIncNativeAdapter::restoreRoutes(const RouteSnapshot& snapshot) {
       }
     }
     impl_->cached_trees[entry.net] = entry.route_tree_3d;
+    if (design_.isNetAlive(entry.net)) {
+      restored_nets.push_back(entry.net);
+    }
     if (timing_.isAttached()) {
       if (entry.route_tree_3d.valid() && design_.isNetAlive(entry.net)) {
-        extractNetRcToTiming(entry.net);
+        if (!skip_timing_rc_extract_) extractNetRcToTiming(entry.net);
       } else {
         timing_.clearNetParasitics(entry.net);
       }
     }
   }
+  std::sort(restored_nets.begin(), restored_nets.end());
+  restored_nets.erase(std::unique(restored_nets.begin(), restored_nets.end()), restored_nets.end());
+  last_touched_nets_ = restored_nets;
+  if (touched_nets_out) *touched_nets_out = restored_nets;
   return true;
 }
 

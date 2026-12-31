@@ -15,6 +15,7 @@
 
 #include <tcl.h>
 
+#include "search/Genclks.hh"
 #include "search/Levelize.hh"
 #include "search/Sim.hh"
 #include "search/Tag.hh"
@@ -148,6 +149,9 @@ void OpenStaIncBackend::clearInternalState() {
   fo_viol_nets_.clear();
   cached_is_clk_net_.clear();
   reconciled_topo_seq_ = 0;
+  unique_sta_child_seq_ = 1;
+  sdc_clock_or_annot_insts_.clear();
+  tombstoned_sta_insts_.clear();
   trial_stack_.clear();
   ep_cache_valid_ = false;
   ep_cache_.clear();
@@ -162,6 +166,9 @@ void OpenStaIncBackend::clearInternalState() {
   concrete_net_ = nullptr;
   top_inst_ = nullptr;
   dual_corner_ = false;
+  has_generated_clocks_ = false;
+  genclk_masters_dirty_ = false;
+  genclk_cache_.clear();
   split_corner_parasitics_ = false;
   had_spef_loaded_ = false;
   metrics_dirty_ = true;
@@ -480,6 +487,7 @@ bool OpenStaIncBackend::attachFromOpenSta(const OpenStaAttachConfig& config) {
   invalidateEndpointCache();
   pullDesignLimitsAndClocks();
   sta_->updateTiming(/*full=*/true);
+  rebuildGenclkProtectionCache();
   sta_->findRequireds();
   requireds_dirty_ = false;
   metrics_dirty_ = false;
@@ -566,6 +574,11 @@ bool OpenStaIncBackend::readSpef(std::string_view spef_path, CornerMode mode) {
     late_parasitics_ = late_scene_->parasitics(sta::MinMax::max());
     early_parasitics_ = early_scene_->parasitics(sta::MinMax::min());
     sta_->delaysInvalid();
+    if (has_generated_clocks_) {
+      invalidateGenclksAndArrivals();
+    } else {
+      genclk_cache_.clear();
+    }
     metrics_dirty_ = true;
     requireds_dirty_ = true;
     drv_sets_dirty_ = true;
@@ -607,7 +620,9 @@ void OpenStaIncBackend::syncFromAuthoritativeSta() {
   // before refreshing authoritative timing so reconciled_topo_seq_ never skips unapplied edits.
   reconcileReclaimedSlots();
   pullDesignLimitsAndClocks();
+  refreshGeneratedClockMastersAndWaveforms();
   sta_->updateTiming(/*full=*/true);
+  rebuildGenclkProtectionCache();
   sta_->findRequireds();
   requireds_dirty_ = false;
   metrics_dirty_ = false;
@@ -696,6 +711,815 @@ void OpenStaIncBackend::pullDesignLimitsAndClocks() {
     if (sta::LibertyCell* lc = master_caches_[mid].lib_cell[0]; lc && lc->dontUse()) {
       design_.setDontUseMaster(mid, true);
     }
+  }
+
+  has_generated_clocks_ = detectGeneratedClocks();
+  genclk_cache_.clear();
+  genclk_masters_dirty_ = has_generated_clocks_;
+
+  // Build O(1) index of sta::Instance*s owning any SDC clock definition pin or pin-level
+  // clock annotation (propagated pin / pin latency) so ordinary instance retirement and
+  // TrialScope paths take a single branch when empty (true zero overhead on port-clock designs).
+  sdc_clock_or_annot_insts_.clear();
+  if (sta_ && concrete_net_) {
+    auto markPinInst = [&](const sta::Pin* p) {
+      if (!p) return;
+      if (const sta::Instance* ci = concrete_net_->instance(p)) {
+        sdc_clock_or_annot_insts_.insert(ci);
+      }
+    };
+    for (const sta::Mode* mode : sta_->modes()) {
+      if (!mode || !mode->sdc()) continue;
+      const sta::Sdc* msdc = mode->sdc();
+      for (const sta::Clock* clk : msdc->clocks()) {
+        if (!clk) continue;
+        for (const sta::Pin* p : clk->pins()) markPinInst(p);
+        for (const sta::Pin* p : clk->leafPins()) markPinInst(p);
+        if (clk->isGenerated()) markPinInst(clk->srcPin());
+      }
+      for (const sta::Pin* p : pin_to_sta_) {
+        if (p && (msdc->isPropagatedClock(p) || msdc->hasClockLatency(p))) {
+          markPinInst(p);
+        }
+      }
+    }
+  }
+}
+
+bool OpenStaIncBackend::detectGeneratedClocks() const {
+  if (!sta_) return false;
+  for (const sta::Mode* mode : sta_->modes()) {
+    if (!mode || !mode->sdc()) continue;
+    for (const sta::Clock* clk : mode->sdc()->clocks()) {
+      if (clk && clk->isGenerated()) return true;
+    }
+  }
+  return false;
+}
+
+bool OpenStaIncBackend::isClockDefinitionPin(const sta::Pin* pin) const {
+  if (!sta_ || !pin) return false;
+  sta::Pin* mpin = const_cast<sta::Pin*>(pin);
+  for (const sta::Mode* mode : sta_->modes()) {
+    if (!mode || !mode->sdc()) continue;
+    for (const sta::Clock* clk : mode->sdc()->clocks()) {
+      if (!clk) continue;
+      if (clk->pins().contains(mpin) || clk->leafPins().contains(mpin)) {
+        return true;
+      }
+      if (clk->isGenerated() && clk->srcPin() == pin) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool OpenStaIncBackend::instOwnsClockDefinitionPin(const sta::Instance* inst) const {
+  if (!sta_ || !concrete_net_ || !inst || sdc_clock_or_annot_insts_.empty() ||
+      sdc_clock_or_annot_insts_.count(inst) == 0) {
+    return false;
+  }
+  std::unique_ptr<sta::InstancePinIterator> pins(concrete_net_->pinIterator(inst));
+  while (pins->hasNext()) {
+    if (isClockDefinitionPin(pins->next())) return true;
+  }
+  return false;
+}
+
+bool OpenStaIncBackend::instHasPinClockAnnotation(const sta::Instance* inst) const {
+  if (!sta_ || !concrete_net_ || !inst || sdc_clock_or_annot_insts_.empty() ||
+      sdc_clock_or_annot_insts_.count(inst) == 0) {
+    return false;
+  }
+  std::unique_ptr<sta::InstancePinIterator> pins(concrete_net_->pinIterator(inst));
+  while (pins->hasNext()) {
+    const sta::Pin* p = pins->next();
+    if (!p) continue;
+    for (const sta::Mode* mode : sta_->modes()) {
+      if (!mode || !mode->sdc()) continue;
+      const sta::Sdc* sdc = mode->sdc();
+      if (sdc->isPropagatedClock(p) || sdc->hasClockLatency(p)) return true;
+    }
+  }
+  return false;
+}
+
+bool OpenStaIncBackend::instHasPinnedSdcLatency(const sta::Instance* inst) const {
+  if (!sta_ || !concrete_net_ || !inst || sdc_clock_or_annot_insts_.empty() ||
+      sdc_clock_or_annot_insts_.count(inst) == 0) {
+    return false;
+  }
+  std::unique_ptr<sta::InstancePinIterator> pins(concrete_net_->pinIterator(inst));
+  while (pins->hasNext()) {
+    const sta::Pin* p = pins->next();
+    if (!p) continue;
+    for (const sta::Mode* mode : sta_->modes()) {
+      if (!mode || !mode->sdc()) continue;
+      if (mode->sdc()->hasClockLatency(p)) return true;
+    }
+  }
+  return false;
+}
+
+void OpenStaIncBackend::retireStaInstance(sta::Instance* inst) noexcept {
+  if (!sta_ || !inst) return;
+  invalidateGenclksIfInstOrPropCapTouched(inst);
+  if (!sdc_clock_or_annot_insts_.empty() && sdc_clock_or_annot_insts_.count(inst) > 0) {
+    removeClocksReferencingInst(inst);
+    // OpenSTA's Sdc::clk_latency_pins_ (a PinSet ordered by network_->id(pin)) never erases
+    // pins once a pin-level clock latency has been applied. Keep any such disconnected instance
+    // alive as a zero-connectivity tombstone until detach() rather than freeing its ConcretePin*s.
+    if (instHasPinnedSdcLatency(inst)) {
+      tombstoned_sta_insts_.insert(inst);
+      return;
+    }
+    sdc_clock_or_annot_insts_.erase(inst);
+  }
+  tombstoned_sta_insts_.erase(inst);
+  sta_->deleteInstance(inst);
+}
+
+std::string OpenStaIncBackend::makeUniqueStaChildName(const std::string& base) {
+  if (!concrete_net_ || !top_inst_) return base;
+  if (!concrete_net_->findChild(top_inst_, base)) return base;
+  for (;;) {
+    std::string cand = base + "__ieco_sta_" + std::to_string(unique_sta_child_seq_++);
+    if (!concrete_net_->findChild(top_inst_, cand)) return cand;
+  }
+}
+
+OpenStaIncBackend::SavedRcSnapshot OpenStaIncBackend::captureTrialRcSnapshot(NetId nid) const {
+  SavedRcSnapshot snap;
+  if (nid >= rc_trees_[0].size()) return snap;
+  for (int c = 0; c < 2; ++c) {
+    snap.rc[c] = rc_trees_[c][nid];
+    snap.has_rc[c] = (has_rc_tree_[c][nid] != 0);
+    snap.was_dirty[c] = (rc_dirty_[c][nid] != 0);
+  }
+  if (!had_spef_loaded_ || !concrete_net_ || nid >= net_to_sta_.size() || !net_to_sta_[nid]) {
+    return snap;
+  }
+  sta::Net* snet = net_to_sta_[nid];
+  auto captureCornerSpef = [&](int c, sta::Parasitics* parasitics) {
+    if (!parasitics || snap.has_rc[c]) return;
+    if (sta::Parasitic* pnet = parasitics->findParasiticNetwork(snet)) {
+      auto tree = std::make_shared<NetRcTree>();
+      tree->net = nid;
+      std::unordered_map<const sta::ParasiticNode*, uint32_t> node_idx;
+      const auto pnodes = parasitics->nodes(pnet);
+      tree->node_pins.reserve(pnodes.size());
+      tree->node_cap_f.reserve(pnodes.size());
+      for (const sta::ParasiticNode* pn : pnodes) {
+        if (!pn) continue;
+        const uint32_t idx = static_cast<uint32_t>(tree->node_pins.size());
+        node_idx.emplace(pn, idx);
+        const sta::Pin* spin = parasitics->pin(pn);
+        tree->node_pins.push_back(spin ? lookupPinId(spin) : kInvalidId);
+        tree->node_cap_f.push_back(static_cast<double>(parasitics->nodeGndCap(pn)));
+      }
+      for (const sta::ParasiticResistor* r : parasitics->resistors(pnet)) {
+        if (!r) continue;
+        auto it1 = node_idx.find(parasitics->node1(r));
+        auto it2 = node_idx.find(parasitics->node2(r));
+        if (it1 != node_idx.end() && it2 != node_idx.end()) {
+          tree->segments.push_back({it1->second, it2->second,
+                                    static_cast<double>(parasitics->value(r)), 0.0});
+        }
+      }
+      for (const sta::ParasiticCapacitor* cap : parasitics->capacitors(pnet)) {
+        if (!cap) continue;
+        const double cv = static_cast<double>(parasitics->value(cap)) *
+                          static_cast<double>(parasitics->couplingCapFactor());
+        auto it1 = node_idx.find(parasitics->node1(cap));
+        auto it2 = node_idx.find(parasitics->node2(cap));
+        if (it1 != node_idx.end()) tree->node_cap_f[it1->second] += cv;
+        if (it2 != node_idx.end()) tree->node_cap_f[it2->second] += cv;
+      }
+      if (!tree->node_pins.empty() || !tree->segments.empty()) {
+        snap.spef_net_rc[c] = std::move(tree);
+      }
+      return;
+    }
+    // SPEF loaded with reduce=true stores reduced PiElmore per driver pin instead of ParasiticNetwork.
+    if (sta::PinSet* drvrs = concrete_net_->drivers(snet)) {
+      std::vector<std::pair<PinId, const sta::Pin*>> load_pins;
+      std::unique_ptr<sta::NetConnectedPinIterator> pit(concrete_net_->connectedPinIterator(snet));
+      while (pit->hasNext()) {
+        const sta::Pin* p = pit->next();
+        if (p && concrete_net_->isLoad(p)) {
+          const PinId lpid = lookupPinId(p);
+          if (lpid != kInvalidId) load_pins.emplace_back(lpid, p);
+        }
+      }
+      for (const sta::Pin* dpin : *drvrs) {
+        if (!dpin) continue;
+        const PinId dpid = lookupPinId(dpin);
+        if (dpid == kInvalidId) continue;
+        for (const sta::RiseFall* rf : sta::RiseFall::range()) {
+          for (const sta::MinMax* mm : sta::MinMax::range()) {
+            sta::Parasitic* pi = parasitics->findPiElmore(dpin, rf, mm);
+            if (!pi) continue;
+            SavedPiElmoreEntry ent;
+            ent.drvr_pin = dpid;
+            ent.rf_idx = rf->index();
+            ent.mm_idx = mm->index();
+            parasitics->piModel(pi, ent.c2, ent.rpi, ent.c1);
+            for (const auto& [lpid, lspin] : load_pins) {
+              float elmore = 0.0f;
+              bool exists = false;
+              parasitics->findElmore(pi, lspin, elmore, exists);
+              if (exists) ent.load_elmores.emplace_back(lpid, elmore);
+            }
+            snap.spef_pi_elmore[c].push_back(std::move(ent));
+          }
+        }
+      }
+    }
+  };
+  captureCornerSpef(0, late_parasitics_);
+  if (split_corner_parasitics_ && early_parasitics_ && early_parasitics_ != late_parasitics_) {
+    captureCornerSpef(1, early_parasitics_);
+  }
+  return snap;
+}
+
+void OpenStaIncBackend::restoreSpefSnapshotToParasitics(NetId nid, int corner_idx,
+                                                        const SavedRcSnapshot& snap,
+                                                        sta::Parasitics* parasitics) {
+  if (!parasitics || !concrete_net_ || nid >= net_to_sta_.size() || !net_to_sta_[nid]) return;
+  if (snap.has_rc[corner_idx]) return;
+  if (snap.spef_net_rc[corner_idx]) {
+    // Temporarily bind spef_net_rc to reuse applyNetRcTreeToParasitics cleanly, then restore
+    // has_rc_tree_[corner_idx][nid] = 0 so the net remains a pure SPEF-backed net.
+    rc_trees_[corner_idx][nid] = snap.spef_net_rc[corner_idx];
+    has_rc_tree_[corner_idx][nid] = 1;
+    applyNetRcTreeToParasitics(nid, corner_idx, parasitics);
+    rc_trees_[corner_idx][nid].reset();
+    has_rc_tree_[corner_idx][nid] = 0;
+    return;
+  }
+  if (!snap.spef_pi_elmore[corner_idx].empty()) {
+    parasitics->deleteParasitics(net_to_sta_[nid]);
+    for (const auto& ent : snap.spef_pi_elmore[corner_idx]) {
+      if (ent.drvr_pin >= pin_to_sta_.size() || !pin_to_sta_[ent.drvr_pin]) continue;
+      const sta::RiseFall* rf =
+          (ent.rf_idx == static_cast<int>(sta::RiseFall::fall()->index())) ? sta::RiseFall::fall()
+                                                                           : sta::RiseFall::rise();
+      const sta::MinMax* mm =
+          (ent.mm_idx == static_cast<int>(sta::MinMax::min()->index())) ? sta::MinMax::min()
+                                                                        : sta::MinMax::max();
+      sta::Parasitic* pi =
+          parasitics->makePiElmore(pin_to_sta_[ent.drvr_pin], rf, mm, ent.c2, ent.rpi, ent.c1);
+      if (!pi) continue;
+      parasitics->setIsReducedParasiticNetwork(pi, true);
+      for (const auto& [lpid, elmore] : ent.load_elmores) {
+        if (lpid < pin_to_sta_.size() && pin_to_sta_[lpid]) {
+          parasitics->setElmore(pi, pin_to_sta_[lpid], elmore);
+        }
+      }
+    }
+  }
+}
+
+void OpenStaIncBackend::removeClocksReferencingInst(sta::Instance* inst) noexcept {
+  if (!sta_ || !concrete_net_ || !inst || sdc_clock_or_annot_insts_.empty() ||
+      sdc_clock_or_annot_insts_.count(inst) == 0) {
+    return;
+  }
+  std::unordered_set<const sta::Pin*> inst_pins;
+  std::unique_ptr<sta::InstancePinIterator> pin_it(concrete_net_->pinIterator(inst));
+  while (pin_it->hasNext()) {
+    if (const sta::Pin* p = pin_it->next()) inst_pins.insert(p);
+  }
+  if (inst_pins.empty()) return;
+
+  // Determine up-front whether any SDC clock or pin-level clock annotation references `inst`
+  // so ordinary non-clock instances take an O(pins * modes * clocks) fast exit without
+  // invalidating OpenSTA Search state.
+  bool any_clock_affected = false;
+  bool any_pin_annot_affected = false;
+  for (sta::Mode* mode : sta_->modes()) {
+    if (!mode || !mode->sdc()) continue;
+    sta::Sdc* sdc = mode->sdc();
+    for (sta::Clock* clk : sdc->clocks()) {
+      if (!clk) continue;
+      bool refs_inst = clk->isGenerated() && inst_pins.count(clk->srcPin()) > 0;
+      if (!refs_inst) {
+        for (const sta::Pin* p : clk->pins()) {
+          if (inst_pins.count(p) > 0) {
+            refs_inst = true;
+            break;
+          }
+        }
+      }
+      if (!refs_inst) {
+        for (const sta::Pin* p : clk->leafPins()) {
+          if (inst_pins.count(p) > 0) {
+            refs_inst = true;
+            break;
+          }
+        }
+      }
+      if (refs_inst) {
+        any_clock_affected = true;
+        break;
+      }
+    }
+    if (!any_pin_annot_affected) {
+      for (const sta::Pin* p : inst_pins) {
+        if (sdc->isPropagatedClock(p) || sdc->hasClockLatency(p)) {
+          any_pin_annot_affected = true;
+          break;
+        }
+      }
+    }
+  }
+  if (!any_clock_affected && !any_pin_annot_affected) return;
+
+  // Clear all Search paths/tags/Genclks BEFORE deleting or redefining any Clock* so OpenSTA
+  // can never dereference a freed Clock* or freed Pin* during destructor/rehash cleanup.
+  sta_->arrivalsInvalid();
+
+  // Purge any cached useful-skew latency offsets pointing to pins on `inst` or deleted clocks.
+  std::unordered_set<const sta::Clock*> removed_clocks;
+  for (const sta::Pin* p : inst_pins) {
+    const PinId pid = lookupPinId(p);
+    if (pid != kInvalidId) clk_latency_offsets_.erase(pid);
+  }
+
+  for (sta::Mode* mode : sta_->modes()) {
+    if (!mode || !mode->sdc()) continue;
+    sta::Sdc* sdc = mode->sdc();
+    std::vector<sta::Clock*> affected;
+    for (sta::Clock* clk : sdc->clocks()) {
+      if (!clk) continue;
+      bool refs_inst = clk->isGenerated() && inst_pins.count(clk->srcPin()) > 0;
+      if (!refs_inst) {
+        for (const sta::Pin* p : clk->pins()) {
+          if (inst_pins.count(p) > 0) {
+            refs_inst = true;
+            break;
+          }
+        }
+      }
+      if (!refs_inst) {
+        for (const sta::Pin* p : clk->leafPins()) {
+          if (inst_pins.count(p) > 0) {
+            refs_inst = true;
+            break;
+          }
+        }
+      }
+      if (refs_inst) affected.push_back(clk);
+    }
+
+    for (sta::Clock* clk : affected) {
+      const bool src_destroyed = clk->isGenerated() && inst_pins.count(clk->srcPin()) > 0;
+      sta::PinSet remaining_pins(concrete_net_);
+      if (!src_destroyed) {
+        for (const sta::Pin* p : clk->pins()) {
+          if (inst_pins.count(p) == 0) {
+            remaining_pins.insert(p);
+          }
+        }
+      }
+      if (src_destroyed || remaining_pins.empty()) {
+        removed_clocks.insert(clk);
+        sta_->removeClock(clk, sdc);
+      } else if (clk->isGenerated()) {
+        const std::string name_copy = clk->name();
+        const std::string comment_copy = clk->comment();
+        const sta::IntSeq edges_copy = clk->edges();
+        const sta::FloatSeq shifts_copy = clk->edgeShifts();
+        const bool was_add = clk->addToPins();
+        const bool was_prop = clk->isPropagated();
+        sta::Clock* explicit_master = clk->masterClkInfered() ? nullptr : clk->masterClk();
+        sta_->makeGeneratedClock(name_copy, remaining_pins, /*add_to_pins=*/true, clk->srcPin(),
+                                 explicit_master, clk->divideBy(), clk->multiplyBy(),
+                                 clk->dutyCycle(), clk->invert(), clk->combinational(),
+                                 edges_copy, shifts_copy, comment_copy, mode);
+        clk->setAddToPins(was_add);
+        clk->setIsPropagated(was_prop);
+      } else {
+        const std::string name_copy = clk->name();
+        const std::string comment_copy = clk->comment();
+        const sta::FloatSeq wave_copy = clk->waveform();
+        const float period_copy = clk->period();
+        const bool was_add = clk->addToPins();
+        const bool was_prop = clk->isPropagated();
+        sta_->makeClock(name_copy, remaining_pins, /*add_to_pins=*/true, period_copy, wave_copy,
+                        comment_copy, mode);
+        clk->setAddToPins(was_add);
+        clk->setIsPropagated(was_prop);
+      }
+    }
+
+    for (const sta::Pin* p : inst_pins) {
+      sta::Pin* mp = const_cast<sta::Pin*>(p);
+      if (sdc->isPropagatedClock(p)) sta_->removePropagatedClock(mp, mode);
+      if (sdc->hasClockLatency(p)) {
+        // Erase both generic (nullptr, pin) and all clock-specific (clk, pin) latency entries
+        // so Sdc::clk_latencies_ never retains a dangling entry referencing `p`.
+        sta_->removeClockLatency(nullptr, mp, sdc);
+        for (const sta::Clock* clk : sdc->clocks()) {
+          if (clk) sta_->removeClockLatency(clk, mp, sdc);
+        }
+      }
+    }
+    if (!affected.empty() && mode->clkNetwork()) {
+      mode->clkNetwork()->clkPinsInvalid();
+    }
+  }
+
+  if (!removed_clocks.empty()) {
+    for (auto it = clk_latency_offsets_.begin(); it != clk_latency_offsets_.end();) {
+      auto& vec = it->second.clocks;
+      vec.erase(std::remove_if(vec.begin(), vec.end(),
+                               [&](const OffsetClock& oc) {
+                                 return removed_clocks.count(oc.clock) > 0;
+                               }),
+                vec.end());
+      if (vec.empty()) it = clk_latency_offsets_.erase(it);
+      else ++it;
+    }
+  }
+
+  has_generated_clocks_ = detectGeneratedClocks();
+  invalidateGenclksAndArrivals();
+  genclk_masters_dirty_ = has_generated_clocks_;
+  refreshClockNetCache();
+  if (sta::Sdc* sdc = sta_->cmdSdc()) {
+    primary_clk_period_s_ = 0.0f;
+    for (const sta::Clock* clk : sdc->clocks()) {
+      if (!clk) continue;
+      const float period = clk->period();
+      if (isStaFinite(period) && period > 0.0f) {
+        if (primary_clk_period_s_ <= 0.0f || period < primary_clk_period_s_) {
+          primary_clk_period_s_ = period;
+        }
+      }
+    }
+  }
+}
+
+void OpenStaIncBackend::rebuildGenclkProtectionCache() {
+  if (!has_generated_clocks_) {
+    genclk_cache_.clear();
+    return;
+  }
+  if (genclk_cache_.valid || !sta_ || !sta_->graph() || !concrete_net_) return;
+  genclk_cache_.clear();
+  genclk_cache_.valid = true;
+
+  sta::Graph* graph = sta_->graph();
+  auto recordPin = [&](const sta::Pin* p, bool record_load_net, bool record_prop_net) {
+    if (!p) return;
+    genclk_cache_.pins.insert(p);
+    sta::Vertex* v1 = nullptr;
+    sta::Vertex* v2 = nullptr;
+    graph->pinVertices(p, v1, v2);
+    if (v1) genclk_cache_.vertices.insert(v1);
+    if (v2) genclk_cache_.vertices.insert(v2);
+    if (sta::Net* snet = concrete_net_->net(p)) {
+      if (record_load_net && concrete_net_->isLoad(p)) {
+        genclk_cache_.protected_load_nets.insert(snet);
+      }
+      if (record_prop_net) {
+        genclk_cache_.prop_src_nets.insert(snet);
+      }
+    }
+  };
+
+  for (const sta::Mode* mode : sta_->modes()) {
+    if (!mode || !mode->sdc() || !mode->genclks()) continue;
+    sta::Genclks* genclks = mode->genclks();
+    const sta::Sdc* sdc = mode->sdc();
+    for (const sta::Clock* clk : sdc->clocks()) {
+      if (!clk || !clk->isGenerated()) continue;
+      const sta::Clock* mclk = clk->masterClk();
+      const bool clk_prop = clk->isPropagated() || (mclk && mclk->isPropagated());
+      if (clk_prop) {
+        genclk_cache_.any_propagated_genclk = true;
+      }
+
+      // Always protect definition/source/leaf pins even if fanins() is not yet populated
+      // (e.g. initially unresolved master clock).
+      recordPin(clk->srcPin(), /*record_load_net=*/true, /*record_prop_net=*/clk_prop);
+      for (const sta::Pin* p : clk->pins()) {
+        recordPin(p, /*record_load_net=*/true, /*record_prop_net=*/clk_prop);
+      }
+      for (const sta::Pin* p : clk->leafPins()) {
+        recordPin(p, /*record_load_net=*/true, /*record_prop_net=*/clk_prop);
+      }
+      if (mclk) {
+        for (const sta::Pin* mp : mclk->leafPins()) {
+          recordPin(mp, /*record_load_net=*/false, /*record_prop_net=*/clk_prop);
+        }
+      }
+
+      sta::VertexSet* fanins = genclks->fanins(clk);
+      if (fanins) {
+        for (sta::Vertex* v : *fanins) {
+          if (!v) continue;
+          genclk_cache_.vertices.insert(v);
+          if (const sta::Pin* p = v->pin()) {
+            recordPin(p, /*record_load_net=*/true, /*record_prop_net=*/clk_prop);
+          }
+        }
+        const sta::EdgeSet& fdbk = genclks->latchFdbkEdges(clk);
+        for (const sta::Edge* e : fdbk) {
+          if (!e) continue;
+          if (sta::Vertex* fv = e->from(graph)) {
+            genclk_cache_.vertices.insert(fv);
+            if (fv->pin()) genclk_cache_.pins.insert(fv->pin());
+          }
+          if (sta::Vertex* tv = e->to(graph)) {
+            genclk_cache_.vertices.insert(tv);
+            if (tv->pin()) recordPin(tv->pin(), /*record_load_net=*/true, /*record_prop_net=*/clk_prop);
+          }
+        }
+        for (const sta::Pin* gp : clk->leafPins()) {
+          for (const sta::RiseFall* rf : sta::RiseFall::range()) {
+            for (const sta::MinMax* mm : sta::MinMax::range()) {
+              const sta::Path* p = genclks->srcPath(clk, gp, rf, mm);
+              while (p && !p->isNull()) {
+                if (sta::Vertex* pv = p->vertex(sta_.get())) {
+                  genclk_cache_.vertices.insert(pv);
+                  if (pv->pin()) {
+                    recordPin(pv->pin(), /*record_load_net=*/true, /*record_prop_net=*/clk_prop);
+                  }
+                }
+                p = p->prevPath();
+              }
+            }
+          }
+        }
+      }
+
+      // When a generated clock has an unresolved master, invalid waveform, missing fanins,
+      // or an inferred master (whose upstream cone from srcPin can change master clock),
+      // walk backward from srcPin (and leafPins when fanins is null) so reconnecting an
+      // upstream pin across separate updateIncremental() calls still triggers refresh.
+      if (!fanins || !mclk || !clk->waveformValid() || clk->masterClkInfered()) {
+        std::unordered_set<sta::Vertex*> seen;
+        std::vector<sta::Vertex*> queue;
+        auto enqueuePin = [&](const sta::Pin* p) {
+          if (!p) return;
+          sta::Vertex* v1 = nullptr;
+          sta::Vertex* v2 = nullptr;
+          graph->pinVertices(p, v1, v2);
+          if (v1 && seen.insert(v1).second) queue.push_back(v1);
+          if (v2 && seen.insert(v2).second) queue.push_back(v2);
+        };
+        enqueuePin(clk->srcPin());
+        if (!fanins) {
+          for (const sta::Pin* p : clk->leafPins()) enqueuePin(p);
+        }
+        for (size_t qi = 0; qi < queue.size(); ++qi) {
+          sta::Vertex* v = queue[qi];
+          genclk_cache_.vertices.insert(v);
+          const sta::Pin* vp = v->pin();
+          if (vp) {
+            recordPin(vp, /*record_load_net=*/true, /*record_prop_net=*/clk_prop);
+            // Stop backward expansion once we reach a non-generated clock source pin.
+            if (vp != clk->srcPin() && !clk->leafPins().contains(vp) &&
+                sdc->isLeafPinNonGeneratedClock(vp)) {
+              continue;
+            }
+          }
+          sta::VertexInEdgeIterator in_it(v, graph);
+          while (in_it.hasNext()) {
+            sta::Edge* e = in_it.next();
+            const sta::TimingRole* role = e ? e->role() : nullptr;
+            if (!role || role->isTimingCheck()) continue;
+            if (sta::Vertex* fv = e->from(graph)) {
+              if (seen.insert(fv).second) queue.push_back(fv);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+void OpenStaIncBackend::refreshGeneratedClockMastersAndWaveforms() {
+  if (!has_generated_clocks_ || !sta_ || !genclk_masters_dirty_) return;
+  sta_->ensureLevelized();
+  bool any_master_or_wave_changed = false;
+  for (sta::Mode* mode : sta_->modes()) {
+    if (!mode || !mode->sdc() || !mode->genclks()) continue;
+    sta::Genclks* genclks = mode->genclks();
+    sta::Sdc* sdc = mode->sdc();
+    struct SavedGclk {
+      sta::Clock* clk = nullptr;
+      sta::Clock* old_master = nullptr;
+      float old_period = 0.0f;
+      sta::FloatSeq old_waveform;
+      bool was_inferred = false;
+      bool was_propagated = false;
+      bool was_add_to_pins = false;
+    };
+    std::vector<SavedGclk> gclks;
+    for (sta::Clock* clk : sdc->clocks()) {
+      if (!clk || !clk->isGenerated()) continue;
+      const bool inferred = clk->masterClkInfered() || (clk->masterClk() == nullptr);
+      gclks.push_back({clk, clk->masterClk(), clk->period(), clk->waveform(), inferred,
+                       clk->isPropagated(), clk->addToPins()});
+      if (inferred) {
+        clk->setInferedMasterClk(nullptr);
+      }
+      clk->waveformInvalid();
+    }
+    if (gclks.empty()) continue;
+
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (const auto& sg : gclks) {
+        sta::Clock* clk = sg.clk;
+        if (clk->waveformValid()) continue;
+        genclks->ensureMaster(clk, sdc);
+        sta::Clock* master_clk = clk->masterClk();
+        if (master_clk && master_clk->waveformValid()) {
+          clk->generate(master_clk);
+          changed = true;
+        }
+      }
+    }
+
+    bool mode_changed = false;
+    for (const auto& sg : gclks) {
+      if (sg.clk->masterClk() != sg.old_master || sg.clk->period() != sg.old_period ||
+          sg.clk->waveform() != sg.old_waveform || !sg.clk->waveformValid()) {
+        mode_changed = true;
+        any_master_or_wave_changed = true;
+        // Re-register in-place (preserving Clock* pointer, slews/uncertainties, and any
+        // co-resident -add clocks on the same pin) so OpenSTA clears Sdc::cycle_acctings_,
+        // invalidates ClkNetwork, and sets update_genclks_ = true.
+        const sta::PinSet pins_copy = sg.clk->pins();
+        const sta::IntSeq edges_copy = sg.clk->edges();
+        const sta::FloatSeq shifts_copy = sg.clk->edgeShifts();
+        const std::string name_copy = sg.clk->name();
+        const std::string comment_copy = sg.clk->comment();
+        sta::Pin* src_pin_copy = sg.clk->srcPin();
+        const int div_copy = sg.clk->divideBy();
+        const int mul_copy = sg.clk->multiplyBy();
+        const float duty_copy = sg.clk->dutyCycle();
+        const bool inv_copy = sg.clk->invert();
+        const bool comb_copy = sg.clk->combinational();
+        const bool unresolved_now = !sg.clk->waveformValid();
+        sta::Clock* explicit_master = sg.was_inferred ? nullptr : sg.old_master;
+        if (unresolved_now) {
+          // Clock::initGeneratedClk() does not clear period_/clk_edges_ on redefinition;
+          // reset them to 0.0 via initClk() first so an unresolved generated clock matches
+          // a freshly created OpenSTA Clock before initGeneratedClk() restores generated flags.
+          sta_->makeClock(name_copy, pins_copy, /*add_to_pins=*/true, /*period=*/0.0f,
+                          sta::FloatSeq{0.0f, 0.0f}, comment_copy, mode);
+        }
+        sta_->makeGeneratedClock(name_copy, pins_copy, /*add_to_pins=*/true, src_pin_copy,
+                                 explicit_master, div_copy, mul_copy, duty_copy, inv_copy,
+                                 comb_copy, edges_copy, shifts_copy, comment_copy, mode);
+        sg.clk->setAddToPins(sg.was_add_to_pins);
+        sg.clk->setIsPropagated(sg.was_propagated);
+      }
+    }
+    if (mode_changed) {
+      sta_->updateGeneratedClks();
+      mode->clkNetwork()->clkPinsInvalid();
+    }
+  }
+
+  if (any_master_or_wave_changed) {
+    refreshClockNetCache();
+    if (sta::Sdc* sdc = sta_->cmdSdc()) {
+      primary_clk_period_s_ = 0.0f;
+      for (const sta::Clock* clk : sdc->clocks()) {
+        if (!clk) continue;
+        const float period = clk->period();
+        if (isStaFinite(period) && period > 0.0f) {
+          if (primary_clk_period_s_ <= 0.0f || period < primary_clk_period_s_) {
+            primary_clk_period_s_ = period;
+          }
+        }
+      }
+    }
+  }
+  genclk_masters_dirty_ = false;
+}
+
+bool OpenStaIncBackend::pinTouchesGenclks(const sta::Pin* pin) const {
+  if (!has_generated_clocks_ || !genclk_cache_.valid || !pin) return false;
+  if (genclk_cache_.pins.count(pin) > 0) return true;
+  if (sta_ && sta_->graph()) {
+    sta::Vertex* v1 = nullptr;
+    sta::Vertex* v2 = nullptr;
+    sta_->graph()->pinVertices(pin, v1, v2);
+    if ((v1 && genclk_cache_.vertices.count(v1) > 0) ||
+        (v2 && genclk_cache_.vertices.count(v2) > 0)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool OpenStaIncBackend::pinAffectsPropagatedGenclkLoadCap(const sta::Pin* pin) const {
+  if (!has_generated_clocks_ || !genclk_cache_.valid || !genclk_cache_.any_propagated_genclk ||
+      !pin || !concrete_net_) {
+    return false;
+  }
+  sta::Net* snet = concrete_net_->net(pin);
+  return snet != nullptr && genclk_cache_.prop_src_nets.count(snet) > 0;
+}
+
+bool OpenStaIncBackend::instTouchesGenclks(const sta::Instance* inst) const {
+  if (!has_generated_clocks_ || !genclk_cache_.valid || !concrete_net_ || !inst) return false;
+  std::unique_ptr<sta::InstancePinIterator> pins(concrete_net_->pinIterator(inst));
+  while (pins->hasNext()) {
+    if (pinTouchesGenclks(pins->next())) return true;
+  }
+  return false;
+}
+
+bool OpenStaIncBackend::instAffectsPropagatedGenclk(const sta::Instance* inst) const {
+  if (!has_generated_clocks_ || !genclk_cache_.valid || !genclk_cache_.any_propagated_genclk ||
+      !concrete_net_ || !inst) {
+    return false;
+  }
+  std::unique_ptr<sta::InstancePinIterator> pins(concrete_net_->pinIterator(inst));
+  while (pins->hasNext()) {
+    if (pinAffectsPropagatedGenclkLoadCap(pins->next())) return true;
+  }
+  return false;
+}
+
+bool OpenStaIncBackend::netTouchesGenclks(const sta::Net* net) const {
+  if (!has_generated_clocks_ || !genclk_cache_.valid || !concrete_net_ || !net) return false;
+  if (genclk_cache_.protected_load_nets.count(net) > 0) return true;
+  if (genclk_cache_.any_propagated_genclk && genclk_cache_.prop_src_nets.count(net) > 0) {
+    return true;
+  }
+  std::unique_ptr<sta::NetConnectedPinIterator> pins(concrete_net_->connectedPinIterator(net));
+  while (pins->hasNext()) {
+    if (pinTouchesGenclks(pins->next())) return true;
+  }
+  return false;
+}
+
+void OpenStaIncBackend::invalidateGenclksAndArrivals() {
+  if (!sta_) return;
+  // OpenSTA's Search::deleteEdgeBefore()/deleteVertexBefore() do not clear
+  // Genclks::vertex_src_paths_map_ / genclk_src_paths_ / genclk_info_map_.
+  // Deleting an edge or vertex on a generated-clock source path allows Graph to
+  // recycle its EdgeId/VertexId while Genclks still caches stale Path copies,
+  // causing copyGenClkSrcPaths() to inject corrupted prev_edge_id_ into Search
+  // (SIGSEGV in RequiredCmp::requiredsSave).
+  // Search::arrivalsInvalid() cleanly deletes PathGroups, Paths, and Tags
+  // (which reference GenclkInfo::src_filter_) BEFORE clearing mode->genclks(),
+  // without invalidating GraphDelayCalc delays/slews.
+  sta_->arrivalsInvalid();
+  genclk_cache_.clear();
+  genclk_masters_dirty_ = true;
+  rollback_baseline_valid_ = false;
+  metrics_dirty_ = true;
+  requireds_dirty_ = true;
+  invalidateEndpointCache();
+  for (auto& frame : trial_stack_) {
+    frame.requires_full_timing = true;
+    frame.graph_snapshot_valid = false;
+    frame.used_local_eval = false;
+    frame.sta_mutated_in_trial = true;
+    frame.genclk_invalidated = true;
+  }
+}
+
+void OpenStaIncBackend::invalidateGenclksIfPinTouched(const sta::Pin* pin) {
+  if (pinTouchesGenclks(pin)) {
+    invalidateGenclksAndArrivals();
+  }
+}
+
+void OpenStaIncBackend::invalidateGenclksIfPinOrPropCapTouched(const sta::Pin* pin) {
+  if (pinTouchesGenclks(pin) || pinAffectsPropagatedGenclkLoadCap(pin)) {
+    invalidateGenclksAndArrivals();
+  }
+}
+
+void OpenStaIncBackend::invalidateGenclksIfInstTouched(const sta::Instance* inst) {
+  if (instTouchesGenclks(inst)) {
+    invalidateGenclksAndArrivals();
+  }
+}
+
+void OpenStaIncBackend::invalidateGenclksIfInstOrPropCapTouched(const sta::Instance* inst) {
+  if (instTouchesGenclks(inst) || instAffectsPropagatedGenclk(inst)) {
+    invalidateGenclksAndArrivals();
+  }
+}
+
+void OpenStaIncBackend::invalidateGenclksIfNetTouched(const sta::Net* net) {
+  if (netTouchesGenclks(net)) {
+    invalidateGenclksAndArrivals();
   }
 }
 
@@ -1634,7 +2458,7 @@ void OpenStaIncBackend::runIncrementalUpdateImpl(bool need_requireds) {
     }
   }
 
-  syncDesignDeltaToSta({}, {}, /*record_in_trial=*/false);
+  syncDesignDeltaToSta({}, {}, /*record_in_trial=*/!trial_stack_.empty());
   dirty_insts_.clear();
   dirty_nets_.clear();
 
@@ -1642,7 +2466,9 @@ void OpenStaIncBackend::runIncrementalUpdateImpl(bool need_requireds) {
     touched_nets.insert(static_cast<NetId>(nid));
   }
 
+  refreshGeneratedClockMastersAndWaveforms();
   sta_->updateTiming(/*full=*/false);
+  rebuildGenclkProtectionCache();
   prev_paths_cleared_ = false;
   if (need_requireds) {
     sta_->findRequireds();
@@ -1962,9 +2788,14 @@ bool OpenStaIncBackend::recomputeVertexCheckEdgeDelays(sta::Vertex* ep_v) {
 
 bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out_metrics) {
   if (!sta_ || !concrete_net_ || !late_scene_ || !rollback_baseline_valid_) return false;
-  if (propagated_clock_) {
+  if (propagated_clock_ || (has_generated_clocks_ && genclk_cache_.any_propagated_genclk)) {
     for (const auto& [nid, snap] : frame.saved_rc) {
-      if (isClockNetEffective(nid)) return false;
+      if (propagated_clock_ && isClockNetEffective(nid)) return false;
+      if (has_generated_clocks_ && genclk_cache_.valid && genclk_cache_.any_propagated_genclk &&
+          nid < net_to_sta_.size() && net_to_sta_[nid] &&
+          genclk_cache_.prop_src_nets.count(net_to_sta_[nid]) > 0) {
+        return false;
+      }
     }
   }
   sta::Graph* graph = sta_->graph();
@@ -3309,7 +4140,10 @@ uint64_t OpenStaIncBackend::beginTrialScope(std::span<const InstId> seed_insts) 
 
   TrialFrame frame;
   frame.scope_id = next_scope_id_++;
+  frame.orig_tx_id = design_.currentTransactionId();
+  frame.orig_last_ended_tx_id = design_.lastEndedTransactionId();
   frame.seed_insts.assign(seed_insts.begin(), seed_insts.end());
+  frame.seed_poses.reserve(seed_insts.size());
   frame.orig_inst_slots = design_.numInstSlots();
   frame.orig_net_slots = design_.numNetSlots();
   frame.orig_pin_slots = design_.numPinSlots();
@@ -3317,6 +4151,8 @@ uint64_t OpenStaIncBackend::beginTrialScope(std::span<const InstId> seed_insts) 
   for (InstId iid : seed_insts) {
     frame.touched_insts.insert(iid);
     if (design_.isInstAlive(iid)) {
+      frame.seed_poses.push_back(
+          SeedPose{iid, design_.instLocation(iid), design_.instOrient(iid), true});
       for (PinId pid : design_.instPins(iid)) {
         const NetId nid = design_.pinNet(pid);
         if (nid != kInvalidId &&
@@ -3369,6 +4205,31 @@ TrialTimingResult OpenStaIncBackend::evaluateTrialScopeDetailed(uint64_t scope_i
   }
   auto& frame = trial_stack_.back();
   frame.sta_mutated_in_trial = true;
+  if (!frame.any_design_mutated_in_trial) {
+    for (const auto& sp : frame.seed_poses) {
+      if (sp.valid && design_.isInstAlive(sp.iid)) {
+        const PointDbu cur_loc = design_.instLocation(sp.iid);
+        const Orient cur_ori = design_.instOrient(sp.iid);
+        if (cur_loc.x != sp.loc.x || cur_loc.y != sp.loc.y || cur_ori != sp.ori) {
+          frame.any_design_mutated_in_trial = true;
+          break;
+        }
+      }
+    }
+  }
+  if (!frame.any_design_mutated_in_trial) {
+    for (const auto& [iid, orig_pose] : frame.saved_inst_loc) {
+      if (design_.isInstAlive(iid)) {
+        const PointDbu cur_loc = design_.instLocation(iid);
+        const Orient cur_ori = design_.instOrient(iid);
+        if (cur_loc.x != orig_pose.first.x || cur_loc.y != orig_pose.first.y ||
+            cur_ori != orig_pose.second) {
+          frame.any_design_mutated_in_trial = true;
+          break;
+        }
+      }
+    }
+  }
 
   // Sync only local trial edits (including paused-EventBus edits!) into OpenSTA
   std::unordered_set<InstId> seed_set(frame.seed_insts.begin(), frame.seed_insts.end());
@@ -3485,35 +4346,51 @@ TrialTimingResult OpenStaIncBackend::evaluateTrialScopeDetailed(uint64_t scope_i
   if (!frame.used_local_eval) {
     // Authoritative full incremental OpenSTA path: permanently flush any soft-deleted instances,
     // deferred fast-equiv invalidations, and touched/created nets before sta_->updateTiming(false).
+    // Permanently flush soft-deleted instances except those owning SDC clock definition
+    // pins (which must stay alive with disconnected pins during speculative trials so
+    // OpenSTA's Clock objects never hold dangling Pin* pointers before rollback/commit).
+    std::unordered_set<InstId> retained_clock_soft_deleted;
     for (InstId iid : frame.soft_deleted_insts) {
       if (iid < inst_to_sta_.size() && inst_to_sta_[iid]) {
         sta::Instance* sinst = inst_to_sta_[iid];
+        if (instOwnsClockDefinitionPin(sinst) || instHasPinClockAnnotation(sinst)) {
+          retained_clock_soft_deleted.insert(iid);
+          continue;
+        }
+        for (PinId pid : synced_inst_pins_[iid]) {
+          clk_latency_offsets_.erase(pid);
+        }
         unbindInstancePins(iid);
-        sta_->deleteInstance(sinst);
+        retireStaInstance(sinst);
         inst_to_sta_[iid] = nullptr;
         synced_inst_master_[iid] = kInvalidId;
       }
     }
-    frame.soft_deleted_insts.clear();
+    frame.soft_deleted_insts = std::move(retained_clock_soft_deleted);
     commitFastEquivSwapInvalidations(frame);
+    const bool any_prop_clk_net =
+        propagated_clock_ || (has_generated_clocks_ && genclk_cache_.any_propagated_genclk);
     for (NetId nid : frame.touched_nets) {
-      if (!isClockNetEffective(nid) || propagated_clock_) {
+      if (!isClockNetEffective(nid) || any_prop_clk_net) {
         invalidateStaNet(nid, /*delete_reduced=*/false);
       }
     }
     for (const auto& [nid, snap] : frame.saved_rc) {
-      if (frame.touched_nets.count(nid) == 0 && (!isClockNetEffective(nid) || propagated_clock_)) {
+      if (frame.touched_nets.count(nid) == 0 &&
+          (!isClockNetEffective(nid) || any_prop_clk_net)) {
         invalidateStaNet(nid, /*delete_reduced=*/false);
       }
     }
     for (size_t nid = frame.orig_net_slots; nid < design_.numNetSlots(); ++nid) {
       const NetId cnid = static_cast<NetId>(nid);
-      if (design_.isNetAlive(cnid) && (!isClockNetEffective(cnid) || propagated_clock_)) {
+      if (design_.isNetAlive(cnid) && (!isClockNetEffective(cnid) || any_prop_clk_net)) {
         invalidateStaNet(cnid, /*delete_reduced=*/false);
       }
     }
     rollback_baseline_valid_ = false;
+    refreshGeneratedClockMastersAndWaveforms();
     sta_->updateTiming(/*full=*/false);
+    rebuildGenclkProtectionCache();
     prev_paths_cleared_ = false;
     metrics_dirty_ = false;
     if (force_full) {
@@ -3750,9 +4627,43 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
     }
   }
 
+  bool any_loc_changed_from_baseline = false;
+  for (const auto& sp : frame.seed_poses) {
+    if (sp.valid && design_.isInstAlive(sp.iid)) {
+      const PointDbu cur_loc = design_.instLocation(sp.iid);
+      const Orient cur_ori = design_.instOrient(sp.iid);
+      if (cur_loc.x != sp.loc.x || cur_loc.y != sp.loc.y || cur_ori != sp.ori) {
+        any_loc_changed_from_baseline = true;
+        break;
+      }
+    }
+  }
+  if (!any_loc_changed_from_baseline) {
+    for (const auto& [iid, orig_pose] : frame.saved_inst_loc) {
+      if (design_.isInstAlive(iid)) {
+        const PointDbu cur_loc = design_.instLocation(iid);
+        const Orient cur_ori = design_.instOrient(iid);
+        if (cur_loc.x != orig_pose.first.x || cur_loc.y != orig_pose.first.y ||
+            cur_ori != orig_pose.second) {
+          any_loc_changed_from_baseline = true;
+          break;
+        }
+      }
+    }
+  }
+
+  const bool tx_committed =
+      (frame.orig_tx_id != 0)
+          ? (design_.lastEndedTransactionId() == frame.orig_tx_id &&
+             design_.lastEndedTransactionCommitted())
+          : (design_.lastEndedTransactionId() > frame.orig_last_ended_tx_id &&
+             design_.lastEndedTransactionCommitted());
+  const bool committed_rc_only = !frame.saved_rc.empty() && tx_committed;
+
   // Fast no-op path: candidate was pruned before evaluateTrialScope() (e.g. Abacus disp reject)
   // and DesignView rolled back without ever mutating OpenSTA!
-  if (!frame.sta_mutated_in_trial && !any_design_diff_from_sta) {
+  if (!frame.sta_mutated_in_trial && !frame.genclk_invalidated && !any_design_diff_from_sta &&
+      !any_loc_changed_from_baseline && !committed_rc_only) {
     for (const auto& [nid, snap] : frame.saved_rc) {
       if (nid < rc_trees_[0].size()) {
         rc_trees_[0][nid] = snap.rc[0];
@@ -3769,17 +4680,25 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
     return;
   }
 
-  if (any_design_diff_from_sta || !frame.sta_mutated_in_trial) {
+  const bool is_rollback =
+      any_design_diff_from_sta ||
+      (!committed_rc_only &&
+       (!frame.sta_mutated_in_trial || !frame.any_design_mutated_in_trial ||
+        (!frame.had_topology_or_master_mutation && !any_loc_changed_from_baseline)));
+  if (is_rollback) {
     // ULTRA-FAST NON-POLLUTING ROLLBACK PATH:
     // For non-structural trials (including trials with RC updates and endpoint check updates!),
     // restore ConcreteNetwork + Edge TimingArcSets + ParasiticNetworks + Graph slews/arcDelays
     // directly in ~1-5us with ZERO gdc->findDelays() recomputation and ZERO Search queue pollution!
     bool can_fast_rollback =
         frame.used_local_eval && frame.graph_snapshot_valid && !frame.had_structural_mutation &&
+        frame.soft_replaced_insts.empty() &&
         (!frame.fast_equiv_swaps.empty() || !frame.saved_rc.empty()) && sta_ && sta_->graph();
     if (can_fast_rollback) {
       for (const auto& [nid, snap] : frame.saved_rc) {
-        if (nid >= net_to_sta_.size() || rc_dirty_[0][nid] || rc_dirty_[1][nid]) {
+        if (nid >= net_to_sta_.size() || rc_dirty_[0][nid] || rc_dirty_[1][nid] ||
+            snap.spef_net_rc[0] || snap.spef_net_rc[1] || !snap.spef_pi_elmore[0].empty() ||
+            !snap.spef_pi_elmore[1].empty()) {
           can_fast_rollback = false;
           break;
         }
@@ -3894,25 +4813,98 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
       }
     }
 
-    // GENERAL ROLLBACK PATH: restore saved RC snapshots, revert OpenSTA to DesignView, and
-    // restore local graph delays/slews + O(|touched|) DRV violation bits + baseline metrics!
+    // GENERAL ROLLBACK PATH: first restore any soft-replaced clock/annotation-owning instances
+    // (reversing speculative port-renaming replacements without ever deleting their SDC clocks!),
+    // then restore saved RC/SPEF snapshots, revert OpenSTA to DesignView, and restore local state!
+    for (const auto& [iid, rec] : frame.soft_replaced_insts) {
+      if (iid < inst_to_sta_.size() && design_.isInstAlive(iid) && rec.orig_sinst) {
+        sta::Instance* temp_sinst = inst_to_sta_[iid];
+        if (temp_sinst && temp_sinst != rec.orig_sinst) {
+          for (PinId pid : synced_inst_pins_[iid]) {
+            if (pid < pin_to_sta_.size() && synced_pin_net_[pid] != kInvalidId) {
+              const NetId old_nid = synced_pin_net_[pid];
+              if (pin_to_sta_[pid]) {
+                invalidateGenclksIfPinOrPropCapTouched(pin_to_sta_[pid]);
+                sta_->disconnectPin(pin_to_sta_[pid]);
+              }
+              if (old_nid < synced_net_pins_.size()) {
+                auto& vec = synced_net_pins_[old_nid];
+                auto it = std::find(vec.begin(), vec.end(), pid);
+                if (it != vec.end()) {
+                  *it = vec.back();
+                  vec.pop_back();
+                }
+              }
+              synced_pin_net_[pid] = kInvalidId;
+            }
+          }
+          unbindInstancePins(iid);
+          retireStaInstance(temp_sinst);
+        }
+        inst_to_sta_[iid] = rec.orig_sinst;
+        synced_inst_master_[iid] = rec.orig_mid;
+        bindInstancePins(iid, rec.orig_sinst);
+      } else if (rec.orig_sinst) {
+        if (!trial_stack_.empty() && iid < trial_stack_.back().orig_inst_slots) {
+          trial_stack_.back().soft_replaced_insts.try_emplace(iid, rec);
+        } else {
+          for (PinId pid : rec.orig_pins) clk_latency_offsets_.erase(pid);
+          retireStaInstance(rec.orig_sinst);
+        }
+      }
+    }
+
+    std::unordered_set<NetId> spef_restored_nets;
     for (const auto& [nid, snap] : frame.saved_rc) {
-      if (nid < net_to_sta_.size() && !rc_dirty_[0][nid] && !rc_dirty_[1][nid]) {
+      if (nid < net_to_sta_.size()) {
         rc_trees_[0][nid] = snap.rc[0];
         rc_trees_[1][nid] = snap.rc[1];
         has_rc_tree_[0][nid] = snap.has_rc[0] ? 1 : 0;
         has_rc_tree_[1][nid] = snap.has_rc[1] ? 1 : 0;
-        rc_dirty_[0][nid] = 1;
-        rc_dirty_[1][nid] = split_corner_parasitics_ ? 1 : 0;
+        const bool has_spef0 =
+            !snap.has_rc[0] && (snap.spef_net_rc[0] || !snap.spef_pi_elmore[0].empty());
+        const bool has_spef1 =
+            !snap.has_rc[1] && (snap.spef_net_rc[1] || !snap.spef_pi_elmore[1].empty());
+        if (has_spef0 || has_spef1) {
+          spef_restored_nets.insert(nid);
+          rc_dirty_[0][nid] = has_spef0 ? 0 : 1;
+          rc_dirty_[1][nid] = (split_corner_parasitics_ && !has_spef1) ? 1 : 0;
+        } else {
+          rc_dirty_[0][nid] = 1;
+          rc_dirty_[1][nid] = split_corner_parasitics_ ? 1 : 0;
+        }
         dirty_nets_.insert(nid);
       }
     }
-    syncDesignDeltaToSta(frame.touched_insts, frame.touched_nets, /*record_in_trial=*/false);
+    syncDesignDeltaToSta(frame.touched_insts, frame.touched_nets,
+                         /*record_in_trial=*/!trial_stack_.empty());
+    for (NetId nid : spef_restored_nets) {
+      auto it = frame.saved_rc.find(nid);
+      if (it == frame.saved_rc.end()) continue;
+      const auto& snap = it->second;
+      const bool has_spef0 =
+          !snap.has_rc[0] && (snap.spef_net_rc[0] || !snap.spef_pi_elmore[0].empty());
+      const bool has_spef1 =
+          !snap.has_rc[1] && (snap.spef_net_rc[1] || !snap.spef_pi_elmore[1].empty());
+      if (has_spef0) {
+        restoreSpefSnapshotToParasitics(nid, 0, snap, late_parasitics_);
+      }
+      if (split_corner_parasitics_ && early_parasitics_ && has_spef1) {
+        restoreSpefSnapshotToParasitics(nid, 1, snap, early_parasitics_);
+      }
+      if (has_generated_clocks_ && genclk_cache_.valid && genclk_cache_.any_propagated_genclk &&
+          nid < net_to_sta_.size() && net_to_sta_[nid] &&
+          genclk_cache_.prop_src_nets.count(net_to_sta_[nid]) > 0) {
+        invalidateGenclksAndArrivals();
+      }
+      invalidateStaNet(nid, /*delete_reduced=*/false);
+    }
     trimReclaimedTailSlots();
     dirty_insts_.clear();
     dirty_nets_.clear();
 
-    if (frame.used_local_eval && sta_ && sta_->graph() && sta_->graphDelayCalc()) {
+    if (frame.used_local_eval && rollback_baseline_valid_ && sta_ && sta_->graph() &&
+        sta_->graphDelayCalc() && sta_->search() && sta_->search()->requiredsExist()) {
       if (frame.had_structural_mutation) {
         sta_->ensureLevelized();
         if (late_scene_ && late_scene_->mode()) {
@@ -4057,12 +5049,22 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
     // COMMIT PATH: flush deferred invalidations for fast-equiv swapped cells AND trial RC edits
     // ONCE for the winning candidate!
     commitFastEquivSwapInvalidations(frame);
+    const bool any_prop_clk_net =
+        propagated_clock_ || (has_generated_clocks_ && genclk_cache_.any_propagated_genclk);
     for (const auto& [nid, snap] : frame.saved_rc) {
-      if (!isClockNetEffective(nid) || propagated_clock_) {
+      if (!isClockNetEffective(nid) || any_prop_clk_net) {
         invalidateStaNet(nid, /*delete_reduced=*/false);
       }
     }
-    syncDesignDeltaToSta(frame.touched_insts, frame.touched_nets, /*record_in_trial=*/false);
+    const bool nested_commit = !trial_stack_.empty();
+    syncDesignDeltaToSta(frame.touched_insts, frame.touched_nets,
+                         /*record_in_trial=*/nested_commit);
+    if (!nested_commit) {
+      for (const auto& [iid, rec] : frame.soft_replaced_insts) {
+        for (PinId pid : rec.orig_pins) clk_latency_offsets_.erase(pid);
+        if (rec.orig_sinst) retireStaInstance(rec.orig_sinst);
+      }
+    }
     trimReclaimedTailSlots();
     dirty_insts_.clear();
     dirty_nets_.clear();
@@ -4073,6 +5075,62 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
     for (NetId nid : frame.touched_nets) dirty_nets_.insert(nid);
     for (size_t nid = frame.orig_net_slots; nid < design_.numNetSlots(); ++nid) {
       dirty_nets_.insert(static_cast<NetId>(nid));
+    }
+    if (nested_commit) {
+      auto& parent = trial_stack_.back();
+      parent.sta_mutated_in_trial = true;
+      parent.genclk_invalidated |= frame.genclk_invalidated;
+      parent.any_design_mutated_in_trial |= frame.any_design_mutated_in_trial;
+      parent.had_topology_or_master_mutation |= frame.had_topology_or_master_mutation;
+      parent.requires_full_timing |= frame.requires_full_timing;
+      parent.had_structural_mutation |= frame.had_structural_mutation;
+      parent.structural_preamble_dirty |= frame.structural_preamble_dirty;
+      parent.used_full_drv |= frame.used_full_drv;
+      parent.graph_snapshot_valid = false;
+      parent.used_local_eval = false;
+      for (InstId iid : frame.touched_insts) parent.touched_insts.insert(iid);
+      for (NetId nid : frame.touched_nets) parent.touched_nets.insert(nid);
+      for (InstId iid : frame.soft_deleted_insts) {
+        if (iid < parent.orig_inst_slots && !design_.isInstAlive(iid) &&
+            iid < inst_to_sta_.size() && inst_to_sta_[iid]) {
+          parent.soft_deleted_insts.insert(iid);
+        } else if (iid >= parent.orig_inst_slots && !design_.isInstAlive(iid) &&
+                   iid < inst_to_sta_.size() && inst_to_sta_[iid]) {
+          sta::Instance* sinst = inst_to_sta_[iid];
+          for (PinId pid : synced_inst_pins_[iid]) clk_latency_offsets_.erase(pid);
+          unbindInstancePins(iid);
+          retireStaInstance(sinst);
+          inst_to_sta_[iid] = nullptr;
+          synced_inst_master_[iid] = kInvalidId;
+        }
+      }
+      for (const auto& [iid, rec] : frame.soft_replaced_insts) {
+        if (iid < parent.orig_inst_slots) {
+          parent.soft_replaced_insts.try_emplace(iid, rec);
+        } else if (rec.orig_sinst) {
+          for (PinId pid : rec.orig_pins) clk_latency_offsets_.erase(pid);
+          retireStaInstance(rec.orig_sinst);
+        }
+      }
+      for (const auto& sp : frame.seed_poses) {
+        if (sp.valid && sp.iid < parent.orig_inst_slots && design_.isInstAlive(sp.iid)) {
+          const PointDbu cur_loc = design_.instLocation(sp.iid);
+          const Orient cur_ori = design_.instOrient(sp.iid);
+          if (cur_loc.x != sp.loc.x || cur_loc.y != sp.loc.y || cur_ori != sp.ori) {
+            parent.saved_inst_loc.try_emplace(sp.iid, std::pair{sp.loc, sp.ori});
+          }
+        }
+      }
+      for (const auto& [iid, pose] : frame.saved_inst_loc) {
+        if (iid < parent.orig_inst_slots) {
+          parent.saved_inst_loc.try_emplace(iid, pose);
+        }
+      }
+      for (const auto& [nid, snap] : frame.saved_rc) {
+        if (nid < parent.orig_net_slots && parent.saved_rc.find(nid) == parent.saved_rc.end()) {
+          parent.saved_rc.emplace(nid, snap);
+        }
+      }
     }
     rollback_baseline_valid_ = false;
     metrics_dirty_ = true;
@@ -4266,7 +5324,7 @@ void OpenStaIncBackend::reconcileReclaimedSlots() {
 
   for (InstId iid : dirty_insts_) extra_insts.insert(iid);
   for (NetId nid : dirty_nets_) extra_nets.insert(nid);
-  syncDesignDeltaToSta(extra_insts, extra_nets, /*record_in_trial=*/false);
+  syncDesignDeltaToSta(extra_insts, extra_nets, /*record_in_trial=*/!trial_stack_.empty());
   trimReclaimedTailSlots();
   dirty_insts_.clear();
   dirty_nets_.clear();
@@ -5058,6 +6116,11 @@ void OpenStaIncBackend::setPropagatedClock(bool propagated) {
   propagated_clock_ = propagated;
   if (!attached_ || !sta_ || !late_scene_) return;
   propagatePhysicalClocks(propagated);
+  if (has_generated_clocks_) {
+    invalidateGenclksAndArrivals();
+  } else {
+    genclk_cache_.clear();
+  }
   refreshClockNetCache();
   metrics_dirty_ = true;
   requireds_dirty_ = true;
@@ -5145,6 +6208,11 @@ void OpenStaIncBackend::setClockLatencyOffset(PinId clk_pin, float delta_s) {
         if (isStaFinite(value)) {
           sta_->setClockLatency(target.clock, spin, rf->asRiseFallBoth(),
                                 side->asMinMaxAll(), value, sdc);
+          if (concrete_net_) {
+            if (const sta::Instance* ci = concrete_net_->instance(spin)) {
+              sdc_clock_or_annot_insts_.insert(ci);
+            }
+          }
         }
       }
     }
@@ -5152,6 +6220,11 @@ void OpenStaIncBackend::setClockLatencyOffset(PinId clk_pin, float delta_s) {
   }
   if (clear) clk_latency_offsets_.erase(it);
   else offset.delta_s = delta_s;
+  if (has_generated_clocks_) {
+    invalidateGenclksAndArrivals();
+  } else {
+    genclk_cache_.clear();
+  }
   metrics_dirty_ = true;
   requireds_dirty_ = true;
   rollback_baseline_valid_ = false;
@@ -5305,10 +6378,7 @@ void OpenStaIncBackend::setNetRcTree(const NetRcTree& tree) {
 
   for (auto& frame : trial_stack_) {
     if (tree.net < frame.orig_net_slots && frame.saved_rc.find(tree.net) == frame.saved_rc.end()) {
-      frame.saved_rc.emplace(
-          tree.net, SavedRcSnapshot{{rc_trees_[0][tree.net], rc_trees_[1][tree.net]},
-                                    {has_rc_tree_[0][tree.net] != 0, has_rc_tree_[1][tree.net] != 0},
-                                    {rc_dirty_[0][tree.net] != 0, rc_dirty_[1][tree.net] != 0}});
+      frame.saved_rc.emplace(tree.net, captureTrialRcSnapshot(tree.net));
     }
     frame.touched_nets.insert(tree.net);
   }
@@ -5336,10 +6406,7 @@ void OpenStaIncBackend::setNetRcTreeForCorner(CornerMode mode, const NetRcTree& 
 
   for (auto& frame : trial_stack_) {
     if (tree.net < frame.orig_net_slots && frame.saved_rc.find(tree.net) == frame.saved_rc.end()) {
-      frame.saved_rc.emplace(
-          tree.net, SavedRcSnapshot{{rc_trees_[0][tree.net], rc_trees_[1][tree.net]},
-                                    {has_rc_tree_[0][tree.net] != 0, has_rc_tree_[1][tree.net] != 0},
-                                    {rc_dirty_[0][tree.net] != 0, rc_dirty_[1][tree.net] != 0}});
+      frame.saved_rc.emplace(tree.net, captureTrialRcSnapshot(tree.net));
     }
     frame.touched_nets.insert(tree.net);
   }
@@ -5360,10 +6427,7 @@ void OpenStaIncBackend::clearNetParasitics(NetId net) {
   if (!attached_ || net >= net_to_sta_.size()) return;
   for (auto& frame : trial_stack_) {
     if (net < frame.orig_net_slots && frame.saved_rc.find(net) == frame.saved_rc.end()) {
-      frame.saved_rc.emplace(
-          net, SavedRcSnapshot{{rc_trees_[0][net], rc_trees_[1][net]},
-                               {has_rc_tree_[0][net] != 0, has_rc_tree_[1][net] != 0},
-                               {rc_dirty_[0][net] != 0, rc_dirty_[1][net] != 0}});
+      frame.saved_rc.emplace(net, captureTrialRcSnapshot(net));
     }
     frame.touched_nets.insert(net);
   }

@@ -18,6 +18,26 @@
 
 namespace ircx::test {
 
+namespace {
+
+void writeLegacyGrid(const std::filesystem::path& path, const std::string& master)
+{
+  std::ofstream table(path);
+  table << "\n  # Layout microns and fF/um\n";
+  // Both width and each present gap require interpolation at the drawn .2 um.
+  const auto side = [](double gap) { return gap < 0 ? 0.0 : 7.0 - 10.0 * gap; };
+  for (double width : {.1, .3}) {
+    table << "P\t" << master << " SUBSTRATE - " << width << '\n';
+    for (double left : {-1., .1, .3}) {
+      for (double right : {-1., .1, .3}) {
+        table << left << ' ' << right << ' ' << 20.0 * width << ' ' << side(left) << ' ' << side(right) << '\n';
+      }
+    }
+  }
+}
+
+}  // namespace
+
 void checkSignoffInput(const std::string& scenario)
 {
   InterfaceFixture fixture;
@@ -26,9 +46,43 @@ void checkSignoffInput(const std::string& scenario)
   const auto config = dir / "ircx.config";
   auto json = nlohmann::json::parse(std::ifstream(config));
   auto& corners = json["corners"];
-  const bool coupled = scenario == "coupling" || scenario == "corners";
+  const bool mixed = scenario == "mixed_corners";
+  const bool scaled = scenario == "legacy_text_scaled";
+  const bool missing_layer = scenario == "legacy_missing_layer";
+  const bool legacy = scenario == "legacy_text" || scaled;
+  const bool coupled = scenario == "coupling" || scenario == "corners" || legacy || mixed;
   if (coupled) fixture.addNet("n1", 1400);
   if (scenario == "overlap") fixture.addNet("n1", 1050);
+  if (missing_layer) {
+    fixture.addMultiCutVia();
+    writeLegacyGrid(dir / "legacy.captab", "M2");
+    corners[0]["captab_file"] = "legacy.captab";
+    std::ofstream(config) << json;
+    fixture.init();
+    std::string caught;
+    try {
+      RCXI.runRCX();
+    } catch (const std::exception& error) {
+      caught = error.what();
+    }
+    RCXI.destroyRCX();
+    require(caught.find("invalid signoff wire context") != std::string::npos,
+            "partial legacy PatternGrid missing M1 must fail with invalid signoff wire context, got: " + caught);
+    return;
+  }
+  if (legacy || mixed) {
+    if (scaled)
+      fixture.setProcess("HALF_NODE_SCALE_FACTOR=.9\nCONDUCTOR metal1 { THICKNESS=.1 RPSQ=.12 }");
+    writeLegacyGrid(dir / "legacy.captab", scaled ? "M1" : "metal1");
+    auto corner = corners[0];
+    corner["name"] = "LEGACY";
+    corner["captab_file"] = "legacy.captab";
+    corner["spef_file"] = nlohmann::json::array({{{"25", "ecc.spef"}}});
+    if (mixed)
+      corners.push_back(corner);
+    else
+      corners[0] = corner;
+  }
   if (scenario == "corners" || scenario == "wrong_process") {
     corners[0]["temperature"] = {25, 125};
     auto second = corners[0];
@@ -50,39 +104,66 @@ void checkSignoffInput(const std::string& scenario)
     corners[0][diagnostic] = scenario == "reject_options" ? nlohmann::json::object() : nlohmann::json("typical.captab");
   }
   if (scenario == "reject_text" || scenario == "reject_empty") {
-    std::ofstream(dir / "typical.captab") << (scenario == "reject_text" ? "P M1 SUBSTRATE - .2\n-1 -1 0 0 0\n" : "");
+    std::ofstream(dir / "typical.captab") << (scenario == "reject_text" ? "arbitrary non-captab text\n" : "");
     diagnostic = "magic";
   }
   std::ofstream(config) << json;
-  if (!diagnostic.empty()) {
+  const auto expectRejection = [&](const std::string& expected) {
     try {
       fixture.init();
     } catch (const std::exception& error) {
-      require(std::string(error.what()).find(diagnostic) != std::string::npos, error.what());
+      require(std::string(error.what()).find(expected) != std::string::npos, error.what());
       return;
     }
     throw std::runtime_error("accepted invalid corner " + scenario);
+  };
+  if (!diagnostic.empty()) {
+    expectRejection(diagnostic);
+    if (scenario == "reject_text") {
+      std::ofstream(dir / "typical.captab") << "P M1 SUBSTRATE - .2\n-1 -1 0 0 0\n";
+      expectRejection("incomplete Cartesian grid");
+    }
+    return;
   }
   fixture.init();
   auto& db = RCXDM.getDatabase();
   const auto& loaded = db.get_corner_data_list();
-  require(loaded.size() == (scenario == "corners" ? 3 : 1), "wrong number of signoff corners");
-  for (const auto& corner : loaded) {
+  const std::size_t expected_corners = scenario == "corners" ? 3 : corners.size();
+  require(loaded.size() == expected_corners, "wrong number of signoff corners");
+  for (std::size_t c = 0; c < loaded.size(); ++c) {
+    const auto& corner = loaded[c];
+    if (legacy || (mixed && c == 1)) {
+      require(corner.get_legacy_pattern_grid() && !corner.get_cap_library(), "expected a legacy PatternGrid");
+      continue;
+    }
+    require(corner.get_cap_library() && !corner.get_legacy_pattern_grid(), "expected a binary captab");
     require(corner.get_cap_library() == loaded.front().get_cap_library(), "canonical captab was loaded twice");
     require(corner.get_cap_library()->layerIndex("metal1") == 0, "process name not preserved");
   }
   RCXI.runRCX();
   for (std::size_t c = 0; c < loaded.size(); ++c) {
+    // Legacy totals use the full 1.2 layout microns, including at scale .9.
+    const bool grid = loaded[c].get_legacy_pattern_grid() != nullptr;
+    const double expected_ground = grid ? 4.8 : 1.2 * (coupled ? 2.75 : 3.0);
     for (int net = 0; net < db.get_layout_data().get_regular_net_num(); ++net) {
       const auto& ground = db.get_rc_data().get_corner_net_ground_capacitance_list({static_cast<int>(c), net});
       require(ground.size() == 1, "unexpected edge count");
-      requireNear(ground[0], 1.2 * (coupled ? 2.75 : 3.0));
+      requireNear(ground[0], expected_ground);
     }
     const auto& coupling = db.get_rc_data().get_merged_coupling_capacitance_map();
     require(coupling.size() == (coupled ? 1 : 0), "wrong reciprocal pair count");
-    if (coupled) requireNear(coupling.begin()->second.at(c), 3.6);
+    if (coupled) requireNear(coupling.begin()->second.at(c), grid ? 6.0 : 3.6);
   }
   RCXI.destroyRCX();
+  if (legacy || mixed) {
+    const auto checkSpef = [&](const std::string& name) {
+      spef::SpefReader reader;
+      const auto path = dir / "output/spef_writer" / ("interface_test_" + name + "_25C.spef");
+      require(reader.read(path.string()) && reader.getSpefFile()->nets.size() == 2, "missing or unreadable " + path.string());
+    };
+    checkSpef("LEGACY");
+    if (mixed) checkSpef("TYPICAL");
+  }
 }
 
 void checkSignoffGeometry(const std::string& scenario)

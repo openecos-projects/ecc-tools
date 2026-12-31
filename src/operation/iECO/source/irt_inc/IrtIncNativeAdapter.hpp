@@ -39,14 +39,20 @@ class IrtIncNativeAdapter {
   void detach();
   bool isAttached() const { return attached_; }
   bool isUsingExactEgr() const { return attached_ && exact_egr_ != nullptr; }
+  DetailedRouteSummary lastDetailedRouteSummary() const { return last_dr_summary_; }
 
   void markDirtyNet(NetId net);
   uint32_t dirtyNetCount() const;
   const std::unordered_set<NetId>& dirtyNets() const;
-  uint32_t updateDirtyNets(uint32_t max_overflow_iters);
+  void setSkipTimingRcExtract(bool skip);
+  bool skipTimingRcExtract() const;
+  std::vector<NetId> lastTouchedNets() const;
+  uint32_t updateDirtyNets(uint32_t max_overflow_iters,
+                           std::vector<NetId>* touched_nets_out = nullptr);
 
   RouteSnapshot snapshotRoutes(std::span<const NetId> nets);
-  bool restoreRoutes(const RouteSnapshot& snapshot);
+  bool restoreRoutes(const RouteSnapshot& snapshot,
+                     std::vector<NetId>* touched_nets_out = nullptr);
   void releaseSnapshot(const RouteSnapshot& snapshot);
   uint32_t activeSnapshotCount() const;
 
@@ -68,7 +74,10 @@ class IrtIncNativeAdapter {
   TimingView& timing_;
   RoutingConfig cfg_{};
   bool attached_ = false;
+  bool skip_timing_rc_extract_ = false;
+  DetailedRouteSummary last_dr_summary_{};
   std::unordered_set<NetId> dirty_nets_;
+  std::vector<NetId> last_touched_nets_;
   std::unique_ptr<ExactEgrAdapter> exact_egr_;
   Impl* impl_ = nullptr;
 };

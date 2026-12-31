@@ -28,6 +28,7 @@ void parseExactEgrConfig(const DesignView& design, const RoutingConfig& cfg,
   out = irt::ExactEgrConfig{};
   out.route_clock_nets = cfg.route_clock_nets;
   out.respect_routed_wires = false;
+  out.max_routable_signal_fanout = static_cast<int32_t>(cfg.max_routable_signal_fanout);
 
   if (!cfg.rt_config_file.empty()) {
     std::ifstream ifs(cfg.rt_config_file);
@@ -74,6 +75,21 @@ void parseExactEgrConfig(const DesignView& design, const RoutingConfig& cfg,
   // Give initial global routing enough ripup/reroute rounds to eliminate transient hotspots
   // before Post-GR ECO begins (still takes only tens of milliseconds on 70k-net designs).
   out.reroute_rounds = std::max(out.reroute_rounds, 6);
+}
+
+bool isMegaFanoutExcludedSignalNet(const DesignView& design, NetId nid,
+                                   uint32_t max_routable_signal_fanout) {
+  if (max_routable_signal_fanout == 0) return false;
+  if (!design.isNetAlive(nid) || design.isClockNet(nid)) return false;
+  const auto pins = design.netPins(nid);
+  if (pins.size() <= max_routable_signal_fanout) return false;
+  uint32_t alive_pins = 0;
+  for (PinId pid : pins) {
+    if (design.isPinAlive(pid) && ++alive_pins > max_routable_signal_fanout) {
+      return true;
+    }
+  }
+  return false;
 }
 
 RouteTree3D buildLocalStarTree(const DesignView& design, NetId nid, int32_t layer) {
@@ -306,7 +322,19 @@ bool ExactEgrAdapter::attach(const RoutingConfig& cfg) {
   }
   if (!impl_->session) return false;
 
-  const irt::ExactEgrSummary summary = impl_->session->buildInitial({});
+  irt::ExactEgrBuildOptions build_opts;
+  if (cfg_.max_routable_signal_fanout > 0) {
+    const uint32_t nn_scan = design_.numNetSlots();
+    for (NetId nid = 0; nid < nn_scan; ++nid) {
+      if (isMegaFanoutExcludedSignalNet(design_, nid, cfg_.max_routable_signal_fanout)) {
+        const std::string_view nname = design_.netName(nid);
+        if (!nname.empty()) {
+          build_opts.excluded_net_names.emplace_back(nname);
+        }
+      }
+    }
+  }
+  const irt::ExactEgrSummary summary = impl_->session->buildInitial(build_opts);
   const auto& ginfo = impl_->session->gridInfo();
   // Clean up any residual initial overflow hotspots BEFORE taking the baseline snapshot so
   // subsequent incremental ECO updates don't rip up unrelated unmodified nets to clear old overflow.
@@ -344,23 +372,32 @@ bool ExactEgrAdapter::attach(const RoutingConfig& cfg) {
   impl_->snapshots.clear();
   impl_->snapshot_order.clear();
   dirty_nets_.clear();
+  last_touched_nets_.clear();
+  skip_timing_rc_extract_ = cfg_.skip_timing_rc_extract;
   attached_ = true;
 
   for (NetId nid = 0; nid < nn; ++nid) {
     if (!design_.isNetAlive(nid)) continue;
+    const bool mega_excluded =
+        isMegaFanoutExcludedSignalNet(design_, nid, cfg_.max_routable_signal_fanout);
     auto it = name_to_egr.find(std::string(design_.netName(nid)));
     if (it != name_to_egr.end()) {
       const int32_t eid = it->second;
       impl_->net_to_egr_id[nid] = eid;
       impl_->egr_id_to_net[eid] = nid;
-      const auto view = impl_->session->getNetRoute(eid);
-      impl_->cached_trees[nid] =
-          convertExactEgrRouteToTree3D(design_, nid, view, bot_active, num_all_layers);
-    } else if (design_.netPins(nid).size() >= 2 &&
+      if (mega_excluded) {
+        impl_->cached_trees[nid] = RouteTree3D{nid, {}};
+      } else {
+        const auto view = impl_->session->getNetRoute(eid);
+        impl_->cached_trees[nid] =
+            convertExactEgrRouteToTree3D(design_, nid, view, bot_active, num_all_layers);
+      }
+    } else if (!mega_excluded && design_.netPins(nid).size() >= 2 &&
                (cfg_.route_clock_nets || !design_.isClockNet(nid))) {
       impl_->cached_trees[nid] = buildLocalStarTree(design_, nid, bot_active);
     }
-    if (timing_.isAttached() && (cfg_.route_clock_nets || !design_.isClockNet(nid))) {
+    if (timing_.isAttached() && !skip_timing_rc_extract_ && !mega_excluded &&
+        (cfg_.route_clock_nets || !design_.isClockNet(nid))) {
       extractNetRcToTiming(nid);
     }
   }
@@ -369,6 +406,7 @@ bool ExactEgrAdapter::attach(const RoutingConfig& cfg) {
             << summary.ny << "x" << summary.num_all_layers
             << " active=[" << summary.bottom_active_layer << ".." << summary.top_active_layer
             << "] nets=" << summary.total_nets << " routed=" << summary.routed_nets
+            << " excluded=" << summary.excluded_nets
             << " overflow=" << impl_->session->totalOverflowTracks()
             << " (raw=" << summary.total_overflow_tracks << ")"
             << " init_ms=" << summary.init_ms << " build_ms=" << summary.build_ms
@@ -397,6 +435,7 @@ void ExactEgrAdapter::detach() {
   if (!attached_) return;
   attached_ = false;
   dirty_nets_.clear();
+  last_touched_nets_.clear();
   impl_->session.reset();
   impl_->net_to_egr_id.clear();
   impl_->egr_id_to_net.clear();
@@ -413,7 +452,10 @@ void ExactEgrAdapter::markDirtyNet(NetId net) {
   }
 }
 
-uint32_t ExactEgrAdapter::updateDirtyNets(uint32_t max_overflow_iters) {
+uint32_t ExactEgrAdapter::updateDirtyNets(uint32_t max_overflow_iters,
+                                          std::vector<NetId>* touched_nets_out) {
+  last_touched_nets_.clear();
+  if (touched_nets_out) touched_nets_out->clear();
   if (!attached_ || dirty_nets_.empty()) return 0;
   if (!impl_->session || !design_.isAttached()) {
     dirty_nets_.clear();
@@ -462,7 +504,9 @@ uint32_t ExactEgrAdapter::updateDirtyNets(uint32_t max_overflow_iters) {
     journalExistingNetIfNeeded(nid, old_eid);
     const bool alive = design_.isNetAlive(nid);
     const bool skip_clk = alive && !cfg_.route_clock_nets && design_.isClockNet(nid);
-    if (!alive || skip_clk || design_.netPins(nid).size() < 2) {
+    const bool skip_mega_fanout =
+        alive && isMegaFanoutExcludedSignalNet(design_, nid, cfg_.max_routable_signal_fanout);
+    if (!alive || skip_clk || skip_mega_fanout || design_.netPins(nid).size() < 2) {
       if (old_eid >= 0) {
         remove_ids.push_back(old_eid);
         impl_->egr_id_to_net.erase(old_eid);
@@ -535,11 +579,22 @@ uint32_t ExactEgrAdapter::updateDirtyNets(uint32_t max_overflow_iters) {
   }
   std::sort(refresh_nids.begin(), refresh_nids.end());
   refresh_nids.erase(std::unique(refresh_nids.begin(), refresh_nids.end()), refresh_nids.end());
+  std::vector<NetId> touched_all = refresh_nids;
   for (NetId nid : removed_nids) {
-    if (timing_.isAttached() && design_.isNetAlive(nid)) {
+    if (design_.isNetAlive(nid) && (cfg_.route_clock_nets || !design_.isClockNet(nid))) {
+      touched_all.push_back(nid);
+      if (timing_.isAttached()) {
+        timing_.clearNetParasitics(nid);
+      }
+    } else if (timing_.isAttached() && !design_.isNetAlive(nid)) {
       timing_.clearNetParasitics(nid);
     }
   }
+  std::sort(touched_all.begin(), touched_all.end());
+  touched_all.erase(std::unique(touched_all.begin(), touched_all.end()), touched_all.end());
+  last_touched_nets_ = touched_all;
+  if (touched_nets_out) *touched_nets_out = touched_all;
+
   for (NetId nid : refresh_nids) {
     impl_->ensureNetSlot(nid);
     const int32_t eid = impl_->net_to_egr_id[nid];
@@ -551,7 +606,11 @@ uint32_t ExactEgrAdapter::updateDirtyNets(uint32_t max_overflow_iters) {
       impl_->cached_trees[nid] = buildLocalStarTree(design_, nid, bot_active);
     }
     if (timing_.isAttached()) {
-      extractNetRcToTiming(nid);
+      if (!impl_->cached_trees[nid].valid()) {
+        timing_.clearNetParasitics(nid);
+      } else if (!skip_timing_rc_extract_) {
+        extractNetRcToTiming(nid);
+      }
     }
   }
 
@@ -595,7 +654,10 @@ RouteSnapshot ExactEgrAdapter::snapshotRoutes(std::span<const NetId> nets) {
   return snap;
 }
 
-bool ExactEgrAdapter::restoreRoutes(const RouteSnapshot& snapshot) {
+bool ExactEgrAdapter::restoreRoutes(const RouteSnapshot& snapshot,
+                                    std::vector<NetId>* touched_nets_out) {
+  last_touched_nets_.clear();
+  if (touched_nets_out) touched_nets_out->clear();
   if (!attached_ || !impl_->session) return false;
   auto it = impl_->snapshots.find(snapshot.snapshot_id);
   if (it == impl_->snapshots.end()) return false;
@@ -604,6 +666,8 @@ bool ExactEgrAdapter::restoreRoutes(const RouteSnapshot& snapshot) {
 
   // Remove any synthetic ECO nets created after this snapshot.
   std::vector<int32_t> remove_ids;
+  std::vector<NetId> restored_nets;
+  restored_nets.reserve(sdata.entries.size() + sdata.collateral_entries.size());
   for (int32_t eid = sdata.saved_next_egr_id; eid < impl_->next_egr_id; ++eid) {
     remove_ids.push_back(eid);
     auto mit = impl_->egr_id_to_net.find(eid);
@@ -612,8 +676,11 @@ bool ExactEgrAdapter::restoreRoutes(const RouteSnapshot& snapshot) {
       if (nid < impl_->net_to_egr_id.size()) impl_->net_to_egr_id[nid] = -1;
       if (nid < impl_->cached_trees.size()) impl_->cached_trees[nid] = RouteTree3D{nid, {}};
       dirty_nets_.erase(nid);
-      if (timing_.isAttached() && design_.isNetAlive(nid)) {
-        timing_.clearNetParasitics(nid);
+      if (design_.isNetAlive(nid)) {
+        restored_nets.push_back(nid);
+        if (timing_.isAttached()) {
+          timing_.clearNetParasitics(nid);
+        }
       }
       impl_->egr_id_to_net.erase(mit);
     }
@@ -644,20 +711,28 @@ bool ExactEgrAdapter::restoreRoutes(const RouteSnapshot& snapshot) {
   };
   for (const auto& entry : sdata.entries) {
     applySavedEntry(entry);
+    if (design_.isNetAlive(entry.net)) restored_nets.push_back(entry.net);
   }
   for (const auto& entry : sdata.collateral_entries) {
     applySavedEntry(entry);
+    if (design_.isNetAlive(entry.net)) restored_nets.push_back(entry.net);
   }
 
   if (!impl_->session->restoreNetRoutes(restore_routes, remove_ids)) {
     return false;
   }
 
-  // Re-inject exact restored RC into TimingView for explicitly snapshotted and collateral nets.
+  std::sort(restored_nets.begin(), restored_nets.end());
+  restored_nets.erase(std::unique(restored_nets.begin(), restored_nets.end()), restored_nets.end());
+  last_touched_nets_ = restored_nets;
+  if (touched_nets_out) *touched_nets_out = restored_nets;
+
+  // Optionally re-inject exact restored 1D RC into TimingView for explicitly snapshotted
+  // and collateral nets when an external RC extractor does not own TimingView parasitics.
   if (timing_.isAttached()) {
     auto restoreEntryRc = [&](const Impl::SavedEntry& entry) {
       if (design_.isNetAlive(entry.net) && entry.route_tree_3d.valid()) {
-        extractNetRcToTiming(entry.net);
+        if (!skip_timing_rc_extract_) extractNetRcToTiming(entry.net);
       } else if (design_.isNetAlive(entry.net)) {
         timing_.clearNetParasitics(entry.net);
       }
@@ -698,6 +773,9 @@ RouteTree3D ExactEgrAdapter::trialRouteNet(NetId net) const {
     return RouteTree3D{net, {}};
   }
   if (design_.netPins(net).size() < 2) {
+    return RouteTree3D{net, {}};
+  }
+  if (isMegaFanoutExcludedSignalNet(design_, net, cfg_.max_routable_signal_fanout)) {
     return RouteTree3D{net, {}};
   }
 

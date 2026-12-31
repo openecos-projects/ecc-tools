@@ -516,8 +516,8 @@ void PyPlaceDB::syncPlacementFromIdb()
           pin_offset_x[pin_id] = pin_coord->get_x() - inst_coord->get_x();
           pin_offset_y[pin_id] = pin_coord->get_y() - inst_coord->get_y();
         }
-        if (static_cast<std::size_t>(pin_id) < pin_direct.size()) {
-          pin_direct[pin_id] = orient_str;
+        if (static_cast<std::size_t>(pin_id) < pin_direct.size() && pin != nullptr && pin->get_term() != nullptr) {
+          pin_direct[pin_id] = py::str(IdbDirectionToString(pin->get_term()->get_direction()));
         }
       }
     }

@@ -100,6 +100,10 @@ if(BUILD_PYTHON AND BUILD_STATIC_LIB)
     message(FATAL_ERROR "Cannot enable both BUILD_PYTHON and BUILD_STATIC_LIB")
 endif()
 
+if(BUILD_PYTHON AND IECO_ENABLE_OPENSTA)
+    message(FATAL_ERROR "ADR-05: Cannot enable both BUILD_PYTHON and IECO_ENABLE_OPENSTA. Python wheel builds must keep IECO_ENABLE_OPENSTA=OFF.")
+endif()
+
 if(SANITIZER AND NOT COMPATIBILITY_MODE)
     message(WARNING "Address sanitizer may conflict with aggressive optimization")
 endif()

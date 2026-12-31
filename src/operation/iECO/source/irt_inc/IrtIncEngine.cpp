@@ -80,8 +80,12 @@ struct RoutingView::Impl : public DesignEventListener {
 
   bool attached = false;
   bool use_native_irt = false;
+  bool skip_timing_rc_override = false;
+  bool skip_timing_rc_extract = false;
+  DetailedRouteSummary last_dr_summary{};
   std::unique_ptr<IrtIncNativeAdapter> native_adapter;
   RoutingConfig cfg{};
+  std::vector<NetId> last_touched_nets;
 
   BoxDbu die_box{};
   int32_t tile_w = 1000;
@@ -833,13 +837,17 @@ RoutingView::~RoutingView() {
 
 bool RoutingView::attachFromGlobalRoute(const RoutingConfig& cfg) {
   detach();
+  impl_->last_dr_summary = {};
   impl_->cfg = cfg;
+  impl_->skip_timing_rc_extract = cfg.skip_timing_rc_extract || impl_->skip_timing_rc_override;
+  impl_->cfg.skip_timing_rc_extract = impl_->skip_timing_rc_extract;
   impl_->dirty_nets.clear();
+  impl_->last_touched_nets.clear();
 
   // Preferred path: drive real iRT (ExactEgrSession or PinAccessor + GlobalRouter) in memory!
-  if (design_.isAttached() && (cfg.use_exact_egr || !cfg.rt_config_file.empty())) {
+  if (design_.isAttached() && (impl_->cfg.use_exact_egr || !impl_->cfg.rt_config_file.empty())) {
     impl_->native_adapter = std::make_unique<IrtIncNativeAdapter>(design_, timing_);
-    if (impl_->native_adapter->attach(cfg)) {
+    if (impl_->native_adapter->attach(impl_->cfg)) {
       impl_->use_native_irt = true;
       impl_->attached = true;
       return true;
@@ -853,26 +861,30 @@ bool RoutingView::attachFromGlobalRoute(const RoutingConfig& cfg) {
   if (!design_.isAttached()) {
     return true;
   }
-  impl_->initGridFromDesign(cfg);
+  impl_->initGridFromDesign(impl_->cfg);
 
   const uint32_t nn = design_.numNetSlots();
   for (NetId nid = 0; nid < nn; ++nid) {
     if (!design_.isNetAlive(nid)) continue;
-    if (!cfg.route_clock_nets && design_.isClockNet(nid)) continue;
+    if (!impl_->cfg.route_clock_nets && design_.isClockNet(nid)) continue;
     impl_->dirty_nets.insert(nid);
   }
-  updateDirtyNets(cfg.max_overflow_iters);
+  updateDirtyNets(impl_->cfg.max_overflow_iters);
   return true;
 }
 
 bool RoutingView::handoffToDetailedRouter(bool run_detailed_route) {
   if (!impl_->attached) return false;
+  impl_->last_dr_summary = {};
   if (impl_->use_native_irt && impl_->native_adapter) {
     const bool ok = impl_->native_adapter->handoffToDetailedRouter(run_detailed_route);
+    impl_->last_dr_summary = impl_->native_adapter->lastDetailedRouteSummary();
     impl_->native_adapter.reset();
     impl_->use_native_irt = false;
     impl_->attached = false;
     impl_->dirty_nets.clear();
+    impl_->last_touched_nets.clear();
+    impl_->skip_timing_rc_extract = impl_->skip_timing_rc_override;
     return ok;
   }
   if (!impl_->dirty_nets.empty()) {
@@ -890,6 +902,8 @@ void RoutingView::detach() {
   impl_->use_native_irt = false;
   impl_->attached = false;
   impl_->dirty_nets.clear();
+  impl_->last_touched_nets.clear();
+  impl_->skip_timing_rc_extract = impl_->skip_timing_rc_override;
   impl_->net_routes.clear();
   impl_->h_edges.clear();
   impl_->v_edges.clear();
@@ -907,6 +921,7 @@ bool RoutingView::isUsingExactEgr() const {
   return impl_->attached && impl_->use_native_irt && impl_->native_adapter &&
          impl_->native_adapter->isUsingExactEgr();
 }
+DetailedRouteSummary RoutingView::lastDetailedRouteSummary() const { return impl_->last_dr_summary; }
 
 void RoutingView::markDirtyNet(NetId net) {
   if (!impl_->attached || net == kInvalidId) return;
@@ -935,10 +950,37 @@ std::vector<NetId> RoutingView::dirtyNets() const {
   return nets;
 }
 
-uint32_t RoutingView::updateDirtyNets(uint32_t max_overflow_iters) {
+void RoutingView::setSkipTimingRcExtract(bool skip) {
+  impl_->skip_timing_rc_override = skip;
+  impl_->skip_timing_rc_extract = skip;
+  impl_->cfg.skip_timing_rc_extract = skip;
+  if (impl_->use_native_irt && impl_->native_adapter) {
+    impl_->native_adapter->setSkipTimingRcExtract(skip);
+  }
+}
+
+bool RoutingView::skipTimingRcExtract() const {
+  if (impl_->use_native_irt && impl_->native_adapter) {
+    return impl_->native_adapter->skipTimingRcExtract();
+  }
+  return impl_->skip_timing_rc_extract;
+}
+
+std::vector<NetId> RoutingView::lastTouchedNets() const {
+  if (!impl_->attached) return {};
+  if (impl_->use_native_irt && impl_->native_adapter) {
+    return impl_->native_adapter->lastTouchedNets();
+  }
+  return impl_->last_touched_nets;
+}
+
+uint32_t RoutingView::updateDirtyNets(uint32_t max_overflow_iters,
+                                      std::vector<NetId>* touched_nets_out) {
+  impl_->last_touched_nets.clear();
+  if (touched_nets_out) touched_nets_out->clear();
   if (!impl_->attached) return 0;
   if (impl_->use_native_irt && impl_->native_adapter) {
-    return impl_->native_adapter->updateDirtyNets(max_overflow_iters);
+    return impl_->native_adapter->updateDirtyNets(max_overflow_iters, touched_nets_out);
   }
   if (impl_->dirty_nets.empty()) return 0;
 
@@ -946,6 +988,8 @@ uint32_t RoutingView::updateDirtyNets(uint32_t max_overflow_iters) {
   std::sort(batch.begin(), batch.end());
   impl_->dirty_nets.clear();
   if (!design_.isAttached()) {
+    impl_->last_touched_nets = batch;
+    if (touched_nets_out) *touched_nets_out = batch;
     return static_cast<uint32_t>(batch.size());
   }
 
@@ -953,7 +997,8 @@ uint32_t RoutingView::updateDirtyNets(uint32_t max_overflow_iters) {
   for (NetId nid : batch) {
     impl_->ripupNet(nid);
     if (!design_.isNetAlive(nid) || (!impl_->cfg.route_clock_nets && design_.isClockNet(nid))) {
-      if (timing_.isAttached()) timing_.clearNetParasitics(nid);
+      if (timing_.isAttached() && !design_.isNetAlive(nid)) timing_.clearNetParasitics(nid);
+      else if (timing_.isAttached() && !impl_->skip_timing_rc_extract) timing_.clearNetParasitics(nid);
       continue;
     }
     impl_->routeNetPattern(nid);
@@ -981,13 +1026,22 @@ uint32_t RoutingView::updateDirtyNets(uint32_t max_overflow_iters) {
     }
   }
 
+  std::vector<NetId> sorted_touched(touched_nets.begin(), touched_nets.end());
+  std::sort(sorted_touched.begin(), sorted_touched.end());
+  impl_->last_touched_nets = sorted_touched;
+  if (touched_nets_out) *touched_nets_out = sorted_touched;
+
   if (timing_.isAttached()) {
-    for (NetId nid : touched_nets) {
-      extractNetRcToTiming(nid);
+    for (NetId nid : sorted_touched) {
+      if (nid >= impl_->net_routes.size() || !impl_->net_routes[nid].valid) {
+        timing_.clearNetParasitics(nid);
+      } else if (!impl_->skip_timing_rc_extract) {
+        extractNetRcToTiming(nid);
+      }
     }
   }
 
-  return static_cast<uint32_t>(touched_nets.size());
+  return static_cast<uint32_t>(sorted_touched.size());
 }
 
 RouteSnapshot RoutingView::snapshotRoutes(std::span<const NetId> nets) const {
@@ -1026,26 +1080,38 @@ RouteSnapshot RoutingView::snapshotRoutes(std::span<const NetId> nets) const {
   return snap;
 }
 
-bool RoutingView::restoreRoutes(const RouteSnapshot& snapshot) {
+bool RoutingView::restoreRoutes(const RouteSnapshot& snapshot,
+                                std::vector<NetId>* touched_nets_out) {
+  impl_->last_touched_nets.clear();
+  if (touched_nets_out) touched_nets_out->clear();
   if (!impl_->attached) return false;
   if (impl_->use_native_irt && impl_->native_adapter) {
-    return impl_->native_adapter->restoreRoutes(snapshot);
+    return impl_->native_adapter->restoreRoutes(snapshot, touched_nets_out);
   }
   auto it = impl_->snapshots.find(snapshot.snapshot_id);
   if (it == impl_->snapshots.end()) return false;
 
+  std::vector<NetId> restored_nets;
+  restored_nets.reserve(it->second.size());
   for (const auto& entry : it->second) {
     impl_->ripupNet(entry.net);
     impl_->dirty_nets.erase(entry.net);
+    if (design_.isNetAlive(entry.net)) {
+      restored_nets.push_back(entry.net);
+    }
     if (entry.record.valid && design_.isNetAlive(entry.net)) {
       impl_->commitNet(entry.net, entry.record.edges, entry.record.tree);
-      if (timing_.isAttached()) {
+      if (timing_.isAttached() && !impl_->skip_timing_rc_extract) {
         extractNetRcToTiming(entry.net);
       }
     } else if (timing_.isAttached()) {
       timing_.clearNetParasitics(entry.net);
     }
   }
+  std::sort(restored_nets.begin(), restored_nets.end());
+  restored_nets.erase(std::unique(restored_nets.begin(), restored_nets.end()), restored_nets.end());
+  impl_->last_touched_nets = restored_nets;
+  if (touched_nets_out) *touched_nets_out = restored_nets;
   return true;
 }
 

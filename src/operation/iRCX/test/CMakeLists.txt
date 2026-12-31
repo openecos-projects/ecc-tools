@@ -78,7 +78,8 @@ foreach(scenario missing_database missing_lef missing_def retry_after_missing_da
     signoff_invalid_taper signoff_partitioned_etch signoff_same_net_jog signoff_flush_jog signoff_facing_walls)
   ircx_test_case(ircx_interface_${scenario} ircx_interface_test integration ${scenario})
 endforeach()
-foreach(scenario isolated corners coupling overlap reject_text reject_empty reject_options reject_alias wrong_process)
+foreach(scenario isolated corners coupling overlap reject_text reject_empty reject_options reject_alias wrong_process
+    legacy_text legacy_text_scaled mixed_corners legacy_missing_layer)
   ircx_test_case(ircx_interface_captab_${scenario} ircx_interface_test integration captab_${scenario})
 endforeach()
 

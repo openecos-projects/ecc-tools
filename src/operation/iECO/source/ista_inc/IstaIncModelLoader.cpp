@@ -3,6 +3,9 @@
 
 #include <filesystem>
 #include <mutex>
+#include <iostream>
+
+#include "graph/TimingStateQuery.hpp"
 
 #include "Lib.hh"
 #include "ReadLiberty.hpp"
@@ -18,6 +21,28 @@
 namespace ieco {
 
 namespace ista_inc_detail {
+
+bool isHoldCheckType(ista::TimingCheckType type) {
+  return type == ista::TimingCheckType::kHold ||
+         type == ista::TimingCheckType::kRemoval ||
+         type == ista::TimingCheckType::kClockGatingHold;
+}
+
+bool hasNonEmptyDelayTable(ista::TimingArc& variant) {
+  for (auto& [_, tbl] : variant.get_delay_table_map()) {
+    if (!tbl.get_value_list().empty()) return true;
+  }
+  return false;
+}
+
+bool hasNonEmptyCheckTable(ista::TimingCheckArc& check) {
+  for (auto& variant : check.get_timing_arc_list()) {
+    for (auto& [_, tbl] : variant.get_check_table_map()) {
+      if (!tbl.get_value_list().empty()) return true;
+    }
+  }
+  return false;
+}
 
 uint32_t computeStackDepthFromExpr(const ista::LogicExpression& expr) {
   if (expr.get_is_empty()) return 1u;
@@ -96,7 +121,26 @@ std::string buildCanonicalEquivSignature(const ista::LibertyCell& cell) {
     // sense, setup/hold check edge polarity, and sequential latch expressions) so
     // weak ICGs (e.g. ICGX0P5) can be cleanly upsized (e.g. to ICGX2/3/4) while never
     // mixing posedge/negedge or precontrol/postcontrol/test-enable variants.
-    std::string sig = "ICG|" + dir_sig + "|A:";
+    // iSTA does not model statetable-only ICGs as latch/ff groups.
+    const auto& groups = cell.get_sequential_groups();
+    if (groups.empty() || out_ports.empty()) return "";
+    std::string sig = "ICG|" + dir_sig;
+    auto append_expr = [&](const ista::LogicExpression& expr) {
+      for (const auto& t : expr.get_term_list()) {
+        sig += std::to_string(static_cast<int>(t.get_operation_type())) + ":" +
+               t.get_port_name() + ",";
+      }
+      sig += ";";
+    };
+    for (const auto& op : out_ports) {
+      const auto& port = cell.get_port_map().at(op);
+      if (port.get_function_expression().get_is_empty()) return "";
+      sig += "|O:" + op + "=";
+      append_expr(port.get_function_expression());
+      sig += "TS=";
+      append_expr(port.get_three_state_expression());
+    }
+    sig += "|A:";
     std::vector<std::string> arc_sigs;
     for (const auto& raw_arc : cell.get_cell_arc_list()) {
       auto& ma = const_cast<ista::TimingCellArc&>(raw_arc);
@@ -121,15 +165,14 @@ std::string buildCanonicalEquivSignature(const ista::LibertyCell& cell) {
     chk_sigs.erase(std::unique(chk_sigs.begin(), chk_sigs.end()), chk_sigs.end());
     for (const auto& s : chk_sigs) sig += s + ",";
     sig += "|S:";
-    for (const auto& g : cell.get_sequential_groups()) {
+    for (const auto& g : groups) {
       sig += g.is_latch ? "L:" : "F:";
+      for (const auto& var : g.state_variables) sig += var + ",";
+      sig += ";";
+      for (const auto& [k, value] : g.raw_attributes) sig += "raw:" + k + "=" + value + ";";
       for (const auto& [k, expr] : g.expressions) {
         sig += k + "=";
-        for (const auto& t : expr.get_term_list()) {
-          sig += std::to_string(static_cast<int>(t.get_operation_type())) + ":" +
-                 t.get_port_name() + ",";
-        }
-        sig += ";";
+        append_expr(expr);
       }
     }
     return sig;
@@ -273,6 +316,7 @@ void IstaIncBackend::syncPinMasterState(PinId pid) {
   if (iid == kInvalidId || !design.isInstAlive(iid)) return;
   const MasterId mid = design.instMaster(iid);
   if (mid == ps.last_limit_master) return;
+  savePin(pid);
   if (mid >= master_models.size() || !master_models[mid].valid) return;
   const auto& mm = master_models[mid];
   ps.max_slew_s = ps.sdc_max_slew_s;
@@ -285,9 +329,6 @@ void IstaIncBackend::syncPinMasterState(PinId pid) {
     ps.max_fanout = std::min(ps.max_fanout, pit->second.max_fanout);
   }
   ps.last_limit_master = mid;
-  if (ps.is_endpoint && (mm.is_sequential || mm.is_clock_gating)) {
-    evalEndpointRequired(pid);
-  }
 }
 
 void IstaIncBackend::populateArcLanesFromCell(const ista::LibertyCell& cell, MasterModel& mm,
@@ -297,6 +338,7 @@ void IstaIncBackend::populateArcLanesFromCell(const ista::LibertyCell& cell, Mas
     arc_idx_map[{mm.arcs[i].in_term, mm.arcs[i].out_term}] = i;
   }
 
+  std::unordered_set<size_t> replaced;
   auto& mut_cell = const_cast<ista::LibertyCell&>(cell);
   for (auto& mut_arc : mut_cell.get_cell_arc_list()) {
     if (mut_arc.get_is_disable_arc() || mut_arc.get_is_clear_preset_arc()) continue;
@@ -324,9 +366,7 @@ void IstaIncBackend::populateArcLanesFromCell(const ista::LibertyCell& cell, Mas
     const bool for_early = only_min_corner ||
                            (atype == ista::AnalysisType::kNone || atype == ista::AnalysisType::kMin);
 
-    if (only_min_corner) {
-      mm.arcs[idx].lanes[1].clear();
-    }
+    if (only_min_corner && replaced.insert(idx).second) mm.arcs[idx].lanes[1].clear();
 
     for (auto& mt : mut_arc.get_timing_arc_list()) {
       if (mt.isRetaining()) continue;
@@ -393,8 +433,8 @@ void IstaIncBackend::buildMasterModels() {
   auto& max_lib = max_db->liberty();
   ista::LibertyLibrary* min_lib =
       owned_min_liberty ? owned_min_liberty.get()
-                        : (min_db ? &min_db->liberty() : nullptr);
-  dual_corner = (min_lib != nullptr);
+                        : (min_db && min_db != max_db ? &min_db->liberty() : nullptr);
+  dual_corner = false;
 
   // Library RC slew factor: ln(upper_pct / lower_pct) / slew_derate (fallback for non-DMP nets)
   {
@@ -478,7 +518,6 @@ void IstaIncBackend::buildMasterModels() {
       const auto& tcap = mp.get_trans_capacitance_map();
       for (int m = 0; m < 2; ++m) {
         const auto am = (m == 0) ? ista::AnalysisType::kMax : ista::AnalysisType::kMin;
-        if (m == 1 && tcap.contains(ista::AnalysisType::kMin)) dual_corner = true;
         for (int r = 0; r < 2; ++r) {
           const auto tr = (r == 0) ? ista::TransType::kRise : ista::TransType::kFall;
           float val = base_cap_f;
@@ -591,6 +630,7 @@ void IstaIncBackend::buildMasterModels() {
     if (min_lib) {
       auto min_cit = min_lib->get_cell_map().find(mname);
       if (min_cit != min_lib->get_cell_map().end()) {
+        dual_corner = true;
         auto& mcell = min_cit->second;
         for (auto& [pname, mp] : mcell.get_port_map()) {
           auto pit = mm.ports.find(pname);
@@ -612,7 +652,10 @@ void IstaIncBackend::buildMasterModels() {
         }
         populateArcLanesFromCell(mcell, mm, /*only_min_corner=*/true);
         for (auto& mchk : mcell.get_check_arc_list()) {
-          mm.check_arcs[1].push_back(&mchk);
+          if (ista_inc_detail::isHoldCheckType(mchk.get_check_type()) &&
+              ista_inc_detail::hasNonEmptyCheckTable(mchk)) {
+            mm.check_arcs[1].push_back(&mchk);
+          }
         }
       }
     }
@@ -625,6 +668,79 @@ void IstaIncBackend::buildMasterModels() {
       equiv_groups[mm.equiv_sig].push_back(mid);
     }
   }
+}
+
+std::string IstaIncBackend::fullPinName(PinId pin) const {
+  if (pin == kInvalidId || !design.isPinAlive(pin)) return {};
+  if (design.pinIsIoPort(pin)) return std::string(design.pinName(pin));
+  return std::string(design.instName(design.pinInst(pin))) + ":" + std::string(design.pinTermName(pin));
+}
+
+void IstaIncBackend::rebuildThroughIndex() {
+  through_cache.clear();
+  const auto& network = max_db->network();
+  const auto& sdc = max_db->sdc();
+  if (network.netSegments().empty()) {
+    through_index.rebuild(sdc, network);
+    return;
+  }
+  // The hierarchy index requires every net object to be a linked segment.
+  // Keep group positions intact and leave ECO-only nets to advanceTag().
+  ista::Sdc linked;
+  for (const auto& ex : sdc.get_path_exception_list()) {
+    auto groups = ex.get_through_list();
+    for (auto& group : groups) {
+      auto objects = group.get_objects();
+      std::erase_if(objects, [&](const auto& obj) {
+        return obj.type == ista::ExceptionObjectType::kNet && !network.hasNet(obj.name);
+      });
+      group.set_objects(objects);
+    }
+    linked.get_path_exception_list().emplace_back().set_through_list(groups);
+  }
+  through_index.rebuild(linked, network);
+}
+
+IstaIncBackend::TagId IstaIncBackend::advanceTag(TagId id, PinId pin, RiseFall rf, PinId src) {
+  if (!has_through_exceptions) return id;
+  auto tag = tags.values[id];
+  const auto key = std::tuple{tag.exc_state_id, pin, rf, src};
+  auto [it, added] = through_cache.try_emplace(key);
+  if (added) {
+    const auto& network = max_db->network();
+    const auto& sdc = max_db->sdc();
+    const auto name = fullPinName(pin);
+    const auto tr = toIstaRf(rf);
+    const auto& old = exception_states.values[tag.exc_state_id];
+    auto next = ista::ExceptionMatcher(sdc, network).advanceState(through_index, old, name, tr, fullPinName(src));
+
+    // The linked network predates ECO insertion and reconnection. Match the
+    // current physical objects at changed pins, ignoring stale net membership.
+    const NetId net = design.pinNet(pin);
+    const std::string net_name = net == kInvalidId ? "" : std::string(design.netName(net));
+    auto linked = network.pins().find(name);
+    if (linked == network.pins().end() || linked->second.get_net_name(network.strings()) != net_name) {
+      using Kind = ista::ExceptionObjectType;
+      const std::string inst = design.pinIsIoPort(pin) ? "" : std::string(design.instName(design.pinInst(pin)));
+      for (size_t i = 0; i < next.size(); ++i) {
+        const auto& groups = sdc.get_path_exception_list()[i].get_through_list();
+        auto& pos = next[i];
+        pos = old[i];
+        while (pos >= 0 && static_cast<size_t>(pos) < groups.size()) {
+          const auto& group = groups[pos];
+          if (group.get_trans_type() != ista::TransType::kNone && group.get_trans_type() != tr) break;
+          const auto& objects = group.get_objects();
+          if (!objects.contains({Kind::kPin, name}) && !objects.contains({Kind::kPort, name}) &&
+              !objects.contains({Kind::kCell, inst}) && !objects.contains({Kind::kNet, net_name})) break;
+          ++pos;
+        }
+      }
+    }
+    it->second = exception_states.intern(next);
+  }
+  if (tag.exc_state_id == it->second) return id;
+  tag.exc_state_id = it->second;
+  return tags.intern(tag);
 }
 
 void IstaIncBackend::pullSdcAndAuthoritativeBoundaries() {
@@ -672,25 +788,110 @@ void IstaIncBackend::pullSdcAndAuthoritativeBoundaries() {
     if (nid != kInvalidId) design.setDontTouchNet(nid, true);
   }
 
-  auto fullPinName = [&](PinId pid) -> std::string {
-    if (design.pinIsIoPort(pid)) return std::string(design.pinName(pid));
-    const InstId iid = design.pinInst(pid);
-    if (iid == kInvalidId) return "";
-    return std::string(design.instName(iid)) + ":" + std::string(design.pinTermName(pid));
+  sdc_revision = sdc.revision();
+  clocks = {};
+  clocks.intern("");
+  tags = {};
+  exception_states = {};
+  exception_states.intern({});
+  start_classes = {};
+  start_classes.intern({});
+  boundaries.clear();
+  through_cache.clear();
+  has_through_exceptions = false;
+  bool path_delay = false;
+  for (const auto& exception : sdc.get_path_exception_list()) {
+    has_through_exceptions |= !exception.get_through_list().empty();
+    path_delay |= exception.get_type() == ista::TimingExceptionType::kMaxDelay ||
+                  exception.get_type() == ista::TimingExceptionType::kMinDelay;
+  }
+  ista::ExceptionMatcher matcher(sdc, max_db->network());
+  ista::TimingStateQuery query(*max_db);
+  std::string primary;
+  for (const auto& [name, clk] : sdc.get_clock_map()) {
+    clocks.intern(name);
+    if (clk.get_period() > 0 && static_cast<float>(clk.get_period() * 1e-9) == primary_clk_period_s)
+      primary = name;
+  }
+
+  auto activeClocks = [&](PinId ck) {
+    std::vector<std::string> names;
+    const auto point = graph.points().find(fullPinName(ck));
+    if (point != graph.points().end()) {
+      for (const auto& [name, state] : point->second.get_clock_state_map())
+        if (!state.is_source_path_only) names.push_back(name);
+    }
+    if (names.empty() && (graph.points().empty() || path_delay))
+      names.push_back(graph.points().empty() ? primary : "");
+    return names;
   };
 
+  std::unordered_map<std::string, PinId> reference_pins;
+  auto referencePin = [&](const std::string& name) {
+    if (name.empty()) return kInvalidId;
+    if (reference_pins.empty()) {
+      for (PinId p = 0; p < design.numPinSlots(); ++p)
+        if (design.isPinAlive(p)) reference_pins.emplace(fullPinName(p), p);
+    }
+    auto it = reference_pins.find(name);
+    return it == reference_pins.end() ? kInvalidId : it->second;
+  };
+
+  // Resolve the local transition back to its source waveform once, at sync.
+  auto edges = [&](const std::string& name, PinId ck, ista::TransType local, int m,
+                   bool capture, const ista::TimingIoDelay* io) {
+    std::vector<ClockEdge> result;
+    const auto mode = analysisAt(capture ? 1 - m : m);
+    const auto pin = io ? io->get_reference_pin() : fullPinName(ck);
+    const auto def = sdc.get_clock_map().find(name);
+    const bool defined = def != sdc.get_clock_map().end();
+    for (auto origin : ista::clockSourceTransitions(*max_db, pin, name, mode, local)) {
+      const auto values = ista::clockPinValues(*max_db, pin, name, mode, local, analysisAt(m), origin);
+      ClockEdge edge;
+      edge.pin = ck;
+      edge.clock = clocks.intern(name);
+      edge.local_rf = local == ista::TransType::kFall;
+      edge.uncertainty_s = values.uncertainty * 1e-9;
+      edge.source_s = values.source_latency * 1e-9;
+      if (io && pin.empty()) {
+        if (io->get_source_latency_included()) edge.source_s = 0;
+        edge.latency_s = edge.source_s;
+        if (!io->get_network_latency_included() && !values.propagated)
+          edge.latency_s += values.network_latency * 1e-9;
+      } else {
+        if (io && !values.propagated) edge.latency_s = edge.source_s;
+        else if (graph.points().empty()) edge.latency_s = edge.source_s + values.network_latency * 1e-9;
+        else edge.latency_s = query.getClockArrival(pin, name, mode, local, origin) * 1e-9;
+        edge.slew_s = query.getClockSlew(pin, name, mode, local, origin) * 1e-9;
+        if (graph.points().empty()) edge.slew_s = default_in_slew_s;
+      }
+      const auto count = defined ? def->second.edgeCount() : 2;
+      for (edge.index = origin == ista::TransType::kFall; edge.index < count; edge.index += 2)
+        result.push_back(edge);
+    }
+    return result;
+  };
+  auto seed = [&](PinId pid, int m, int r, LaunchClass source, const ClockEdge& edge, float delay, float slew) {
+    PathTag tag{source, edge.clock, rfAt(edge.index % 2), edge.index};
+    if (!sdc.get_path_exception_list().empty()) {
+      const auto start = fullPinName(pid);
+      const auto& name = clocks.values[edge.clock];
+      tag.exc_state_id = exception_states.intern(
+          matcher.initState(start, name, toIstaRf(rfAt(r)), analysisAt(m), toIstaRf(tag.launch_edge)));
+      tag.start_spec_class_id = start_classes.intern(matcher.startSpecificity(start, name));
+    }
+    const auto id = tags.intern(tag);
+    boundaries[pid].launches[m][r].push_back({edge, id, delay, slew});
+  };
+  bool has_output_delay = false, has_seq_endpoint = false;
+  std::vector<PinId> outputs;
   const uint32_t np = design.numPinSlots();
   for (PinId pid = 0; pid < np; ++pid) {
     if (!design.isPinAlive(pid)) continue;
     auto& ps = pin_states[pid];
-    ps.is_startpoint = false;
-    ps.is_endpoint = false;
-    ps.is_async_check_endpoint = false;
-    ps.is_clock = false;
-    ps.capture_clk_pin = kInvalidId;
-    ps.startpoint_clk_pin = kInvalidId;
-    ps.has_capture_req_base = false;
-    ps.has_hold_req_base = false;
+    const float offset = ps.clk_latency_offset_s;
+    ps = PinState{};
+    ps.clk_latency_offset_s = offset;
     ps.max_slew_s = design_max_slew_s;
     ps.max_cap_f = design_max_cap_f;
     ps.max_fanout = design_max_fanout;
@@ -758,326 +959,177 @@ void IstaIncBackend::pullSdcAndAuthoritativeBoundaries() {
       }
     }
 
-    // Classify Startpoints: primary input ports & sequential cell output pins
-    if (is_io && design.pinDir(pid) == PinDir::kInput && !ps.is_clock) {
+    const auto port = sdc.get_port_constraint_map().find(fname);
+    const bool has_port = port != sdc.get_port_constraint_map().end();
+    if (is_io && !ps.is_clock && design.pinDir(pid) == PinDir::kInput) {
       ps.is_startpoint = true;
-      float arr[2][2] = {{kNegInf, kNegInf}, {kPosInf, kPosInf}};
-      float slw[2][2] = {{default_in_slew_s, default_in_slew_s},
-                         {default_in_slew_s, default_in_slew_s}};
-      bool has_sdc_in_delay = false;
-      auto pcit = sdc.get_port_constraint_map().find(fname);
-      if (pcit != sdc.get_port_constraint_map().end()) {
-        for (int m = 0; m < 2; ++m) {
-          const auto am = (m == 0) ? ista::AnalysisType::kMax : ista::AnalysisType::kMin;
-          for (int r = 0; r < 2; ++r) {
-            const auto tr = (r == 0) ? ista::TransType::kRise : ista::TransType::kFall;
-            const auto& idels = pcit->second.get_input_delays(am, tr);
-            if (!idels.empty()) {
-              double best = (m == 0) ? -1e30 : 1e30;
-              for (const auto* d : idels) {
-                best = (m == 0) ? std::max(best, d->get_delay())
-                                : std::min(best, d->get_delay());
-              }
-              if (std::abs(best) < 1e20) {
-                arr[m][r] = static_cast<float>(best * 1e-9);
-                has_sdc_in_delay = true;
-              }
-            }
-            const double tr_ns = pcit->second.get_input_transition(am, tr);
-            if (std::isfinite(tr_ns) && tr_ns > 0.0) {
-              slw[m][r] = static_cast<float>(tr_ns * 1e-9);
-            }
-          }
-        }
-      }
-      if (tp && has_sdc_in_delay) {
-        for (int m = 0; m < 2; ++m) {
-          const auto am = (m == 0) ? ista::AnalysisType::kMax : ista::AnalysisType::kMin;
-          auto mit = tp->get_path_state_map().find(am);
-          if (mit == tp->get_path_state_map().end()) continue;
-          for (const auto& [src_t, tr_map] : mit->second) {
-            (void)src_t;
-            for (int r = 0; r < 2; ++r) {
-              const auto tr = (r == 0) ? ista::TransType::kRise : ista::TransType::kFall;
-              auto rit = tr_map.find(tr);
-              if (rit == tr_map.end()) continue;
-              for (const auto& [tag, state] : rit->second) {
-                (void)tag;
-                const float a_s = static_cast<float>(state.get_arrival() * 1e-9);
-                const float s_s = static_cast<float>(state.get_slew() * 1e-9);
-                if (std::isfinite(a_s)) arr[m][r] = a_s;
-                if (std::isfinite(s_s) && s_s > 0.0f) slw[m][r] = s_s;
-              }
-            }
-          }
-        }
-      }
+      startpoints.push_back(pid);
       for (int m = 0; m < 2; ++m) {
         for (int r = 0; r < 2; ++r) {
-          ps.launch_arrival[m][r] = arr[m][r];
-          ps.launch_slew[m][r] = slw[m][r];
-        }
-      }
-      startpoints.push_back(pid);
-    } else if (!is_io && mm && mm->is_clock_gating && design.pinDir(pid) == PinDir::kOutput) {
-      ps.is_clock = true;
-    } else if (!is_io && mm && mm->is_sequential && design.pinDir(pid) == PinDir::kOutput) {
-      float base_launch[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
-      float base_slew[2][2] = {{default_in_slew_s, default_in_slew_s},
-                               {default_in_slew_s, default_in_slew_s}};
-      float clk_per = primary_clk_period_s;
-      PinId ck_pin = kInvalidId;
-      bool has_active_sdc_clk = false;
-      const bool has_sta_graph = !graph.points().empty() && !sdc.get_clock_map().empty();
-      for (PinId sib : design.instPins(iid)) {
-        auto sit = mm->ports.find(std::string(design.pinTermName(sib)));
-        if (sit != mm->ports.end() && sit->second.is_clock) {
-          ck_pin = sib;
-          auto ctp = graph.points().find(fullPinName(sib));
-          if (ctp != graph.points().end()) {
-            for (const auto& [cname, cstate] : ctp->second.get_clock_state_map()) {
-              if (cstate.is_source_path_only) continue;
-              has_active_sdc_clk = true;
-              auto clkit = sdc.get_clock_map().find(cname);
-              if (clkit != sdc.get_clock_map().end() && clkit->second.get_period() > 0.0) {
-                clk_per = static_cast<float>(clkit->second.get_period() * 1e-9);
-              }
-              const auto edge_tr =
-                  mm->is_falling_edge ? ista::TransType::kFall : ista::TransType::kRise;
-              if (auto v = cstate.arrival(ista::AnalysisType::kMax, edge_tr)) {
-                if (std::isfinite(*v)) {
-                  base_launch[0][0] = base_launch[0][1] = static_cast<float>(*v * 1e-9);
-                }
-              } else if (auto vr = cstate.arrival(ista::AnalysisType::kMax, ista::TransType::kRise)) {
-                if (std::isfinite(*vr)) {
-                  const float off = mm->is_falling_edge ? (0.5f * clk_per) : 0.0f;
-                  base_launch[0][0] = base_launch[0][1] = static_cast<float>(*vr * 1e-9) + off;
+          const auto tr = toIstaRf(rfAt(r));
+          float slew = default_in_slew_s;
+          std::vector<const ista::TimingIoDelay*> delays;
+          if (has_port) {
+            const auto transition = port->second.get_input_transition(analysisAt(m), tr);
+            if (std::isfinite(transition) && transition > 0) slew = transition * 1e-9;
+            delays = port->second.get_input_delays(analysisAt(m), tr);
+            if (delays.empty() && m) delays = port->second.get_input_delays(analysisAt(0), tr);
+          }
+          ps.slew[m][r] = slew;
+          if (delays.empty() && path_delay) seed(pid, m, r, LaunchClass::kIo, {}, 0, slew);
+          for (const auto& delay : ista::resolveIoDelays(*max_db, delays)) {
+            for (const auto& edge : edges(delay.get_clock_name(), referencePin(delay.get_reference_pin()),
+                                          delay.get_clock_trans_type(), m, false, &delay)) {
+              float input_slew = slew;
+              double input_ns = delay.get_delay();
+              // A driving cell adds its delay after the reference edge. Use
+              // only the authoritative state for this exact clock and edge.
+              if (tp && port->second.get_has_driving_cell(analysisAt(m), tr)) {
+                const auto& states = tp->get_path_state_map();
+                auto mode = states.find(analysisAt(m));
+                if (mode != states.end()) {
+                  for (const auto& [source, transitions] : mode->second) {
+                    if (!transitions.contains(tr)) continue;
+                    for (const auto& [id, state] : transitions.at(tr)) {
+                      if (state.get_clock_name() != delay.get_clock_name() ||
+                          state.get_launch_clock_edge_index() != edge.index ||
+                          state.get_input_delay() != delay.get_delay()) continue;
+                      input_ns = state.get_arrival() - state.get_launch_time();
+                      input_slew = state.get_slew() * 1e-9;
+                    }
+                  }
                 }
               }
-              if (auto v = cstate.arrival(ista::AnalysisType::kMin, ista::TransType::kRise)) {
-                if (std::isfinite(*v)) {
-                  base_launch[1][0] = base_launch[1][1] = static_cast<float>(*v * 1e-9);
-                }
-              } else if (auto v = cstate.arrival(ista::AnalysisType::kMin, edge_tr)) {
-                if (std::isfinite(*v)) {
-                  base_launch[1][0] = base_launch[1][1] = static_cast<float>(*v * 1e-9);
-                }
-              }
-              if (auto s = cstate.slew(ista::AnalysisType::kMax, edge_tr)) {
-                if (std::isfinite(*s) && *s >= 0.0) {
-                  base_slew[0][0] = base_slew[0][1] = static_cast<float>(*s * 1e-9);
-                }
-              }
-              if (auto s = cstate.slew(ista::AnalysisType::kMin, edge_tr)) {
-                if (std::isfinite(*s) && *s >= 0.0) {
-                  base_slew[1][0] = base_slew[1][1] = static_cast<float>(*s * 1e-9);
-                }
-              }
+              seed(pid, m, r, LaunchClass::kIo, edge, input_ns * 1e-9, input_slew);
             }
           }
         }
       }
-      if (has_sta_graph && !has_active_sdc_clk) continue;
-      ps.is_startpoint = true;
-      ps.startpoint_clk_pin = ck_pin;
-      ps.launch_edge_offset_s = mm->is_falling_edge ? (0.5f * clk_per) : 0.0f;
-      for (int m = 0; m < 2; ++m) {
-        for (int r = 0; r < 2; ++r) {
-          ps.launch_arrival[m][r] = base_launch[m][r];
-          ps.launch_slew[m][r] = base_slew[m][r];
-        }
-      }
-      startpoints.push_back(pid);
-    }
-
-    // Classify Endpoints: constrained primary output ports & sequential/ICG data/async pins
-    if (is_io && design.pinDir(pid) == PinDir::kOutput && !ps.is_clock) {
-      auto pcit = sdc.get_port_constraint_map().find(fname);
-      bool has_sdc_out_delay = false;
-      float req_late_arr[2] = {kPosInf, kPosInf};
-      float req_early_arr[2] = {kNegInf, kNegInf};
-      if (pcit != sdc.get_port_constraint_map().end()) {
-        for (int m = 0; m < 2; ++m) {
-          const auto am = (m == 0) ? ista::AnalysisType::kMax : ista::AnalysisType::kMin;
-          for (int r = 0; r < 2; ++r) {
-            const auto tr = (r == 0) ? ista::TransType::kRise : ista::TransType::kFall;
-            const auto& odels = pcit->second.get_output_delays(am, tr);
-            if (!odels.empty()) {
-              double best_od = (m == 0) ? -1e30 : 1e30;
-              std::string ref_clk;
-              for (const auto* d : odels) {
-                if ((m == 0 && d->get_delay() > best_od) ||
-                    (m == 1 && d->get_delay() < best_od)) {
-                  best_od = d->get_delay();
-                  ref_clk = d->get_clock_name();
-                }
-              }
-              float period_s = primary_clk_period_s;
-              if (!ref_clk.empty()) {
-                auto cit = sdc.get_clock_map().find(ref_clk);
-                if (cit != sdc.get_clock_map().end()) {
-                  period_s = static_cast<float>(cit->second.get_period() * 1e-9);
-                }
-              }
-              has_sdc_out_delay = true;
-              if (m == 0) {
-                req_late_arr[r] = period_s - static_cast<float>(best_od * 1e-9);
-              } else {
-                req_early_arr[r] = -static_cast<float>(best_od * 1e-9);
-              }
-            }
-          }
-        }
-      }
-      if (has_sdc_out_delay) {
-        ps.is_endpoint = true;
-        ps.endpoint_required[0][0] = req_late_arr[0];
-        ps.endpoint_required[0][1] = req_late_arr[1];
-        ps.endpoint_required[1][0] = req_early_arr[0];
-        ps.endpoint_required[1][1] = req_early_arr[1];
-        endpoints.push_back(pid);
-      }
-    } else if (!is_io && mm && (mm->is_sequential || mm->is_clock_gating) &&
-               design.pinDir(pid) == PinDir::kInput && !ps.is_clock) {
-      const std::string tname(design.pinTermName(pid));
-      const bool is_sync_check_pin =
-          mm->check_data_ports.empty() || mm->check_data_ports.count(tname) > 0;
-      const bool is_async_check_pin =
-          !is_sync_check_pin && mm->async_check_data_ports.count(tname) > 0;
-      if (!is_sync_check_pin && !is_async_check_pin) continue;
-
-      float cap_clk_lat_early = 0.0f;
-      float cap_clk_lat_late = 0.0f;
-      float cap_clk_slew_late = default_in_slew_s;
-      float cap_clk_slew_early = default_in_slew_s;
-      float clk_per = primary_clk_period_s;
-      float setup_unc = 0.0f;
-      float hold_unc = 0.0f;
-      PinId ck_pin = kInvalidId;
-      bool has_active_sdc_clk = false;
-      const bool has_sta_graph = !graph.points().empty() && !sdc.get_clock_map().empty();
-      const auto edge_tr = mm->is_falling_edge ? ista::TransType::kFall : ista::TransType::kRise;
-
-      for (PinId sib : design.instPins(iid)) {
-        auto sit = mm->ports.find(std::string(design.pinTermName(sib)));
-        if (sit != mm->ports.end() && sit->second.is_clock) {
-          ck_pin = sib;
-          auto ctp = graph.points().find(fullPinName(sib));
-          if (ctp != graph.points().end()) {
-            for (const auto& [cname, cstate] : ctp->second.get_clock_state_map()) {
-              if (cstate.is_source_path_only) continue;
-              has_active_sdc_clk = true;
-              auto clkit = sdc.get_clock_map().find(cname);
-              if (clkit != sdc.get_clock_map().end()) {
-                if (clkit->second.get_period() > 0.0) {
-                  clk_per = static_cast<float>(clkit->second.get_period() * 1e-9);
-                }
-                setup_unc = static_cast<float>(clkit->second.get_setup_uncertainty() * 1e-9);
-                hold_unc = static_cast<float>(clkit->second.get_hold_uncertainty() * 1e-9);
-              }
-              if (auto v = cstate.arrival(ista::AnalysisType::kMin, ista::TransType::kRise)) {
-                if (std::isfinite(*v)) cap_clk_lat_early = static_cast<float>(*v * 1e-9);
-              }
-              if (auto v = cstate.arrival(ista::AnalysisType::kMax, ista::TransType::kRise)) {
-                if (std::isfinite(*v)) cap_clk_lat_late = static_cast<float>(*v * 1e-9);
-              }
-              if (auto s = cstate.slew(ista::AnalysisType::kMax, edge_tr)) {
-                if (std::isfinite(*s) && *s > 0.0) cap_clk_slew_late = static_cast<float>(*s * 1e-9);
-              }
-              if (auto s = cstate.slew(ista::AnalysisType::kMin, edge_tr)) {
-                if (std::isfinite(*s) && *s > 0.0) cap_clk_slew_early = static_cast<float>(*s * 1e-9);
-              }
-            }
-          }
-        }
-      }
-
-      if (has_sta_graph && !has_active_sdc_clk) continue;
-      const bool has_auth_req =
-          (tp != nullptr && std::isfinite(tp->get_required()) && tp->get_required() < 1e20);
-      if (has_sta_graph && !has_auth_req) continue;
-      // Only activate async recovery/removal endpoints when authoritative iSTA checks them
-      // (so primary-input false-pathed resets never pollute WNS/TNS).
-      if (is_async_check_pin && !has_auth_req) continue;
-
+    } else if (is_io && !ps.is_clock && design.pinDir(pid) == PinDir::kOutput) {
+      outputs.push_back(pid);
+      const bool constrained = has_port && !port->second.get_output_delay_list().empty();
+      has_output_delay |= constrained;
+      if (!constrained && !path_delay) continue;
       ps.is_endpoint = true;
-      ps.is_async_check_endpoint = is_async_check_pin;
-      ps.capture_clk_pin = ck_pin;
-      ps.cap_clk_lat_late_s = cap_clk_lat_late;
-      ps.cap_clk_lat_early_s = cap_clk_lat_early;
-      ps.cap_clk_slew_late_s = cap_clk_slew_late;
-      ps.cap_clk_slew_early_s = cap_clk_slew_early;
-
-      // Read authoritative initial data slew on endpoint (if iSTA ran) to isolate pure
-      // edge-capture base without double-counting the initial 2D CheckDelayCalculator value.
-      float init_data_slew[2] = {default_in_slew_s, default_in_slew_s};
-      if (tp) {
-        auto mit = tp->get_path_state_map().find(ista::AnalysisType::kMax);
-        if (mit != tp->get_path_state_map().end()) {
-          for (const auto& [src_t, tr_map] : mit->second) {
-            (void)src_t;
-            for (int r = 0; r < 2; ++r) {
-              const auto tr = (r == 0) ? ista::TransType::kRise : ista::TransType::kFall;
-              auto rit = tr_map.find(tr);
-              if (rit == tr_map.end()) continue;
-              for (const auto& [tag, state] : rit->second) {
-                (void)tag;
-                if (std::isfinite(state.get_slew()) && state.get_slew() > 0.0) {
-                  init_data_slew[r] = static_cast<float>(state.get_slew() * 1e-9);
+      endpoints.push_back(pid);
+      for (int m = 0; m < 2; ++m) {
+        for (int r = 0; r < 2; ++r) {
+          auto& candidates = boundaries[pid].captures[m][r];
+          if (has_port) {
+            const auto delays = port->second.get_output_delays(analysisAt(m), toIstaRf(rfAt(r)));
+            for (const auto& delay : ista::resolveIoDelays(*max_db, delays)) {
+              auto local = delay.get_clock_trans_type();
+              if (m && delay.get_level_sensitive())
+                local = local == ista::TransType::kRise ? ista::TransType::kFall : ista::TransType::kRise;
+              for (const auto& edge : edges(delay.get_clock_name(), referencePin(delay.get_reference_pin()),
+                                            local, m, true, &delay))
+                candidates.push_back({edge, delay});
+            }
+          }
+          if (candidates.empty() && path_delay) {
+            auto& candidate = candidates.emplace_back();
+            if (has_port) candidate.edge.clock = clocks.intern(port->second.outputClock());
+          }
+        }
+      }
+    } else if (!is_io && mm && (mm->is_sequential || mm->is_clock_gating)) {
+      const std::string term(design.pinTermName(pid));
+      if (design.pinDir(pid) == PinDir::kOutput) {
+        if (mm->is_clock_gating) {
+          ps.is_clock = true;
+          continue;
+        }
+        // Bind each Q only to its actual triggering pins and polarities.
+        for (const auto& arc : mm->arcs) {
+          if (!arc.is_clock_arc || arc.out_term != term) continue;
+          const auto ck = design.findInstPin(iid, arc.in_term);
+          if (ck == kInvalidId) continue;
+          for (const auto& name : activeClocks(ck)) {
+            for (int m = 0; m < 2; ++m) {
+              const auto& variants = arc.lanes[m].empty() ? arc.lanes[0] : arc.lanes[m];
+              bool active[2] = {};
+              for (const auto& variant : variants) {
+                const auto trigger = variant.raw_arc->get_trigger_trans_type();
+                active[trigger == ista::TransType::kNone ? mm->is_falling_edge : trigger == ista::TransType::kFall] = true;
+              }
+              for (int local = 0; local < 2; ++local) {
+                if (!active[local]) continue;
+                for (const auto& edge : edges(name, ck, toIstaRf(rfAt(local)), m, false, nullptr)) {
+                  for (int r = 0; r < 2; ++r) seed(pid, m, r, LaunchClass::kReg, edge, 0, 0);
+                  ps.is_startpoint = true;
                 }
               }
             }
           }
         }
-      }
-
-      const RiseFall clk_rf = mm->is_falling_edge ? RiseFall::kFall : RiseFall::kRise;
-      for (int r = 0; r < 2; ++r) {
-        const RiseFall drf = (r == 0) ? RiseFall::kRise : RiseFall::kFall;
-        const float init_setup_chk = evalEndpointCheckSec(
-            *mm, tname, /*is_hold=*/false, is_async_check_pin, clk_rf, drf,
-            cap_clk_slew_late, init_data_slew[r], 0);
-        const float init_hold_chk = evalEndpointCheckSec(
-            *mm, tname, /*is_hold=*/true, is_async_check_pin, clk_rf, drf,
-            cap_clk_slew_early, init_data_slew[r], 1);
-        if (has_auth_req) {
-          const float auth_req = static_cast<float>(tp->get_required() * 1e-9);
-          ps.capture_req_no_check_s[r] = auth_req - cap_clk_lat_late + init_setup_chk;
-          ps.endpoint_required[0][r] = auth_req;
-        } else {
-          const float edge_per = mm->is_falling_edge ? (0.5f * clk_per) : clk_per;
-          ps.capture_req_no_check_s[r] = edge_per - setup_unc;
-          ps.endpoint_required[0][r] = ps.capture_req_no_check_s[r] + cap_clk_lat_late - init_setup_chk;
+        if (ps.is_startpoint) startpoints.push_back(pid);
+      } else if (!ps.is_clock && design.pinDir(pid) == PinDir::kInput) {
+        ps.is_async_check_endpoint = mm->async_check_data_ports.contains(term) &&
+                                     !mm->check_data_ports.contains(term);
+        if (!ps.is_async_check_endpoint && !mm->check_data_ports.contains(term)) continue;
+        for (int m = 0; m < 2; ++m) {
+          const bool use_min_checks =
+              m == 1 &&
+              std::any_of(mm->check_arcs[1].begin(), mm->check_arcs[1].end(), [&](auto* arc) {
+                return arc && arc->get_data_port() == term &&
+                       ista_inc_detail::isHoldCheckType(arc->get_check_type()) &&
+                       ista_inc_detail::hasNonEmptyCheckTable(*arc);
+              });
+          const auto& arcs = use_min_checks ? mm->check_arcs[1] : mm->check_arcs[0];
+          for (auto* arc : arcs) {
+            if (arc->get_data_port() != term) continue;
+            using Type = ista::TimingCheckType;
+            const auto type = arc->get_check_type();
+            const bool hold = type == Type::kHold || type == Type::kRemoval || type == Type::kClockGatingHold;
+            const bool setup = type == Type::kSetup || type == Type::kRecovery || type == Type::kClockGatingSetup;
+            if (m ? !hold : !setup) continue;
+            const auto ck = design.findInstPin(iid, arc->get_clock_port());
+            if (ck == kInvalidId) continue;
+            for (const auto& name : activeClocks(ck)) {
+              if (!arc->captureClock().empty() && name != arc->captureClock()) continue;
+              for (const auto& edge : edges(name, ck, arc->get_clock_trans_type(), m, true, nullptr)) {
+                for (int r = 0; r < 2; ++r) {
+                  const auto& variants = arc->get_timing_arc_list();
+                  if (!variants.empty() && std::none_of(variants.begin(), variants.end(), [&](const auto& v) {
+                        return v.get_check_table_map().contains(toIstaRf(rfAt(r)));
+                      })) continue;
+                  boundaries[pid].captures[m][r].push_back(
+                      {edge, std::nullopt, false, true, type == Type::kClockGatingHold});
+                  ps.is_endpoint = true;
+                }
+              }
+            }
+          }
         }
-        ps.hold_req_no_check_s[r] = hold_unc;
-        ps.endpoint_required[1][r] = ps.hold_req_no_check_s[r] + cap_clk_lat_early + init_hold_chk;
+        if (ps.is_endpoint) {
+          has_seq_endpoint = true;
+          endpoints.push_back(pid);
+        }
       }
-      ps.has_capture_req_base = true;
-      ps.has_hold_req_base = true;
-      endpoints.push_back(pid);
     }
   }
 
-  // Pure-combinational fallback: if zero sequential endpoints and zero SDC set_output_delay
-  if (endpoints.empty()) {
-    const float req_late = (primary_clk_period_s > 0.0f) ? primary_clk_period_s : kPosInf;
-    for (PinId pid = 0; pid < np; ++pid) {
-      if (!design.isPinAlive(pid) || !design.pinIsIoPort(pid)) continue;
-      auto& ps = pin_states[pid];
-      if (ps.is_clock) continue;
-      if (design.pinDir(pid) == PinDir::kInput) {
-        for (int m = 0; m < 2; ++m) {
-          for (int r = 0; r < 2; ++r) {
-            if (!std::isfinite(ps.launch_arrival[m][r])) ps.launch_arrival[m][r] = 0.0f;
-          }
-        }
-      } else if (design.pinDir(pid) == PinDir::kOutput) {
-        ps.is_endpoint = true;
-        ps.endpoint_required[0][0] = ps.endpoint_required[0][1] = req_late;
-        ps.endpoint_required[1][0] = ps.endpoint_required[1][1] = 0.0f;
-        endpoints.push_back(pid);
-      }
+  // Unconstrained combinational designs still expose electrical arrivals.
+  // Setup stays open unless a positive primary period actually exists.
+  if (!has_seq_endpoint && !has_output_delay && !path_delay) {
+    for (PinId pin : startpoints) {
+      if (!design.pinIsIoPort(pin)) continue;
+      for (int m = 0; m < 2; ++m)
+        for (int r = 0; r < 2; ++r)
+          if (boundaries[pin].launches[m][r].empty())
+            seed(pin, m, r, LaunchClass::kIo, {}, 0, pin_states[pin].slew[m][r]);
     }
+    for (PinId pin : outputs) {
+      pin_states[pin].is_endpoint = true;
+      endpoints.push_back(pin);
+      for (auto& mode : boundaries[pin].captures)
+        for (auto& rf : mode) rf.emplace_back().fallback = true;
+    }
+  }
+  clock_defs.clear();
+  for (const auto& name : clocks.values) {
+    const auto it = sdc.get_clock_map().find(name);
+    clock_defs.push_back(it == sdc.get_clock_map().end() ? nullptr : &it->second);
   }
 }
 
@@ -1117,21 +1169,43 @@ std::string buildMinLibCacheKey(const std::vector<std::string>& paths) {
 }  // namespace
 
 bool IstaIncBackend::loadMinCornerLibertyImpl(const std::vector<std::string>& min_lib_paths) {
-  if (min_lib_paths.empty()) return false;
+  if (min_lib_paths.empty() || !max_db) return false;
+  auto install = [&](std::shared_ptr<ista::LibertyLibrary> library) {
+    size_t matched = 0, early = 0, hold = 0;
+    for (MasterId mid = 0; mid < design.numMasters(); ++mid) {
+      const std::string name(design.masterName(mid));
+      auto it = library->get_cell_map().find(name);
+      if (it == library->get_cell_map().end() || !max_db->liberty().get_cell_map().contains(name)) continue;
+      ++matched;
+      for (auto& arc : it->second.get_cell_arc_list()) {
+        if (arc.get_is_disable_arc() || arc.get_is_clear_preset_arc()) continue;
+        for (auto& variant : arc.get_timing_arc_list()) {
+          early += (!variant.isRetaining() && ista_inc_detail::hasNonEmptyDelayTable(variant));
+        }
+      }
+      for (auto& check : it->second.get_check_arc_list()) {
+        hold += (ista_inc_detail::isHoldCheckType(check.get_check_type()) &&
+                 ista_inc_detail::hasNonEmptyCheckTable(check));
+      }
+    }
+    const bool usable = matched > 0 && (early > 0 || hold > 0);
+    std::clog << "[iECO-IstaInc] min-corner Liberty " << (usable ? "loaded" : "rejected")
+              << ": matched_masters=" << matched << " early_arcs=" << early
+              << " hold_check_arcs=" << hold << '\n';
+    if (!usable) return false;
+    owned_min_liberty = std::move(library);
+    rebuildAll();
+    return true;
+  };
 
   const std::string cache_key = buildMinLibCacheKey(min_lib_paths);
+  std::shared_ptr<ista::LibertyLibrary> cached;
   {
     std::lock_guard<std::mutex> lk(minLibCacheMutex());
     auto& cache = minLibCache();
-    if (auto it = cache.find(cache_key); it != cache.end() && it->second) {
-      owned_min_liberty = it->second;
-      dual_corner = true;
-      if (attached) {
-        rebuildAll();
-      }
-      return true;
-    }
+    if (auto it = cache.find(cache_key); it != cache.end()) cached = it->second;
   }
+  if (cached) return install(std::move(cached));
 
   auto min_lib = std::make_shared<ista::LibertyLibrary>();
   ista::Network dummy_net;
@@ -1174,12 +1248,7 @@ bool IstaIncBackend::loadMinCornerLibertyImpl(const std::vector<std::string>& mi
     cache[cache_key] = min_lib;
   }
 
-  owned_min_liberty = std::move(min_lib);
-  dual_corner = true;
-  if (attached) {
-    rebuildAll();
-  }
-  return true;
+  return install(std::move(min_lib));
 }
 
 }  // namespace ieco

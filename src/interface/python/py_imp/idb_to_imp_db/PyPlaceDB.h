@@ -40,6 +40,7 @@ double intersectArea(Box const& b1, Box const& b2);
 bool isInvailidNet(IdbNet* net, bool with_sta = false);
 
 std::string IdbOrientToString(IdbOrient orient);
+std::string IdbDirectionToString(idb::IdbConnectDirection direction);
 
 inline bool isPlacementFixed(idb::IdbInstance* node)
 {

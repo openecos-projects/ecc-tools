@@ -2876,6 +2876,1096 @@ END DESIGN
         verifyIncVsFull("incremental endpoint cache must match full STA after second resize");
         sess_opensta.flushAllAndDetach();
       }
+
+      // 12. Generated-clock (Genclks) P0/P1/P2 regressions:
+      //     (a) Exact minidemo_io SPI_SCK (-edges {2 4 6} on bidirect PAD) buffer insertion on
+      //         PAD/A + deliberate EdgeId recycling -> zero crash & fresh-STA parity.
+      //     (b) Deleting / port-renaming a clock-defining instance rejects safely before mutating
+      //         OpenSTA, and soft-delete inside a full-eval TrialScope stays UAF-free on rollback.
+      //     (c) Repeated genclk-fanin insert/remove through TrialScope rollback & commit.
+      //     (d) Same-frame local resize (#1) -> genclk structural edit (#2) -> clean rollback.
+      //     (e) Propagated genclk source-path RC-only trial & commit (SDC set_propagated_clock).
+      //     (f) Dual-mode (min_sdc_path) generated clock present only in hold SDC.
+      //     (g) Cascaded generated clocks with inferred master rewired clk_a -> clk_b.
+      //     (h) Connect-only new driver to >64-pin (70-pin) protected load net.
+      //     (i) Nested TrialScope: inner genclk commit does not get clobbered by outer exit.
+      //     (j) Unrelated 100x resize rollbacks + unrelated FF/CK disconnect stay local & drift-free.
+      {
+        const auto gc_lef = work_dir / "genclk.lef";
+        const auto gc_lib = work_dir / "genclk.lib";
+        const auto gc_lib_min = work_dir / "genclk_min.lib";
+        const auto gc_def = work_dir / "genclk.def";
+        const auto gc_sdc = work_dir / "genclk.sdc";
+        const auto gc_sdc_prop = work_dir / "genclk_prop.sdc";
+        const auto gc_sdc_setup_nogen = work_dir / "genclk_setup_nogen.sdc";
+
+        writeText(gc_lef, R"LEF(
+VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.2 ;
+  WIDTH 0.1 ;
+END M1
+SITE CoreSite
+  CLASS CORE ;
+  SIZE 0.2 BY 1.0 ;
+END CoreSite
+MACRO BUFX1
+  CLASS CORE ; SIZE 0.4 BY 1.0 ; SITE CoreSite ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.05 0.1 0.15 0.2 ; END END A
+  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.25 0.1 0.35 0.2 ; END END Y
+END BUFX1
+MACRO BUFX2
+  CLASS CORE ; SIZE 0.6 BY 1.0 ; SITE CoreSite ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.05 0.1 0.15 0.2 ; END END A
+  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.45 0.1 0.55 0.2 ; END END Y
+END BUFX2
+MACRO BUFX1Z
+  CLASS CORE ; SIZE 0.4 BY 1.0 ; SITE CoreSite ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.05 0.1 0.15 0.2 ; END END A
+  PIN Z DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.25 0.1 0.35 0.2 ; END END Z
+END BUFX1Z
+MACRO DFFX1
+  CLASS CORE ; SIZE 0.8 BY 1.0 ; SITE CoreSite ;
+  PIN CK DIRECTION INPUT ; USE CLOCK ; PORT LAYER M1 ; RECT 0.05 0.1 0.15 0.2 ; END END CK
+  PIN D DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.25 0.1 0.35 0.2 ; END END D
+  PIN Q DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.65 0.1 0.75 0.2 ; END END Q
+END DFFX1
+MACRO DFFNX1
+  CLASS CORE ; SIZE 0.8 BY 1.0 ; SITE CoreSite ;
+  PIN CK DIRECTION INPUT ; USE CLOCK ; PORT LAYER M1 ; RECT 0.05 0.1 0.15 0.2 ; END END CK
+  PIN D DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.25 0.1 0.35 0.2 ; END END D
+  PIN Q DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.65 0.1 0.75 0.2 ; END END Q
+END DFFNX1
+MACRO PDBSDU
+  CLASS PAD ; SIZE 2.0 BY 2.0 ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.1 0.1 0.2 0.2 ; END END A
+  PIN PAD DIRECTION INOUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 1.8 0.1 1.9 0.2 ; END END PAD
+END PDBSDU
+END LIBRARY
+)LEF");
+
+        auto makeGcLib = [](const std::string& name, double scale) {
+          auto d = [&](double v) { return std::to_string(v * scale); };
+          return "library(" + name + ") {\n"
+              "  delay_model : table_lookup;\n"
+              "  time_unit : \"1ps\";\n"
+              "  voltage_unit : \"1V\";\n"
+              "  current_unit : \"1mA\";\n"
+              "  capacitive_load_unit (1, pf);\n"
+              "  pulling_resistance_unit : \"1kohm\";\n"
+              "  slew_lower_threshold_pct_rise : 20.0;\n"
+              "  slew_upper_threshold_pct_rise : 80.0;\n"
+              "  slew_lower_threshold_pct_fall : 20.0;\n"
+              "  slew_upper_threshold_pct_fall : 80.0;\n"
+              "  input_threshold_pct_rise : 50.0;\n"
+              "  input_threshold_pct_fall : 50.0;\n"
+              "  output_threshold_pct_rise : 50.0;\n"
+              "  output_threshold_pct_fall : 50.0;\n"
+              "  lu_table_template(t2x2) {\n"
+              "    variable_1 : input_net_transition;\n"
+              "    variable_2 : total_output_net_capacitance;\n"
+              "    index_1 (\"10.0, 100.0\");\n"
+              "    index_2 (\"0.005, 0.050\");\n"
+              "  }\n"
+              "  lu_table_template(c2x2) {\n"
+              "    variable_1 : related_pin_transition;\n"
+              "    variable_2 : constrained_pin_transition;\n"
+              "    index_1 (\"10.0, 100.0\");\n"
+              "    index_2 (\"10.0, 100.0\");\n"
+              "  }\n"
+              "  cell(BUFX1) {\n"
+              "    area : 1.0;\n"
+              "    pin(A) { direction : input; capacitance : 0.004; }\n"
+              "    pin(Y) { direction : output; function : \"A\"; max_capacitance : 0.250;\n"
+              "      timing() { related_pin : \"A\"; timing_sense : positive_unate;\n"
+              "        cell_rise(t2x2) { values(\"" + d(40) + ", " + d(120) + "\", \"" + d(55) + ", " + d(150) + "\"); }\n"
+              "        cell_fall(t2x2) { values(\"" + d(38) + ", " + d(115) + "\", \"" + d(52) + ", " + d(145) + "\"); }\n"
+              "        rise_transition(t2x2) { values(\"" + d(18) + ", " + d(65) + "\", \"" + d(28) + ", " + d(85) + "\"); }\n"
+              "        fall_transition(t2x2) { values(\"" + d(16) + ", " + d(60) + "\", \"" + d(26) + ", " + d(80) + "\"); }\n"
+              "      }\n"
+              "    }\n"
+              "  }\n"
+              "  cell(BUFX2) {\n"
+              "    area : 2.0;\n"
+              "    pin(A) { direction : input; capacitance : 0.008; }\n"
+              "    pin(Y) { direction : output; function : \"A\"; max_capacitance : 0.500;\n"
+              "      timing() { related_pin : \"A\"; timing_sense : positive_unate;\n"
+              "        cell_rise(t2x2) { values(\"" + d(20) + ", " + d(55) + "\", \"" + d(28) + ", " + d(70) + "\"); }\n"
+              "        cell_fall(t2x2) { values(\"" + d(19) + ", " + d(52) + "\", \"" + d(27) + ", " + d(67) + "\"); }\n"
+              "        rise_transition(t2x2) { values(\"" + d(12) + ", " + d(35) + "\", \"" + d(18) + ", " + d(45) + "\"); }\n"
+              "        fall_transition(t2x2) { values(\"" + d(11) + ", " + d(33) + "\", \"" + d(17) + ", " + d(43) + "\"); }\n"
+              "      }\n"
+              "    }\n"
+              "  }\n"
+              "  cell(BUFX1Z) {\n"
+              "    area : 1.0;\n"
+              "    pin(A) { direction : input; capacitance : 0.004; }\n"
+              "    pin(Z) { direction : output; function : \"A\"; max_capacitance : 0.250;\n"
+              "      timing() { related_pin : \"A\"; timing_sense : positive_unate;\n"
+              "        cell_rise(t2x2) { values(\"" + d(40) + ", " + d(120) + "\", \"" + d(55) + ", " + d(150) + "\"); }\n"
+              "        cell_fall(t2x2) { values(\"" + d(38) + ", " + d(115) + "\", \"" + d(52) + ", " + d(145) + "\"); }\n"
+              "        rise_transition(t2x2) { values(\"" + d(18) + ", " + d(65) + "\", \"" + d(28) + ", " + d(85) + "\"); }\n"
+              "        fall_transition(t2x2) { values(\"" + d(16) + ", " + d(60) + "\", \"" + d(26) + ", " + d(80) + "\"); }\n"
+              "      }\n"
+              "    }\n"
+              "  }\n"
+              "  cell(DFFX1) {\n"
+              "    area : 4.0;\n"
+              "    ff(IQ, IQN) { clocked_on : \"CK\"; next_state : \"D\"; }\n"
+              "    pin(CK) { direction : input; clock : true; capacitance : 0.005; }\n"
+              "    pin(D) { direction : input; capacitance : 0.003;\n"
+              "      timing() { related_pin : \"CK\"; timing_type : setup_rising;\n"
+              "        rise_constraint(c2x2) { values(\"15.0, 20.0\", \"20.0, 25.0\"); }\n"
+              "        fall_constraint(c2x2) { values(\"15.0, 20.0\", \"20.0, 25.0\"); }\n"
+              "      }\n"
+              "      timing() { related_pin : \"CK\"; timing_type : hold_rising;\n"
+              "        rise_constraint(c2x2) { values(\"5.0, 5.0\", \"5.0, 5.0\"); }\n"
+              "        fall_constraint(c2x2) { values(\"5.0, 5.0\", \"5.0, 5.0\"); }\n"
+              "      }\n"
+              "    }\n"
+              "    pin(Q) { direction : output; function : \"IQ\"; max_capacitance : 0.300;\n"
+              "      timing() { related_pin : \"CK\"; timing_type : rising_edge;\n"
+              "        cell_rise(t2x2) { values(\"" + d(50) + ", " + d(90) + "\", \"" + d(60) + ", " + d(110) + "\"); }\n"
+              "        cell_fall(t2x2) { values(\"" + d(48) + ", " + d(86) + "\", \"" + d(58) + ", " + d(106) + "\"); }\n"
+              "        rise_transition(t2x2) { values(\"" + d(20) + ", " + d(50) + "\", \"" + d(25) + ", " + d(65) + "\"); }\n"
+              "        fall_transition(t2x2) { values(\"" + d(19) + ", " + d(48) + "\", \"" + d(24) + ", " + d(62) + "\"); }\n"
+              "      }\n"
+              "    }\n"
+              "  }\n"
+              "  cell(DFFNX1) {\n"
+              "    area : 4.0;\n"
+              "    ff(IQ, IQN) { clocked_on : \"!CK\"; next_state : \"D\"; }\n"
+              "    pin(CK) { direction : input; clock : true; capacitance : 0.005; }\n"
+              "    pin(D) { direction : input; capacitance : 0.003;\n"
+              "      timing() { related_pin : \"CK\"; timing_type : setup_falling;\n"
+              "        rise_constraint(c2x2) { values(\"15.0, 20.0\", \"20.0, 25.0\"); }\n"
+              "        fall_constraint(c2x2) { values(\"15.0, 20.0\", \"20.0, 25.0\"); }\n"
+              "      }\n"
+              "      timing() { related_pin : \"CK\"; timing_type : hold_falling;\n"
+              "        rise_constraint(c2x2) { values(\"5.0, 5.0\", \"5.0, 5.0\"); }\n"
+              "        fall_constraint(c2x2) { values(\"5.0, 5.0\", \"5.0, 5.0\"); }\n"
+              "      }\n"
+              "    }\n"
+              "    pin(Q) { direction : output; function : \"IQ\"; max_capacitance : 0.300;\n"
+              "      timing() { related_pin : \"CK\"; timing_type : falling_edge;\n"
+              "        cell_rise(t2x2) { values(\"" + d(50) + ", " + d(90) + "\", \"" + d(60) + ", " + d(110) + "\"); }\n"
+              "        cell_fall(t2x2) { values(\"" + d(48) + ", " + d(86) + "\", \"" + d(58) + ", " + d(106) + "\"); }\n"
+              "        rise_transition(t2x2) { values(\"" + d(20) + ", " + d(50) + "\", \"" + d(25) + ", " + d(65) + "\"); }\n"
+              "        fall_transition(t2x2) { values(\"" + d(19) + ", " + d(48) + "\", \"" + d(24) + ", " + d(62) + "\"); }\n"
+              "      }\n"
+              "    }\n"
+              "  }\n"
+              "  cell(PDBSDU) {\n"
+              "    area : 20.0;\n"
+              "    pad_cell : true;\n"
+              "    pin(A) { direction : input; capacitance : 0.010; }\n"
+              "    pin(PAD) { direction : inout; function : \"A\"; max_capacitance : 1.000;\n"
+              "      timing() { related_pin : \"A\"; timing_sense : positive_unate;\n"
+              "        cell_rise(t2x2) { values(\"" + d(60) + ", " + d(110) + "\", \"" + d(75) + ", " + d(135) + "\"); }\n"
+              "        cell_fall(t2x2) { values(\"" + d(58) + ", " + d(105) + "\", \"" + d(72) + ", " + d(130) + "\"); }\n"
+              "        rise_transition(t2x2) { values(\"" + d(25) + ", " + d(55) + "\", \"" + d(32) + ", " + d(70) + "\"); }\n"
+              "        fall_transition(t2x2) { values(\"" + d(24) + ", " + d(52) + "\", \"" + d(30) + ", " + d(68) + "\"); }\n"
+              "      }\n"
+              "    }\n"
+              "  }\n"
+              "}\n";
+        };
+        writeText(gc_lib, makeGcLib("genclk_lib", 1.0));
+        writeText(gc_lib_min, makeGcLib("genclk_min_lib", 0.6));
+
+        writeText(gc_def, R"DEF(
+VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN genclk_top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 40000 20000 ) ;
+ROW r0 CoreSite 0 0 N DO 160 BY 1 STEP 200 0 ;
+ROW r1 CoreSite 0 2000 N DO 160 BY 1 STEP 200 0 ;
+COMPONENTS 14 ;
+  - u_div_ff DFFNX1 + PLACED ( 2000 0 ) N ;
+  - u_sck_drv BUFX1 + PLACED ( 4000 0 ) N ;
+  - u_spi_sck_pad PDBSDU + FIXED ( 18000 0 ) N ;
+  - u_mosi_ff DFFX1 + PLACED ( 2000 2000 ) N ;
+  - u_mosi_buf BUFX1 + PLACED ( 4000 2000 ) N ;
+  - u_unrel_ff1 DFFX1 + PLACED ( 6000 2000 ) N ;
+  - u_unrel_buf BUFX1 + PLACED ( 8000 2000 ) N ;
+  - u_unrel_ff2 DFFX1 + PLACED ( 10000 2000 ) N ;
+  - u_unrel_ff3 DFFX1 + PLACED ( 12000 2000 ) N ;
+  - u_src_buf BUFX1 + PLACED ( 14000 0 ) N ;
+  - u_g1_buf BUFX1 + PLACED ( 16000 0 ) N ;
+  - u_g2_buf BUFX1 + PLACED ( 16800 0 ) N ;
+  - u_g2_ff DFFX1 + PLACED ( 18000 2000 ) N ;
+  - u_g2_cap DFFX1 + PLACED ( 19000 2000 ) N ;
+END COMPONENTS
+PINS 6 ;
+  - clk + NET clk + DIRECTION INPUT + USE CLOCK + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 0 ) N ;
+  - clk_b + NET clk_b + DIRECTION INPUT + USE CLOCK + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 4000 ) N ;
+  - din + NET din + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 2000 ) N ;
+  - spi_sck + NET spi_sck + DIRECTION OUTPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 20000 0 ) N ;
+  - spi_mosi + NET spi_mosi + DIRECTION OUTPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 20000 2000 ) N ;
+  - dout + NET dout + DIRECTION OUTPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 20000 4000 ) N ;
+END PINS
+NETS 16 ;
+  - clk ( PIN clk ) ( u_div_ff CK ) ( u_mosi_ff CK ) ( u_unrel_ff1 CK ) ( u_unrel_ff2 CK ) ( u_unrel_ff3 CK ) ( u_src_buf A ) + USE CLOCK ;
+  - clk_b ( PIN clk_b ) + USE CLOCK ;
+  - din ( PIN din ) ( u_div_ff D ) ( u_mosi_ff D ) ( u_unrel_ff1 D ) ( u_unrel_ff3 D ) ( u_g2_ff D ) + USE SIGNAL ;
+  - n_div_q ( u_div_ff Q ) ( u_sck_drv A ) + USE SIGNAL ;
+  - n_sck_a ( u_sck_drv Y ) ( u_spi_sck_pad A ) + USE SIGNAL ;
+  - spi_sck ( u_spi_sck_pad PAD ) ( PIN spi_sck ) + USE SIGNAL ;
+  - n_mosi_q ( u_mosi_ff Q ) ( u_mosi_buf A ) + USE SIGNAL ;
+  - spi_mosi ( u_mosi_buf Y ) ( PIN spi_mosi ) + USE SIGNAL ;
+  - n_u1 ( u_unrel_ff1 Q ) ( u_unrel_buf A ) + USE SIGNAL ;
+  - n_u2 ( u_unrel_buf Y ) ( u_unrel_ff2 D ) + USE SIGNAL ;
+  - n_src ( u_src_buf Y ) ( u_g1_buf A ) + USE SIGNAL ;
+  - n_g1 ( u_g1_buf Y ) ( u_g2_buf A ) + USE SIGNAL ;
+  - n_g2 ( u_g2_buf Y ) ( u_g2_ff CK ) ( u_g2_cap CK ) + USE SIGNAL ;
+  - n_g2q ( u_g2_ff Q ) ( u_g2_cap D ) + USE SIGNAL ;
+  - dout ( u_unrel_ff2 Q ) ( PIN dout ) + USE SIGNAL ;
+  - n_u3q ( u_unrel_ff3 Q ) + USE SIGNAL ;
+END NETS
+END DESIGN
+)DEF");
+
+        writeText(gc_sdc, R"SDC(
+create_clock -name SYS -period 400.0 -waveform {0 200.0} [get_ports clk]
+create_clock -name SYS_B -period 700.0 -waveform {0 350.0} [get_ports clk_b]
+create_generated_clock -name SPI_SCK -source [get_ports clk] -edges {2 4 6} [get_pins u_spi_sck_pad/PAD]
+create_generated_clock -name GCLK1 -source [get_pins u_src_buf/Y] -divide_by 2 [get_pins u_g1_buf/Y]
+create_generated_clock -name GCLK2 -source [get_pins u_g1_buf/Y] -divide_by 2 [get_pins u_g2_buf/Y]
+set_input_delay -clock SYS 20.0 [get_ports din]
+set_output_delay 120.0 -max -clock SPI_SCK -reference_pin [get_pins u_spi_sck_pad/PAD] [get_ports spi_mosi]
+set_output_delay -50.0 -min -clock SPI_SCK -reference_pin [get_pins u_spi_sck_pad/PAD] [get_ports spi_mosi]
+set_output_delay 20.0 -clock SYS [get_ports dout]
+)SDC");
+
+        writeText(gc_sdc_prop, R"SDC(
+create_clock -name SYS -period 400.0 -waveform {0 200.0} [get_ports clk]
+create_clock -name SYS_B -period 700.0 -waveform {0 350.0} [get_ports clk_b]
+create_generated_clock -name SPI_SCK -source [get_ports clk] -edges {2 4 6} [get_pins u_spi_sck_pad/PAD]
+set_propagated_clock [get_clocks {SYS SPI_SCK}]
+set_input_delay -clock SYS 20.0 [get_ports din]
+set_output_delay 120.0 -max -clock SPI_SCK -reference_pin [get_pins u_spi_sck_pad/PAD] [get_ports spi_mosi]
+set_output_delay -50.0 -min -clock SPI_SCK -reference_pin [get_pins u_spi_sck_pad/PAD] [get_ports spi_mosi]
+set_output_delay 20.0 -clock SYS [get_ports dout]
+)SDC");
+
+        writeText(gc_sdc_setup_nogen, R"SDC(
+create_clock -name SYS -period 400.0 -waveform {0 200.0} [get_ports clk]
+set_input_delay -clock SYS 20.0 [get_ports din]
+set_output_delay 20.0 -clock SYS [get_ports {dout spi_mosi}]
+)SDC");
+
+        idb::IdbBuilder gc_builder;
+        std::vector<std::string> gc_lefs{gc_lef.string()};
+        gc_builder.buildLef(gc_lefs);
+        gc_builder.buildDef(gc_def.string());
+
+        ieco::EcoSession gc_sess;
+        auto& gdv = gc_sess.design();
+        auto& gtv = gc_sess.timing();
+        check(gdv.attach(gc_builder.get_def_service()->get_design(),
+                         gc_builder.get_def_service()->get_layout()),
+              "genclk test attach design failed");
+        ieco::OpenStaAttachConfig gc_cfg;
+        gc_cfg.max_lib_paths = {gc_lib.string()};
+        gc_cfg.min_lib_paths = {gc_lib_min.string()};
+        gc_cfg.sdc_path = gc_sdc.string();
+        gc_cfg.thread_count = 2;
+        check(gtv.attachFromOpenSta(gc_cfg), "genclk attachFromOpenSta failed");
+        gtv.updateIncremental();
+
+        auto verifyFreshParity = [&](const ieco::OpenStaAttachConfig& cfg,
+                                     const std::vector<std::pair<ieco::NetId, ieco::NetRcTree>>& rcs,
+                                     const char* label) {
+          gtv.updateIncremental();
+          gtv.ensureRequiredsReady();
+          const auto inc_m = gtv.globalMetrics();
+          const auto inc_g = gtv.groupMetrics();
+          const auto ends = gtv.findPathEnds(ieco::CornerMode::kLate, 8);
+          check(!ends.empty(), std::string(label) + ": findPathEnds empty");
+
+          ieco::EventBus fresh_bus;
+          ieco::TimingView fresh_tv(gdv, fresh_bus);
+          check(fresh_tv.attachFromOpenSta(cfg),
+                std::string(label) + ": fresh attachFromOpenSta failed");
+          for (const auto& [nid, tree] : rcs) {
+            if (gdv.isNetAlive(nid)) fresh_tv.setNetRcTree(tree);
+          }
+          fresh_tv.updateIncremental();
+          fresh_tv.ensureRequiredsReady();
+          const auto ref_m = fresh_tv.globalMetrics();
+          const auto ref_g = fresh_tv.groupMetrics();
+          fresh_tv.detach();
+          check(std::abs(inc_m.setup_wns - ref_m.setup_wns) < 1e-12f &&
+                    std::abs(inc_m.setup_tns - ref_m.setup_tns) < 1e-12f &&
+                    std::abs(inc_m.hold_wns - ref_m.hold_wns) < 1e-12f &&
+                    std::abs(inc_m.hold_tns - ref_m.hold_tns) < 1e-12f &&
+                    std::abs(inc_g.io.raw_setup_wns - ref_g.io.raw_setup_wns) < 1e-12f &&
+                    std::abs(inc_g.io.raw_hold_wns - ref_g.io.raw_hold_wns) < 1e-12f,
+                std::string(label) + ": incremental vs fresh OpenSTA mismatch");
+        };
+
+        const ieco::MasterId gm_b1 = gdv.findMaster("BUFX1");
+        const ieco::MasterId gm_b2 = gdv.findMaster("BUFX2");
+        const ieco::MasterId gm_b1z = gdv.findMaster("BUFX1Z");
+        const ieco::InstId g_pad = gdv.findInst("u_spi_sck_pad");
+        const ieco::InstId g_sck_drv = gdv.findInst("u_sck_drv");
+        const ieco::InstId g_src_buf = gdv.findInst("u_src_buf");
+        const ieco::InstId g_g1_buf = gdv.findInst("u_g1_buf");
+        const ieco::InstId g_ubuf = gdv.findInst("u_unrel_buf");
+        const ieco::InstId g_uff2 = gdv.findInst("u_unrel_ff2");
+        const ieco::InstId g_uff3 = gdv.findInst("u_unrel_ff3");
+        const ieco::PinId g_pad_a = gdv.findInstPin(g_pad, "A");
+        const ieco::PinId g_uff2_d = gdv.findInstPin(g_uff2, "D");
+        const ieco::PinId g_uff3_ck = gdv.findInstPin(g_uff3, "CK");
+        const ieco::NetId g_n_sck_a = gdv.findNet("n_sck_a");
+        const ieco::NetId g_n_u1 = gdv.findNet("n_u1");
+        const ieco::PinId g_ubuf_a = gdv.findInstPin(g_ubuf, "A");
+
+        // 12a. Exact minidemo_io SPI_SCK reproducer: buffer PAD/A AND insert unrelated buffers so
+        //      deleted wire EdgeId on PAD/A is recycled onto an unrelated net, then updateTiming +
+        //      findRequireds! Before the Genclks fix this segfaulted in RequiredCmp::requiredsSave.
+        {
+          ieco::EcoTransaction tx(gdv);
+          const auto ins_sck =
+              gdv.insertBuffer(g_n_sck_a, std::span<const ieco::PinId>(&g_pad_a, 1), gm_b2);
+          check(ins_sck.ok(), "12a insertBuffer on SPI_SCK PAD/A failed");
+          // Force EdgeId recycling onto an unrelated net in the exact same incremental batch.
+          const auto ins_unrel =
+              gdv.insertBuffer(g_n_u1, std::span<const ieco::PinId>(&g_ubuf_a, 1), gm_b1);
+          check(ins_unrel.ok(), "12a unrelated insertBuffer failed");
+          tx.commit();
+          verifyFreshParity(gc_cfg, {}, "12a SPI_SCK PAD/A buffer + EdgeId recycling");
+          check(gdv.removeBuffer(ins_unrel.buffer), "12a cleanup unrelated buffer");
+          check(gdv.removeBuffer(ins_sck.buffer), "12a cleanup SPI_SCK buffer");
+          verifyFreshParity(gc_cfg, {}, "12a SPI_SCK buffer removal parity");
+        }
+
+        // 12b. Clock-definition instance lifetime guard (noexcept, UAF-free):
+        //      - TrialScope soft-delete + kFullIncremental + rollback preserves GCLK1/GCLK2 intact;
+        //      - TrialScope soft-delete + kFullIncremental + COMMIT cleanly detaches GCLK1 inside
+        //        ~TrialScope() without std::terminate() or UAF;
+        //      - Permanent port-renaming replacement cleanly detaches GCLK1 without UAF.
+        {
+          // 12b-1: Soft-delete of clock-def inst inside TrialScope + kFullIncremental + rollback
+          {
+            ieco::ScopedCallbackPause pause(gc_sess.eventBus());
+            ieco::EcoTransaction tx(gdv);
+            ieco::TimingView::TrialScope scope(gtv, std::span<const ieco::InstId>(&g_g1_buf, 1));
+            check(gdv.destroyInst(g_g1_buf), "12b-1 trial soft-delete u_g1_buf");
+            (void)scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
+            tx.rollback();
+          }
+          gtv.reconcileReclaimedSlots();
+          verifyFreshParity(gc_cfg, {}, "12b-1 soft-delete trial + rollback UAF-free parity");
+
+          // 12b-2: Soft-delete of clock-def inst inside TrialScope + kFullIncremental + COMMIT
+          //        (must NOT throw out of noexcept ~TrialScope() or UAF in OpenSTA!)
+          {
+            ieco::EcoTransaction outer_restore(gdv);
+            {
+              ieco::ScopedCallbackPause pause(gc_sess.eventBus());
+              ieco::EcoTransaction tx(gdv);
+              ieco::TimingView::TrialScope scope(gtv, std::span<const ieco::InstId>(&g_g1_buf, 1));
+              check(gdv.destroyInst(g_g1_buf), "12b-2 trial soft-delete u_g1_buf for commit");
+              (void)scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
+              tx.commit();
+            }
+            gtv.updateIncremental();
+            const auto ends_after_del = gtv.findPathEnds(ieco::CornerMode::kLate, 8);
+            check(!ends_after_del.empty(), "12b-2 OpenSTA healthy after committed clock-def delete");
+            outer_restore.rollback();
+          }
+          check(gtv.attachFromOpenSta(gc_cfg), "12b-2 re-attach after clock-def commit");
+          gtv.updateIncremental();
+
+          // 12b-3: Speculative port-renaming replacement of clock-def inst inside TrialScope +
+          //        rollback (both direct BUFX1->BUFX1Z AND multi-eval BUFX1->BUFX2->BUFX1Z!)
+          //        must preserve GCLK1/GCLK2 WITHOUT re-attaching!
+          {
+            ieco::ScopedCallbackPause pause(gc_sess.eventBus());
+            ieco::EcoTransaction tx(gdv);
+            ieco::TimingView::TrialScope scope(gtv, std::span<const ieco::InstId>(&g_g1_buf, 1));
+            check(gdv.replaceMaster(g_g1_buf, gm_b1z),
+                  "12b-3 speculative port-rename u_g1_buf -> BUFX1Z");
+            (void)scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
+            tx.rollback();
+          }
+          gtv.reconcileReclaimedSlots();
+          verifyFreshParity(gc_cfg, {},
+                            "12b-3 speculative clock-def port-rename rollback preserves clocks");
+          {
+            ieco::EcoTransaction tx(gdv);
+            ieco::TimingView::TrialScope scope(gtv, std::span<const ieco::InstId>(&g_g1_buf, 1));
+            check(gdv.replaceMaster(g_g1_buf, gm_b2),
+                  "12b-3b eval #1 same-port resize u_g1_buf BUFX1 -> BUFX2");
+            (void)scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
+            check(gdv.replaceMaster(g_g1_buf, gm_b1z),
+                  "12b-3b eval #2 port-rename u_g1_buf BUFX2 -> BUFX1Z");
+            (void)scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
+            tx.rollback();
+          }
+          gtv.reconcileReclaimedSlots();
+          verifyFreshParity(gc_cfg, {},
+                            "12b-3b resize+port-rename rollback preserves clocks & BUFX1");
+
+          // 12b-4: Speculative soft-delete + same-name collision inside TrialScope + rollback
+          //        must preserve GCLK1/GCLK2 WITHOUT re-attaching!
+          {
+            ieco::ScopedCallbackPause pause(gc_sess.eventBus());
+            ieco::EcoTransaction tx(gdv);
+            ieco::TimingView::TrialScope scope(gtv, std::span<const ieco::InstId>(&g_g1_buf, 1));
+            check(gdv.destroyInst(g_g1_buf), "12b-4 destroy u_g1_buf");
+            const ieco::InstId repl = gdv.createInst("u_g1_buf", gm_b2, {16000, 0});
+            check(repl != ieco::kInvalidId, "12b-4 create colliding u_g1_buf");
+            (void)scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
+            tx.rollback();
+          }
+          gtv.reconcileReclaimedSlots();
+          verifyFreshParity(gc_cfg, {},
+                            "12b-4 speculative clock-def collision rollback preserves clocks");
+
+          // 12b-5: Pin-level clock latency (Sdc::clk_latency_pins_ + clock-specific entry) on a
+          //        deleted instance must stay UAF-free across both speculative trial & permanent
+          //        deletion, followed by further pin-latency queries/writes!
+          {
+            const ieco::PinId g_uff2_ck = gdv.findInstPin(g_uff2, "CK");
+            gtv.setClockLatencyOffset(g_uff3_ck, 25e-12f);
+            gtv.updateIncremental();
+            // Speculative trial soft-delete + full eval + rollback
+            {
+              ieco::ScopedCallbackPause pause(gc_sess.eventBus());
+              ieco::EcoTransaction tx(gdv);
+              ieco::TimingView::TrialScope scope(gtv, std::span<const ieco::InstId>(&g_uff3, 1));
+              check(gdv.destroyInst(g_uff3), "12b-5 trial delete pin-latency inst u_unrel_ff3");
+              (void)scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
+              tx.rollback();
+            }
+            gtv.reconcileReclaimedSlots();
+            gtv.updateIncremental();
+            // Permanent deletion of pin-latency inst + subsequent pin-latency mutation on another pin
+            {
+              ieco::EcoTransaction outer_restore(gdv);
+              check(gdv.destroyInst(g_uff3), "12b-5 permanent delete u_unrel_ff3");
+              gtv.updateIncremental();
+              gtv.setClockLatencyOffset(g_uff2_ck, 15e-12f);
+              gtv.updateIncremental();
+              check(!gtv.findPathEnds(ieco::CornerMode::kLate, 8).empty(),
+                    "12b-5 OpenSTA healthy after deleting pin-latency inst");
+              gtv.clearClockLatencyOffsets();
+              outer_restore.rollback();
+            }
+            check(gtv.attachFromOpenSta(gc_cfg), "12b-5 re-attach after permanent pin-latency delete");
+            gtv.updateIncremental();
+          }
+
+          // 12b-6: Permanent port-renaming replacement of clock-def inst (BUFX1/Y -> BUFX1Z/Z)
+          {
+            ieco::EcoTransaction outer_restore(gdv);
+            check(gdv.replaceMaster(g_g1_buf, gm_b1z), "12b-6 port-rename u_g1_buf -> BUFX1Z");
+            gtv.updateIncremental();
+            const auto ends_after_ren = gtv.findPathEnds(ieco::CornerMode::kLate, 8);
+            check(!ends_after_ren.empty(), "12b-6 OpenSTA healthy after clock-def port-rename");
+            outer_restore.rollback();
+          }
+          check(gtv.attachFromOpenSta(gc_cfg), "12b-6 re-attach after clock-def port-rename");
+          gtv.updateIncremental();
+
+          // 12b-7: Nested TrialScope where inner commit #1 deletes clock-def inst (u_g1_buf),
+          //        inner scope #2 opens (triggering beginTrialScope -> runIncrementalUpdateImpl),
+          //        then outer rolls back -> GCLK1/GCLK2 must NOT be permanently deleted!
+          {
+            const ieco::PinId g2_d_pin = gdv.findInstPin(gdv.findInst("u_g2_cap"), "D");
+            const float pre_g2_slk = gtv.pinWorstSlack(g2_d_pin, ieco::CornerMode::kLate);
+            {
+              ieco::EcoTransaction outer_tx(gdv);
+              ieco::TimingView::TrialScope outer_scope(
+                  gtv, std::span<const ieco::InstId>(&g_g1_buf, 1));
+              {
+                ieco::EcoTransaction inner_tx(gdv);
+                ieco::TimingView::TrialScope inner_scope(
+                    gtv, std::span<const ieco::InstId>(&g_g1_buf, 1));
+                check(gdv.destroyInst(g_g1_buf), "12b-7 inner destroy clock-def u_g1_buf");
+                (void)inner_scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
+                inner_tx.commit();
+              }
+              {
+                ieco::EcoTransaction inner_tx2(gdv);
+                ieco::TimingView::TrialScope inner_scope2(
+                    gtv, std::span<const ieco::InstId>(&g_ubuf, 1));
+                check(gdv.replaceMaster(g_ubuf, gm_b2), "12b-7 second inner scope resize");
+                (void)inner_scope2.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
+                inner_tx2.rollback();
+              }
+              outer_tx.rollback();
+            }
+            gtv.updateIncremental();
+            check(std::abs(gtv.pinWorstSlack(g2_d_pin, ieco::CornerMode::kLate) - pre_g2_slk) <
+                      1e-13f,
+                  "12b-7 nested inner commit + 2nd inner scope + outer rollback must preserve GCLK1/GCLK2");
+          }
+          verifyFreshParity(gc_cfg, {}, "12b restored baseline parity");
+        }
+
+        // 12c. Repeated genclk-fanin insert/remove through TrialScope rollback & commit
+        //      (exercising reclaimed slots and EdgeId reuse across iterations).
+        {
+          const auto base_m = gtv.globalMetrics();
+          for (int it = 0; it < 4; ++it) {
+            ieco::ScopedCallbackPause pause(gc_sess.eventBus());
+            ieco::EcoTransaction tx(gdv);
+            ieco::TimingView::TrialScope scope(gtv, std::span<const ieco::InstId>(&g_sck_drv, 1));
+            const auto ins =
+                gdv.insertBuffer(g_n_sck_a, std::span<const ieco::PinId>(&g_pad_a, 1), gm_b2);
+            check(ins.ok(), "12c trial insertBuffer on SPI_SCK fanin failed");
+            gtv.markDirtyNet(g_n_sck_a);
+            gtv.markDirtyNet(ins.output_net);
+            const auto det = scope.evaluateTrialDetailed(ieco::TrialAccuracy::kLocalProjection);
+            check(det.actual_accuracy == ieco::TrialAccuracy::kFullIncremental,
+                  "12c genclk-fanin structural trial must promote to kFullIncremental");
+            if (it < 3) {
+              tx.rollback();
+            } else {
+              tx.commit();
+            }
+          }
+          gtv.reconcileReclaimedSlots();
+          verifyFreshParity(gc_cfg, {}, "12c repeated genclk trial rollbacks + commit parity");
+          // Remove the committed buffer to restore baseline
+          const ieco::NetId cur_pad_net = gdv.pinNet(g_pad_a);
+          const ieco::PinId cur_drv_pin = gdv.netDriverPin(cur_pad_net);
+          check(gdv.removeBuffer(gdv.pinInst(cur_drv_pin)), "12c cleanup committed buffer");
+          gtv.updateIncremental();
+          check(std::abs(gtv.globalMetrics().setup_wns - base_m.setup_wns) < 1e-12f,
+                "12c baseline restored cleanly");
+        }
+
+        // 12d. Same-frame local resize (#1 -> kLocalProjection) followed by genclk-fanin edit
+        //      (#2 -> promotes to kFullIncremental), then rollback with zero drift.
+        {
+          const float pre_arr =
+              gtv.pinArrival(g_uff2_d, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+          {
+            ieco::ScopedCallbackPause pause(gc_sess.eventBus());
+            ieco::EcoTransaction tx(gdv);
+            ieco::TimingView::TrialScope scope(gtv, std::span<const ieco::InstId>(&g_ubuf, 1));
+            check(gdv.replaceMaster(g_ubuf, gm_b2), "12d eval #1 unrelated resize");
+            const auto r1 = scope.evaluateTrialDetailed(ieco::TrialAccuracy::kLocalProjection);
+            check(r1.actual_accuracy == ieco::TrialAccuracy::kLocalProjection,
+                  "12d eval #1 must stay kLocalProjection");
+            const auto ins =
+                gdv.insertBuffer(g_n_sck_a, std::span<const ieco::PinId>(&g_pad_a, 1), gm_b2);
+            check(ins.ok(), "12d eval #2 genclk-fanin insertBuffer");
+            gtv.markDirtyNet(g_n_sck_a);
+            gtv.markDirtyNet(ins.output_net);
+            const auto r2 = scope.evaluateTrialDetailed(ieco::TrialAccuracy::kLocalProjection);
+            check(r2.actual_accuracy == ieco::TrialAccuracy::kFullIncremental,
+                  "12d eval #2 must promote to kFullIncremental");
+            tx.rollback();
+          }
+          gtv.updateIncremental();
+          const float post_arr =
+              gtv.pinArrival(g_uff2_d, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+          check(std::abs(post_arr - pre_arr) < 1e-13f,
+                "12d same-frame local->genclk-full rollback must leave zero drift");
+        }
+
+        // 12e. Propagated generated-clock (SDC-only set_propagated_clock, propagate_all_clocks=false):
+        //      (1) RC-only TrialScope + tx.rollback() restores pre-trial parasitics & slack bit-exact;
+        //      (2) moveInst + RC TrialScope rollback & commit both work cleanly;
+        //      (3) Sibling-load capacitance change on n_sck_a updates SPI_SCK insertion delay!
+        {
+          ieco::OpenStaAttachConfig prop_cfg = gc_cfg;
+          prop_cfg.sdc_path = gc_sdc_prop.string();
+          prop_cfg.propagate_all_clocks = false;
+          check(gtv.attachFromOpenSta(prop_cfg), "12e attach SDC-propagated genclk");
+          gtv.updateIncremental();
+          ieco::PinId mosi_port = ieco::kInvalidId;
+          for (ieco::PinId pid : gdv.netPins(gdv.findNet("spi_mosi"))) {
+            if (gdv.pinIsIoPort(pid)) mosi_port = pid;
+          }
+          check(mosi_port != ieco::kInvalidId, "12e locate spi_mosi output port");
+          const float pre_mosi_slk = gtv.pinWorstSlack(mosi_port, ieco::CornerMode::kLate);
+          const float pre_sck_cap = gtv.netTotalCap(g_n_sck_a, ieco::CornerMode::kLate);
+          const auto pre_g = gtv.groupMetrics();
+
+          ieco::NetRcTree sck_rc;
+          sck_rc.net = g_n_sck_a;
+          sck_rc.node_pins = {gdv.findInstPin(g_sck_drv, "Y"), ieco::kInvalidId, g_pad_a};
+          sck_rc.node_cap_f = {0.0, 40e-15, 40e-15};
+          sck_rc.segments = {{0, 1, 1500.0, 20e-15}, {1, 2, 1500.0, 20e-15}};
+
+          // 12e-1: Pure RC-only TrialScope + tx.rollback() must NOT retain speculative parasitics!
+          {
+            ieco::EcoTransaction tx(gdv);
+            ieco::TimingView::TrialScope scope(gtv, std::span<const ieco::InstId>(&g_sck_drv, 1));
+            gtv.setNetRcTree(sck_rc);
+            const auto det = scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
+            check(det.valid, "12e-1 RC-only propagated genclk trial must be valid");
+            const float trial_mosi_slk = gtv.pinWorstSlack(mosi_port, ieco::CornerMode::kLate);
+            check(std::abs(trial_mosi_slk - pre_mosi_slk) > 50e-12f,
+                  "12e-1 speculative RC must shift spi_mosi setup slack inside trial");
+            tx.rollback();
+          }
+          gtv.updateIncremental();
+          check(std::abs(gtv.pinWorstSlack(mosi_port, ieco::CornerMode::kLate) - pre_mosi_slk) <
+                    1e-13f &&
+                    std::abs(gtv.netTotalCap(g_n_sck_a, ieco::CornerMode::kLate) - pre_sck_cap) <
+                        1e-18f,
+                "12e-1 RC-only TrialScope rollback must restore pre-trial parasitics & slack");
+          verifyFreshParity(prop_cfg, {}, "12e-1 RC-only TrialScope rollback parity");
+
+          // 12e-1b: Evaluated RC trial followed by a SECOND dirty RC edit + rollback must NOT
+          //         retain the second speculative RC!
+          {
+            ieco::NetRcTree sck_rc_2 = sck_rc;
+            sck_rc_2.node_cap_f = {0.0, 90e-15, 90e-15};
+            ieco::EcoTransaction tx(gdv);
+            ieco::TimingView::TrialScope scope(gtv, std::span<const ieco::InstId>(&g_sck_drv, 1));
+            gtv.setNetRcTree(sck_rc);
+            (void)scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
+            gtv.setNetRcTree(sck_rc_2);  // leaves rc_dirty_ == 1 right before rollback
+            tx.rollback();
+          }
+          gtv.updateIncremental();
+          check(std::abs(gtv.pinWorstSlack(mosi_port, ieco::CornerMode::kLate) - pre_mosi_slk) <
+                    1e-13f &&
+                    std::abs(gtv.netTotalCap(g_n_sck_a, ieco::CornerMode::kLate) - pre_sck_cap) <
+                        1e-18f,
+                "12e-1b evaluated RC trial + second dirty RC edit + rollback must restore baseline");
+
+          // 12e-1c: SPEF-only baseline rollback must preserve SPEF parasitics on n_sck_a!
+          {
+            const auto gc_spef = work_dir / "genclk_sck.spef";
+            writeText(gc_spef, R"SPEF(*SPEF "IEEE 1481-1998"
+*DESIGN "genclk_top"
+*DATE "2026"
+*VENDOR "ieco"
+*PROGRAM "test"
+*VERSION "1.0"
+*DESIGN_FLOW "PIN_CAP NONE"
+*DIVIDER /
+*DELIMITER :
+*BUS_DELIMITER [ ]
+*T_UNIT 1.0 PS
+*C_UNIT 1.0 PF
+*R_UNIT 1.0 OHM
+*L_UNIT 1.0 UH
+
+*D_NET n_sck_a 0.120
+*CONN
+*I u_sck_drv:Y O
+*I u_spi_sck_pad:A I
+*CAP
+1 u_sck_drv:Y 0.040
+2 n_sck_a:1 0.040
+3 u_spi_sck_pad:A 0.040
+*RES
+1 u_sck_drv:Y n_sck_a:1 1200.0
+2 n_sck_a:1 u_spi_sck_pad:A 1200.0
+*END
+)SPEF");
+            // Part 1: single-corner (kLate-only) SPEF + dual-corner speculative setNetRcTree rollback
+            // must restore kLate SPEF AND clear kEarly back to pin-only cap (0.010pF).
+            const float pre_pad_arr =
+                gtv.pinArrival(g_pad_a, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+            const float pre_sck_cap_e = gtv.netTotalCap(g_n_sck_a, ieco::CornerMode::kEarly);
+            check(gtv.readSpef(gc_spef.string(), ieco::CornerMode::kLate),
+                  "12e-1c readSpef kLate genclk_sck.spef");
+            gtv.updateIncremental();
+            const float spef_late_only_cap = gtv.netTotalCap(g_n_sck_a, ieco::CornerMode::kLate);
+            const float spef_late_pad_arr =
+                gtv.pinArrival(g_pad_a, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+            check(spef_late_only_cap > 0.10e-12f && (spef_late_pad_arr - pre_pad_arr) > 100e-12f,
+                  "12e-1c kLate-only SPEF must shift late cap & u_spi_sck_pad/A arrival");
+            {
+              ieco::EcoTransaction tx(gdv);
+              ieco::TimingView::TrialScope scope(gtv, std::span<const ieco::InstId>(&g_sck_drv, 1));
+              ieco::NetRcTree light_sck;
+              light_sck.net = g_n_sck_a;
+              light_sck.node_pins = {gdv.findInstPin(g_sck_drv, "Y"), g_pad_a};
+              light_sck.node_cap_f = {0.0, 20e-15};
+              light_sck.segments = {{0, 1, 50.0, 10e-15}};
+              gtv.setNetRcTree(light_sck);
+              (void)scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
+              tx.rollback();
+            }
+            gtv.updateIncremental();
+            check(std::abs(gtv.netTotalCap(g_n_sck_a, ieco::CornerMode::kLate) -
+                           spef_late_only_cap) < 1e-18f &&
+                      std::abs(gtv.netTotalCap(g_n_sck_a, ieco::CornerMode::kEarly) -
+                               pre_sck_cap_e) < 1e-18f &&
+                      std::abs(gtv.pinArrival(g_pad_a, ieco::CornerMode::kLate,
+                                              ieco::RiseFall::kRise) -
+                               spef_late_pad_arr) < 1e-13f,
+                  "12e-1c mixed kLate-SPEF / empty-kEarly rollback must restore both corners");
+
+            // Part 2: dual-corner SPEF (kLate + kEarly) shifts spi_mosi setup slack (capture clock
+            // uses early/min scene) and TrialScope rollback restores BOTH corners & slack bit-exact.
+            check(gtv.readSpef(gc_spef.string(), ieco::CornerMode::kEarly),
+                  "12e-1c readSpef kEarly genclk_sck.spef");
+            gtv.updateIncremental();
+            const float spef_mosi_slk = gtv.pinWorstSlack(mosi_port, ieco::CornerMode::kLate);
+            const float spef_sck_cap = gtv.netTotalCap(g_n_sck_a, ieco::CornerMode::kLate);
+            const float spef_sck_cap_e = gtv.netTotalCap(g_n_sck_a, ieco::CornerMode::kEarly);
+            check(std::abs(spef_mosi_slk - pre_mosi_slk) > 40e-12f && spef_sck_cap > 0.10e-12f &&
+                      spef_sck_cap_e > 0.10e-12f,
+                  "12e-1c dual-corner SPEF must load onto n_sck_a and shift spi_mosi slack");
+            {
+              ieco::EcoTransaction tx(gdv);
+              ieco::TimingView::TrialScope scope(gtv, std::span<const ieco::InstId>(&g_sck_drv, 1));
+              ieco::NetRcTree light_sck;
+              light_sck.net = g_n_sck_a;
+              light_sck.node_pins = {gdv.findInstPin(g_sck_drv, "Y"), g_pad_a};
+              light_sck.node_cap_f = {0.0, 1e-15};
+              light_sck.segments = {{0, 1, 10.0, 1e-15}};
+              gtv.setNetRcTree(light_sck);
+              (void)scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
+              tx.rollback();
+            }
+            gtv.updateIncremental();
+            check(std::abs(gtv.pinWorstSlack(mosi_port, ieco::CornerMode::kLate) - spef_mosi_slk) <
+                      1e-13f &&
+                      std::abs(gtv.netTotalCap(g_n_sck_a, ieco::CornerMode::kLate) - spef_sck_cap) <
+                          1e-18f &&
+                      std::abs(gtv.netTotalCap(g_n_sck_a, ieco::CornerMode::kEarly) -
+                               spef_sck_cap_e) < 1e-18f,
+                  "12e-1c dual-corner SPEF-only baseline rollback must restore parasitics & slack");
+
+            // 12e-1d: Structural trial (insertBuffer + rollback) AND port-renaming trial
+            //         (BUFX1 -> BUFX1Z + rollback) on SPEF-backed net must preserve SPEF PiElmore!
+            {
+              ieco::EcoTransaction tx(gdv);
+              ieco::TimingView::TrialScope scope(gtv, std::span<const ieco::InstId>(&g_sck_drv, 1));
+              const auto ins =
+                  gdv.insertBuffer(g_n_sck_a, std::span<const ieco::PinId>(&g_pad_a, 1), gm_b2);
+              check(ins.ok(), "12e-1d structural insertBuffer on SPEF net");
+              (void)scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
+              tx.rollback();
+            }
+            gtv.updateIncremental();
+            check(std::abs(gtv.pinWorstSlack(mosi_port, ieco::CornerMode::kLate) - spef_mosi_slk) <
+                      1e-13f &&
+                      std::abs(gtv.netTotalCap(g_n_sck_a, ieco::CornerMode::kLate) - spef_sck_cap) <
+                          1e-18f,
+                  "12e-1d structural trial rollback on SPEF net must restore SPEF PiElmore");
+            {
+              ieco::EcoTransaction tx(gdv);
+              ieco::TimingView::TrialScope scope(gtv, std::span<const ieco::InstId>(&g_sck_drv, 1));
+              check(gdv.replaceMaster(g_sck_drv, gm_b1z),
+                    "12e-1d port-rename u_sck_drv -> BUFX1Z on SPEF net");
+              (void)scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
+              tx.rollback();
+            }
+            gtv.updateIncremental();
+            check(std::abs(gtv.pinWorstSlack(mosi_port, ieco::CornerMode::kLate) - spef_mosi_slk) <
+                      1e-13f &&
+                      std::abs(gtv.netTotalCap(g_n_sck_a, ieco::CornerMode::kLate) - spef_sck_cap) <
+                          1e-18f,
+                  "12e-1d port-rename trial rollback on SPEF net must restore SPEF PiElmore");
+
+            // Re-attach clean prop_cfg without SPEF for subsequent sub-checks
+            check(gtv.attachFromOpenSta(prop_cfg), "12e-1c re-attach prop_cfg");
+            gtv.updateIncremental();
+
+            // 12e-1e: Evaluated pure RC-only TrialScope + tx.commit() MUST keep committed RC,
+            //         and nested RC-only inner commit + outer rollback must restore baseline!
+            {
+              ieco::EcoTransaction tx(gdv);
+              ieco::TimingView::TrialScope scope(gtv, std::span<const ieco::InstId>(&g_sck_drv, 1));
+              gtv.setNetRcTree(sck_rc);
+              (void)scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
+              tx.commit();
+            }
+            gtv.updateIncremental();
+            check(std::abs(gtv.pinWorstSlack(mosi_port, ieco::CornerMode::kLate) - pre_mosi_slk) >
+                      50e-12f &&
+                      gtv.netTotalCap(g_n_sck_a, ieco::CornerMode::kLate) > 0.10e-12f,
+                  "12e-1e evaluated pure RC-only TrialScope + tx.commit() must retain RC");
+            verifyFreshParity(prop_cfg, {{g_n_sck_a, sck_rc}},
+                              "12e-1e pure RC-only TrialScope commit parity");
+            gtv.clearNetParasitics(g_n_sck_a);
+            gtv.updateIncremental();
+            {
+              ieco::EcoTransaction outer_tx(gdv);
+              ieco::TimingView::TrialScope outer_scope(
+                  gtv, std::span<const ieco::InstId>(&g_sck_drv, 1));
+              {
+                ieco::EcoTransaction inner_tx(gdv);
+                ieco::TimingView::TrialScope inner_scope(
+                    gtv, std::span<const ieco::InstId>(&g_sck_drv, 1));
+                gtv.setNetRcTree(sck_rc);
+                (void)inner_scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
+                inner_tx.commit();
+              }
+              outer_tx.rollback();
+            }
+            gtv.updateIncremental();
+            check(std::abs(gtv.pinWorstSlack(mosi_port, ieco::CornerMode::kLate) - pre_mosi_slk) <
+                      1e-13f &&
+                      std::abs(gtv.netTotalCap(g_n_sck_a, ieco::CornerMode::kLate) - pre_sck_cap) <
+                          1e-18f,
+                  "12e-1e nested RC-only inner commit + outer rollback must restore baseline");
+          }
+
+          // 12e-2: moveInst + RC TrialScope rollback & commit
+          const ieco::PointDbu orig_sck_loc = gdv.instLocation(g_sck_drv);
+          {
+            ieco::EcoTransaction tx(gdv);
+            ieco::TimingView::TrialScope scope(gtv, std::span<const ieco::InstId>(&g_sck_drv, 1));
+            check(gdv.moveInst(g_sck_drv, {orig_sck_loc.x + 400, orig_sck_loc.y}, ieco::Orient::kN),
+                  "12e-2 moveInst for rollback");
+            gtv.setNetRcTree(sck_rc);
+            const auto det = scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
+            check(det.valid, "12e-2 moveInst + RC rollback trial valid");
+            tx.rollback();
+          }
+          gtv.updateIncremental();
+          check(std::abs(gtv.pinWorstSlack(mosi_port, ieco::CornerMode::kLate) - pre_mosi_slk) <
+                    1e-13f,
+                "12e-2 moveInst + RC rollback must restore pre-trial slack");
+          {
+            ieco::EcoTransaction tx(gdv);
+            ieco::TimingView::TrialScope scope(gtv, std::span<const ieco::InstId>(&g_sck_drv, 1));
+            check(gdv.moveInst(g_sck_drv, {orig_sck_loc.x + 400, orig_sck_loc.y}, ieco::Orient::kN),
+                  "12e-2 moveInst for commit");
+            gtv.setNetRcTree(sck_rc);
+            const auto det = scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
+            check(det.valid, "12e-2 moveInst + RC commit trial valid");
+            tx.commit();
+          }
+          gtv.updateIncremental();
+          const float post_mosi_slk = gtv.pinWorstSlack(mosi_port, ieco::CornerMode::kLate);
+          const auto post_g = gtv.groupMetrics();
+          check(std::abs(post_mosi_slk - pre_mosi_slk) > 50e-12f &&
+                    std::abs(post_g.io.raw_setup_wns - pre_g.io.raw_setup_wns) > 50e-12f,
+                "12e-2 committed RC on propagated SPI_SCK source net must shift spi_mosi slack");
+          verifyFreshParity(prop_cfg, {{g_n_sck_a, sck_rc}},
+                            "12e-2 propagated genclk moveInst + RC commit parity");
+          gtv.clearNetParasitics(g_n_sck_a);
+          check(gdv.moveInst(g_sck_drv, orig_sck_loc, ieco::Orient::kN), "12e-2 restore loc");
+          gtv.updateIncremental();
+
+          // 12e-3: Propagated sibling-load capacitance change on n_sck_a (side load NOT in
+          //        SPI_SCK fanin cone itself) must invalidate SPI_SCK insertion delay!
+          {
+            const ieco::InstId sib = gdv.createInst("u_sck_sib", gm_b1, {6000, 0});
+            check(sib != ieco::kInvalidId, "12e-3 create sibling load on n_sck_a");
+            check(gdv.connectPin(gdv.findInstPin(sib, "A"), g_n_sck_a),
+                  "12e-3 connect sibling load to n_sck_a");
+            gtv.updateIncremental();
+            const float slk_b1 = gtv.pinWorstSlack(mosi_port, ieco::CornerMode::kLate);
+            {
+              ieco::EcoTransaction tx(gdv);
+              ieco::TimingView::TrialScope scope(gtv, std::span<const ieco::InstId>(&sib, 1));
+              check(gdv.replaceMaster(sib, gm_b2), "12e-3 resize sibling BUFX1 -> BUFX2");
+              const auto det = scope.evaluateTrialDetailed(ieco::TrialAccuracy::kLocalProjection);
+              check(det.actual_accuracy == ieco::TrialAccuracy::kFullIncremental,
+                    "12e-3 sibling load cap change on propagated genclk net must promote to full");
+              tx.commit();
+            }
+            gtv.updateIncremental();
+            const float slk_b2 = gtv.pinWorstSlack(mosi_port, ieco::CornerMode::kLate);
+            check(std::abs(slk_b2 - slk_b1) > 3e-12f,
+                  "12e-3 sibling load cap increase on n_sck_a must shift spi_mosi setup slack");
+            verifyFreshParity(prop_cfg, {}, "12e-3 propagated sibling-load cap change parity");
+            check(gdv.destroyInst(sib), "12e-3 cleanup sibling load");
+            gtv.updateIncremental();
+          }
+        }
+
+        // 12f. Dual-mode (min_sdc_path) where generated clock exists ONLY in hold SDC.
+        {
+          ieco::OpenStaAttachConfig dm_cfg = gc_cfg;
+          dm_cfg.sdc_path = gc_sdc_setup_nogen.string();
+          dm_cfg.min_sdc_path = gc_sdc_prop.string();
+          check(gtv.attachFromOpenSta(dm_cfg), "12f attach dual-mode hold-only genclk");
+          gtv.updateIncremental();
+          const auto ins =
+              gdv.insertBuffer(g_n_sck_a, std::span<const ieco::PinId>(&g_pad_a, 1), gm_b2);
+          check(ins.ok(), "12f insertBuffer on hold-only genclk source");
+          verifyFreshParity(dm_cfg, {}, "12f dual-mode hold-only genclk parity");
+          check(gdv.removeBuffer(ins.buffer), "12f cleanup buffer");
+        }
+
+        // Re-attach base genclk SDC for 12g-12j
+        check(gtv.attachFromOpenSta(gc_cfg), "12g re-attach base genclk SDC");
+        gtv.updateIncremental();
+
+        // 12g. Cascaded generated clocks (GCLK1 -> GCLK2) with inferred master:
+        //      (1) Split disconnect -> updateIncremental() (unresolved master!) -> reconnect clk_b
+        //          -> updateIncremental() must recover BOTH GCLK1 (1400ps) & GCLK2 (2800ps);
+        //      (2) Paused-callback equal-cardinality clock-net swap inside TrialScope marking ONLY
+        //          affected clock nets dirty must synchronize & roll back cleanly!
+        {
+          const ieco::PinId src_a = gdv.findInstPin(g_src_buf, "A");
+          const ieco::NetId n_clk = gdv.findNet("clk");
+          const ieco::NetId n_clk_b = gdv.findNet("clk_b");
+          const ieco::PinId g2_d = gdv.findInstPin(gdv.findInst("u_g2_cap"), "D");
+          const float slk_before = gtv.pinWorstSlack(g2_d, ieco::CornerMode::kLate);
+
+          // 12g-1: Split across two separate updateIncremental() calls
+          check(gdv.disconnectPin(src_a), "12g-1 disconnect u_src_buf/A from clk");
+          gtv.updateIncremental();
+          verifyFreshParity(gc_cfg, {}, "12g-1 cascaded GCLK1->GCLK2 unresolved disconnect parity");
+          check(gdv.connectPin(src_a, n_clk_b), "12g-1 reconnect u_src_buf/A to clk_b");
+          gtv.updateIncremental();
+          const float slk_after = gtv.pinWorstSlack(g2_d, ieco::CornerMode::kLate);
+          check(std::abs((slk_after - slk_before) - 1200e-12f) < 5e-12f,
+                "12g-1 split-update rewire GCLK1->GCLK2 clk->clk_b must shift GCLK2 period by +1200ps");
+          verifyFreshParity(gc_cfg, {}, "12g-1 cascaded GCLK1->GCLK2 split-update recovery parity");
+          check(gdv.disconnectPin(src_a), "12g-1 restore disconnect u_src_buf/A");
+          check(gdv.connectPin(src_a, n_clk), "12g-1 restore connect u_src_buf/A to clk");
+          verifyFreshParity(gc_cfg, {}, "12g-1 cascaded GCLK1->GCLK2 restore clk parity");
+
+          // 12g-2: Equal-cardinality clock-net swap inside paused-callback TrialScope
+          //        First place u_unrel_ff3/CK on clk_b, then swap u_src_buf/A <-> u_unrel_ff3/CK
+          //        so BOTH clk and clk_b keep unchanged pin counts, marking ONLY the nets dirty!
+          check(gdv.disconnectPin(g_uff3_ck) && gdv.connectPin(g_uff3_ck, n_clk_b),
+                "12g-2 place u_unrel_ff3/CK on clk_b");
+          gtv.updateIncremental();
+          const float slk_pre_swap = gtv.pinWorstSlack(g2_d, ieco::CornerMode::kLate);
+          {
+            ieco::ScopedCallbackPause pause(gc_sess.eventBus());
+            ieco::EcoTransaction tx(gdv);
+            ieco::TimingView::TrialScope scope(gtv, std::span<const ieco::InstId>(&g_ubuf, 1));
+            check(gdv.disconnectPin(src_a) && gdv.disconnectPin(g_uff3_ck) &&
+                      gdv.connectPin(src_a, n_clk_b) && gdv.connectPin(g_uff3_ck, n_clk),
+                  "12g-2 equal-cardinality clock-net swap");
+            gtv.markDirtyNet(n_clk);
+            gtv.markDirtyNet(n_clk_b);
+            const auto det = scope.evaluateTrialDetailed(ieco::TrialAccuracy::kLocalProjection);
+            check(det.actual_accuracy == ieco::TrialAccuracy::kFullIncremental,
+                  "12g-2 equal-cardinality clock-net swap must promote to full timing");
+            const float slk_trial = gtv.pinWorstSlack(g2_d, ieco::CornerMode::kLate);
+            check(std::abs((slk_trial - slk_pre_swap) - 1200e-12f) < 5e-12f,
+                  "12g-2 paused equal-cardinality clock-net swap must shift GCLK2 period by +1200ps");
+            tx.rollback();
+          }
+          gtv.updateIncremental();
+          check(std::abs(gtv.pinWorstSlack(g2_d, ieco::CornerMode::kLate) - slk_pre_swap) < 1e-13f,
+                "12g-2 equal-cardinality clock-net swap rollback must restore baseline slack");
+          verifyFreshParity(gc_cfg, {}, "12g-2 equal-cardinality clock-net swap rollback parity");
+          check(gdv.disconnectPin(g_uff3_ck) && gdv.connectPin(g_uff3_ck, n_clk),
+                "12g-2 restore u_unrel_ff3/CK to clk");
+          gtv.updateIncremental();
+
+          // 12g-3: Rewire immediately after setPropagatedClock() (before timing refresh) must
+          //        still trigger master reinference and match fresh OpenSTA!
+          {
+            gtv.setPropagatedClock(true);
+            // Deliberately do NOT call updateIncremental() before rewiring!
+            check(gdv.disconnectPin(src_a) && gdv.connectPin(src_a, n_clk_b),
+                  "12g-3 rewire u_src_buf/A immediately after setPropagatedClock");
+            gtv.updateIncremental();
+            ieco::OpenStaAttachConfig prop_all_cfg = gc_cfg;
+            prop_all_cfg.propagate_all_clocks = true;
+            verifyFreshParity(prop_all_cfg, {},
+                              "12g-3 rewire after setPropagatedClock before refresh parity");
+            check(gdv.disconnectPin(src_a) && gdv.connectPin(src_a, n_clk),
+                  "12g-3 restore u_src_buf/A to clk");
+            gtv.setPropagatedClock(false);
+            gtv.updateIncremental();
+          }
+        }
+
+        // 12h. Connect-only new driver to >64-pin (70-pin) protected load net (no 64-pin cutoff).
+        {
+          std::vector<ieco::InstId> dummy_loads;
+          dummy_loads.reserve(70);
+          for (int i = 0; i < 70; ++i) {
+            const ieco::InstId d = gdv.createInst(
+                "u_gc_load_" + std::to_string(i), gm_b1, {2000 + i * 200, 4000});
+            check(d != ieco::kInvalidId, "12h create dummy load");
+            check(gdv.connectPin(gdv.findInstPin(d, "A"), g_n_sck_a),
+                  "12h connect dummy load to n_sck_a");
+            dummy_loads.push_back(d);
+          }
+          gtv.updateIncremental();
+          // Disconnect existing driver first, update so n_sck_a is floating, then connect-only a
+          // new driver to the 71-load protected net and verify fresh-STA parity!
+          const ieco::PinId sck_y = gdv.findInstPin(g_sck_drv, "Y");
+          check(gdv.disconnectPin(sck_y), "12h disconnect n_sck_a driver");
+          gtv.updateIncremental();
+          check(gdv.connectPin(sck_y, g_n_sck_a), "12h connect-only driver to 71-load net");
+          verifyFreshParity(gc_cfg, {}, "12h connect-only driver on 71-load protected net parity");
+          for (ieco::InstId d : dummy_loads) {
+            check(gdv.destroyInst(d), "12h destroy dummy load");
+          }
+          gtv.updateIncremental();
+        }
+
+        // 12i. Nested TrialScope: outer unevaluated scope + inner scope commits genclk edit +
+        //      updateIncremental() + outer exits -> outer must NOT restore stale pre-inner metrics.
+        {
+          const ieco::InstId mosi_buf = gdv.findInst("u_mosi_buf");
+          const auto pre_m = gtv.globalMetrics();
+          ieco::InstId committed_buf = ieco::kInvalidId;
+          {
+            ieco::EcoTransaction outer_tx(gdv);
+            ieco::TimingView::TrialScope outer_scope(
+                gtv, std::span<const ieco::InstId>(&g_ubuf, 1));
+            {
+              ieco::EcoTransaction inner_tx(gdv);
+              ieco::TimingView::TrialScope inner_scope(
+                  gtv, std::span<const ieco::InstId>(&g_sck_drv, 1));
+              check(gdv.replaceMaster(mosi_buf, gm_b2), "12i inner resize u_mosi_buf");
+              const auto ins = gdv.insertBuffer(
+                  g_n_sck_a, std::span<const ieco::PinId>(&g_pad_a, 1), gm_b2);
+              check(ins.ok(), "12i inner insertBuffer on SPI_SCK fanin");
+              committed_buf = ins.buffer;
+              (void)inner_scope.evaluateTrial();
+              inner_tx.commit();
+            }
+            gtv.updateIncremental();
+            outer_tx.commit();
+          }
+          const auto after_nested = gtv.globalMetrics();
+          check(std::abs(after_nested.setup_wns - pre_m.setup_wns) > 1e-12f ||
+                    gtv.groupMetrics().io.raw_setup_wns != pre_m.setup_wns,
+                "12i nested commit metrics preserved");
+          verifyFreshParity(gc_cfg, {}, "12i nested outer exit after inner genclk commit parity");
+          check(gdv.removeBuffer(committed_buf), "12i cleanup buffer");
+          check(gdv.replaceMaster(mosi_buf, gm_b1), "12i restore u_mosi_buf");
+          gtv.updateIncremental();
+        }
+
+        // 12j. Fast-path preservation WITH generated clocks: 100 unrelated resize rollbacks and
+        //      unrelated FF/CK disconnect on primary clk retain kLocalProjection & zero drift.
+        {
+          const float base_arr =
+              gtv.pinArrival(g_uff2_d, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
+          for (int t = 0; t < 100; ++t) {
+            ieco::EcoTransaction tx(gdv);
+            ieco::TimingView::TrialScope scope(gtv, std::span<const ieco::InstId>(&g_ubuf, 1));
+            check(gdv.replaceMaster(g_ubuf, gm_b2), "12j unrelated resize");
+            const auto det = scope.evaluateTrialDetailed(ieco::TrialAccuracy::kLocalProjection);
+            check(det.actual_accuracy == ieco::TrialAccuracy::kLocalProjection,
+                  "12j unrelated resize on genclk design must retain kLocalProjection");
+            tx.rollback();
+          }
+          check(std::abs(gtv.pinArrival(g_uff2_d, ieco::CornerMode::kLate, ieco::RiseFall::kRise) -
+                         base_arr) < 1e-13f,
+                "12j 100 unrelated resize rollbacks must leave zero drift");
+
+          // Disconnect unrelated FF/CK on primary clk under ideal clocks -> no genclk corruption
+          check(gdv.disconnectPin(g_uff3_ck), "12j disconnect unrelated u_unrel_ff3/CK");
+          verifyFreshParity(gc_cfg, {}, "12j unrelated FF/CK disconnect parity");
+          check(gdv.connectPin(g_uff3_ck, gdv.findNet("clk")), "12j reconnect u_unrel_ff3/CK");
+          verifyFreshParity(gc_cfg, {}, "12j unrelated FF/CK reconnect parity");
+        }
+
+        gc_sess.flushAllAndDetach();
+        std::cout << "[GENCLK] All 10 generated-clock P0/P1/P2 regressions PASSED!\n";
+      }
     }
     sess_opensta.flushAllAndDetach();
     sess_ista.flushAllAndDetach();

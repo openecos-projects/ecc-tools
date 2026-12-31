@@ -331,6 +331,8 @@ struct DesignView::Impl {
   uint32_t alive_inst_count = 0;
   uint32_t alive_net_count = 0;
   uint64_t next_tx_id = 1;
+  uint64_t last_ended_tx_id = 0;
+  bool last_ended_tx_committed = false;
   uint64_t unique_counter = 0;
   uint64_t trial_unique_counter = 0;
   uint64_t trial_domain_gen = 0;

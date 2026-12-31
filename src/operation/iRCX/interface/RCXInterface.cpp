@@ -16,6 +16,7 @@
 // ***************************************************************************************
 #include "RCXInterface.hpp"
 
+#include <sstream>
 #include <type_traits>
 #include <unordered_set>
 
@@ -59,6 +60,25 @@ using detail::parseAnyInt;
 using detail::parseAnyString;
 using detail::parseAnyUInt64;
 using detail::stripLeadingDashes;
+
+// ecc copies the generated SPEFs to these destinations after extraction.
+void validateLegacySpefFile(const nlohmann::json& value)
+{
+  if (value.is_string() || value.is_object())
+    return;
+  if (!value.is_array())
+    RCXLOG.error(Loc::current(), "corner spef_file must be a string, array or object");
+  for (const auto& entry : value) {
+    if (entry.is_string())
+      continue;
+    if (!entry.is_object() || entry.size() != 1 || !entry.begin().value().is_string())
+      RCXLOG.error(Loc::current(), "spef_file array entries must be strings or single-entry temperature-to-path objects");
+    std::istringstream key(entry.begin().key());
+    double temperature;
+    if (!(key >> temperature) || !key.eof() || !std::isfinite(temperature))
+      RCXLOG.error(Loc::current(), "spef_file temperature must be numeric and finite");
+  }
+}
 
 }  // namespace
 
@@ -625,9 +645,11 @@ void RCXInterface::wrapConfig(std::map<std::string, std::any>& config_map)
     corner.set_process_file_path(process_path);
 
     for (const auto& [key, value] : corner_json.items()) {
-      if (key != "name" && key != "temperature" && key != "process_file" && key != "captab_file") {
+      if (key == "spef_file") {
+        validateLegacySpefFile(value);
+      } else if (key != "name" && key != "temperature" && key != "process_file" && key != "captab_file") {
         RCXLOG.error(Loc::current(), "Unsupported signoff corner field '", key,
-                     "'. Use name, temperature, process_file and captab_file.");
+                     "'. Use name, temperature, process_file, captab_file and optional spef_file.");
       }
     }
     const auto captab = string_field(corner_json, "captab_file");
