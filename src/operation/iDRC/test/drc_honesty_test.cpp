@@ -761,6 +761,126 @@ END DESIGN
   check(!found_net_b_macro_obs, "E2E runDRC has 0 MacroObsSpacing FP on net_b legal straight pin escape");
 }
 
+void runCallerNamespaceTests(const std::filesystem::path& workdir)
+{
+  // Reproduces iRT / API-mode net_idx namespace mismatch where caller net_idx != idb_net->get_id().
+  const auto ns_dir = workdir / "caller_ns";
+  std::filesystem::create_directories(ns_dir);
+  const auto lef_path = ns_dir / "honesty.lef";
+  const auto def_path = ns_dir / "honesty.def";
+  writeTextFile(lef_path, kHonestyLef);
+  writeTextFile(def_path, kHonestyDef);
+
+  dmInst->readLef({lef_path.string()}, true);
+  dmInst->readDef(def_path.string());
+
+  auto* design = dmInst->get_idb_def_service()->get_design();
+  auto get_net_id = [&](const std::string& name) -> int32_t {
+    auto* net = design->get_net_list()->find_net(name);
+    if (!net) {
+      throw std::runtime_error("Missing net " + name);
+    }
+    return static_cast<int32_t>(net->get_id());
+  };
+  const int32_t idb_net_a = get_net_id("net_a");
+  const int32_t idb_net_c = get_net_id("net_c");
+  // Re-indexed caller net IDs disjoint from iDB net IDs (and deliberately colliding foreign_net == idb_net_a).
+  const int32_t caller_net_a = idb_net_a + 100;
+  const int32_t caller_net_c = idb_net_c + 100;
+  const int32_t caller_foreign_colliding = idb_net_a;  // equals PA's iDB net_id, but owns PB (not PA) in caller namespace!
+  const int32_t caller_pg = 500;
+
+  std::map<std::string, std::any> cfg = {
+      {"-temp_directory_path", (ns_dir / "drc_ns").string()},
+      {"-thread_number", 1},
+  };
+  DRCI.initDRC(cfg, true);
+
+  // Caller supplies macro pins in caller namespace (matching RTInterface::flattenDRCEnvironment, default SourceType).
+  // u_m1 (BLK_ABUT) at (5000, 10000):
+  //   PA:     [7000, 7410] x [10000, 10200] -> owned by caller_net_a
+  //   PB:     [11000, 11410] x [10000, 10200] -> owned by caller_foreign_colliding
+  //   P_SIDE: [14600, 15000] x [13000, 13200] -> owned by caller_net_c
+  const std::vector<ids::Shape> caller_env = {
+      makeMetal(caller_net_a, 7000, 10000, 7410, 10200, 1),
+      makeMetal(caller_foreign_colliding, 11000, 10000, 11410, 10200, 1),
+      makeMetal(caller_net_c, 14600, 13000, 15000, 13200, 1),
+  };
+
+  {
+    // NS-1: Re-indexed legal straight escape from PA -> MUST BE CLEAN (0 FP)
+    const std::vector<ids::Shape> res = {makeMetal(caller_net_a, 7050, 8000, 7150, 10120, 1)};
+    const auto v = DRCI.getViolationList(caller_env, res, {"metal_short"}, {}, nullptr, true);
+    check(countType(v, "macro_obs_spacing") == 0, "DRC-04 caller-ns legal straight escape clean (0 FP)",
+          "got " + std::to_string(countType(v, "macro_obs_spacing")));
+  }
+  {
+    // NS-2: Re-indexed legal orthogonal abutting pin-escape jog from P_SIDE -> MUST BE CLEAN (0 FP)
+    const std::vector<ids::Shape> res = {makeMetal(caller_net_c, 15000, 13040, 16500, 13160, 1)};
+    const auto v = DRCI.getViolationList(caller_env, res, {"metal_short"}, {}, nullptr, true);
+    check(countType(v, "macro_obs_spacing") == 0, "DRC-04 caller-ns legal orthogonal abutting jog clean (0 FP)",
+          "got " + std::to_string(countType(v, "macro_obs_spacing")));
+  }
+  {
+    // NS-3: Re-indexed own-pin wire penetrating macro OBS -> MUST BE CAUGHT
+    const std::vector<ids::Shape> res = {makeMetal(caller_net_a, 7050, 9000, 7150, 12000, 1)};
+    const auto v = DRCI.getViolationList(caller_env, res, {"metal_short"}, {}, nullptr, true);
+    check(hasViolation(v, "macro_obs_spacing", {caller_net_a}), "DRC-04 caller-ns own-pin OBS penetration caught",
+          "got " + std::to_string(countType(v, "macro_obs_spacing")));
+  }
+  {
+    // NS-4: Re-indexed own-pin maximal wire violating OBS elsewhere -> MUST BE CAUGHT
+    const std::vector<ids::Shape> res = {makeMetal(caller_net_a, 7050, 9920, 9500, 10020, 1)};
+    const auto v = DRCI.getViolationList(caller_env, res, {"metal_short"}, {}, nullptr, true);
+    check(hasViolation(v, "macro_obs_spacing", {caller_net_a}), "DRC-04 caller-ns own-pin maximal wire OBS spacing caught",
+          "got " + std::to_string(countType(v, "macro_obs_spacing")));
+  }
+  {
+    // NS-5: Foreign wire whose caller_net_idx collides with PA's iDB net_id touching PA -> MUST BE CAUGHT (0 FN)
+    const std::vector<ids::Shape> res = {makeMetal(caller_foreign_colliding, 7050, 8000, 7150, 10120, 1)};
+    const auto v = DRCI.getViolationList(caller_env, res, {"metal_short"}, {}, nullptr, true);
+    check(hasViolation(v, "macro_obs_spacing", {caller_foreign_colliding}),
+          "DRC-04 caller-ns foreign wire colliding with PA iDB net_id caught (no iDB fallback leak)",
+          "got " + std::to_string(countType(v, "macro_obs_spacing")));
+  }
+  {
+    // NS-6: Cached shared_env_shapes path (2nd call hits env cache so drc_env_shape_list is empty) -> still 0 FP & 0 FN!
+    ids::RVClusterCache cluster_cache;
+    ids::VerificationOptions opts;
+    opts.env_cache_key = 42;
+    opts.cluster_cache = &cluster_cache;
+    opts.max_threads = 1;
+    const std::vector<ids::Shape> legal_res = {makeMetal(caller_net_a, 7050, 8000, 7150, 10120, 1)};
+    const auto v1 = DRCI.getViolationList(caller_env, legal_res, {"metal_short"}, {}, &opts, true);
+    // Second call with empty ids_env_shape_list (simulating shared_env_shapes cache hit)
+    const auto v2 = DRCI.getViolationList({}, legal_res, {"metal_short"}, {}, &opts, true);
+    const std::vector<ids::Shape> bad_res = {makeMetal(caller_foreign_colliding, 7050, 8000, 7150, 10120, 1)};
+    const auto v3 = DRCI.getViolationList({}, bad_res, {"metal_short"}, {}, &opts, true);
+    check(countType(v1, "macro_obs_spacing") == 0 && countType(v2, "macro_obs_spacing") == 0
+              && hasViolation(v3, "macro_obs_spacing", {caller_foreign_colliding}),
+          "DRC-04 caller-ns shared_env_shapes cache path preserves 0 FP and 0 FN",
+          "v1=" + std::to_string(countType(v1, "macro_obs_spacing")) + " v2=" + std::to_string(countType(v2, "macro_obs_spacing"))
+              + " v3=" + std::to_string(countType(v3, "macro_obs_spacing")));
+  }
+  {
+    // NS-7: DRC-01 CutShort under arbitrary re-indexed caller net IDs -> 0 FN & 0 FP
+    std::vector<ids::Shape> cut_env = {
+        makeCut(caller_pg, 1000, 1000, 1100, 1100, 0),
+        makeCut(caller_net_a, 2000, 1000, 2100, 1100, 0),
+    };
+    std::vector<ids::Shape> cut_res = {
+        makeCut(caller_net_a, 1000, 1000, 1100, 1100, 0),  // shorts caller_pg (> caller_net_a)
+        makeCut(caller_net_a, 2040, 1000, 2140, 1100, 0),  // offset same-net overlap (clean)
+    };
+    const auto v = DRCI.getViolationList(cut_env, cut_res, {"cut_short"}, {});
+    check(countType(v, "cut_short") == 1 && hasViolation(v, "cut_short", {caller_net_a, caller_pg}),
+          "DRC-01 caller-ns cut_short catches env short and exempts offset same-net overlap",
+          "got " + std::to_string(countType(v, "cut_short")));
+  }
+
+  DRCI.destroyDRC();
+}
+
 }  // namespace
 
 int main()
@@ -771,6 +891,7 @@ int main()
     runCutShortAndMacroTests(workdir);
     runLayerRemappingTest(workdir);
     runEndToEndRunDRCTest(workdir);
+    runCallerNamespaceTests(workdir);
   } catch (const std::exception& e) {
     std::cerr << "[ERROR] Exception: " << e.what() << "\n";
     ++g_failures;

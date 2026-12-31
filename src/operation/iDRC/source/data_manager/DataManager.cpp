@@ -666,9 +666,15 @@ void DataManager::wrapLayerInfo()
 
 namespace {
 
-using MacroPinRectMap = std::map<std::pair<bool, int32_t>, std::map<int32_t, std::vector<PlanarRect>>>;
+struct MacroPinLayerShapes
+{
+  std::map<int32_t, std::vector<PlanarRect>> net_pin_rect_map;
+  std::vector<PlanarRect> all_pin_rects;
+};
 
-// Collect macro pin rectangles keyed by (is_routing, idb_layer_id) and net_idx.
+using MacroPinRectMap = std::map<std::pair<bool, int32_t>, MacroPinLayerShapes>;
+
+// Collect connected macro pin rectangles keyed by (is_routing, idb_layer_id).
 MacroPinRectMap collectMacroPinRectMap(idb::IdbInstance* idb_instance, idb::IdbDesign* idb_design,
                                        const std::map<idb::IdbSpecialNet*, int32_t>& special_net_idx_map)
 {
@@ -678,26 +684,36 @@ MacroPinRectMap collectMacroPinRectMap(idb::IdbInstance* idb_instance, idb::IdbD
       continue;
     }
     int32_t net_idx = -1;
+    bool has_net = false;
     idb::IdbSpecialNet* special_net = idb_design != nullptr ? idb_design->findSpecialNetForInstancePin(idb_pin) : nullptr;
     if (special_net == nullptr) {
       special_net = idb_pin->get_special_net();
     }
-    if (auto special_it = special_net_idx_map.find(special_net); special_it != special_net_idx_map.end()) {
-      net_idx = special_it->second;
+    if (special_net != nullptr) {
+      has_net = true;
+      if (auto special_it = special_net_idx_map.find(special_net); special_it != special_net_idx_map.end()) {
+        net_idx = special_it->second;
+      }
     } else if (idb::IdbNet* idb_net = idb_pin->get_net(); idb_net != nullptr) {
+      has_net = true;
       net_idx = static_cast<int32_t>(idb_net->get_id());
     }
-    if (net_idx < 0) {
+    if (!has_net) {
       continue;
     }
     auto append_shape = [&](idb::IdbLayerShape& shape) {
       if (shape.get_layer() == nullptr) {
         return;
       }
-      auto& pin_rect_list = pin_rect_map[{shape.get_layer()->is_routing(), shape.get_layer()->get_id()}][net_idx];
+      auto& layer_pins = pin_rect_map[{shape.get_layer()->is_routing(), shape.get_layer()->get_id()}];
+      auto* net_pin_list = net_idx >= 0 ? &layer_pins.net_pin_rect_map[net_idx] : nullptr;
       for (idb::IdbRect* rect : shape.get_rect_list()) {
         if (rect != nullptr) {
-          pin_rect_list.emplace_back(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
+          PlanarRect planar_rect(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
+          layer_pins.all_pin_rects.push_back(planar_rect);
+          if (net_pin_list != nullptr) {
+            net_pin_list->push_back(planar_rect);
+          }
         }
       }
     };
@@ -768,7 +784,8 @@ void DataManager::wrapMacroObsList()
       }
       auto pin_rect_iter = pin_rect_map.find({macro_obs_layer.is_routing, macro_obs_layer.layer_idx});
       if (pin_rect_iter != pin_rect_map.end()) {
-        macro_obs_layer.net_pin_rect_map = pin_rect_iter->second;
+        macro_obs_layer.net_pin_rect_map = pin_rect_iter->second.net_pin_rect_map;
+        macro_obs_layer.pin_rect_list = pin_rect_iter->second.all_pin_rects;
       }
       macro_obs.obs_layer_list.push_back(std::move(macro_obs_layer));
     }
@@ -781,14 +798,30 @@ void DataManager::wrapMacroObsList()
 
 void DataManager::buildMacroObsLayerIndexes()
 {
-  const auto& macro_obs_list = _database.get_macro_obs_list();
+  auto& macro_obs_list = _database.get_macro_obs_list();
   std::map<std::pair<bool, int32_t>, std::vector<MacroObsLayerRTree::value_type>> inputs_by_layer;
+  _macro_obs_pin_indexes.clear();
   for (std::size_t macro_idx = 0; macro_idx < macro_obs_list.size(); ++macro_idx) {
-    const auto& obs_layers = macro_obs_list[macro_idx].obs_layer_list;
+    auto& obs_layers = macro_obs_list[macro_idx].obs_layer_list;
     for (std::size_t obs_layer_idx = 0; obs_layer_idx < obs_layers.size(); ++obs_layer_idx) {
-      const auto& obs_layer = obs_layers[obs_layer_idx];
+      auto& obs_layer = obs_layers[obs_layer_idx];
       const PlanarRect check_rect = DRCUTIL.getEnlargedRect(obs_layer.bounding_box, obs_layer.min_spacing);
-      inputs_by_layer[{obs_layer.is_routing, obs_layer.layer_idx}].emplace_back(getMacroObsIndexBox(check_rect), MacroObsLayerId{macro_idx, obs_layer_idx});
+      const MacroObsLayerId layer_id{macro_idx, obs_layer_idx};
+      inputs_by_layer[{obs_layer.is_routing, obs_layer.layer_idx}].emplace_back(getMacroObsIndexBox(check_rect), layer_id);
+      if (obs_layer.pin_rect_list.empty() && !obs_layer.net_pin_rect_map.empty()) {
+        for (const auto& [net_idx, pin_rects] : obs_layer.net_pin_rect_map) {
+          (void) net_idx;
+          obs_layer.pin_rect_list.insert(obs_layer.pin_rect_list.end(), pin_rects.begin(), pin_rects.end());
+        }
+      }
+      if (!obs_layer.pin_rect_list.empty()) {
+        std::vector<MacroObsPinRTree::value_type> pin_values;
+        pin_values.reserve(obs_layer.pin_rect_list.size());
+        for (std::size_t pin_idx = 0; pin_idx < obs_layer.pin_rect_list.size(); ++pin_idx) {
+          pin_values.emplace_back(getMacroObsIndexBox(obs_layer.pin_rect_list[pin_idx]), pin_idx);
+        }
+        _macro_obs_pin_indexes.try_emplace(layer_id, pin_values);
+      }
     }
   }
   _macro_obs_layer_indexes.clear();

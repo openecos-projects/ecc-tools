@@ -40,6 +40,7 @@ class DataManager
   using MacroObsLayerId = std::pair<std::size_t, std::size_t>;
   using MacroObsIndexBox = bg::model::box<bg::model::d2::point_xy<int64_t>>;
   using MacroObsLayerRTree = bgi::rtree<std::pair<MacroObsIndexBox, MacroObsLayerId>, bgi::quadratic<16>>;
+  using MacroObsPinRTree = bgi::rtree<std::pair<MacroObsIndexBox, std::size_t>, bgi::quadratic<16>>;
 
   struct DefBlockageEntry
   {
@@ -73,6 +74,7 @@ class DataManager
   Database& getDatabase() { return _database; }
   uint64_t getDatabaseRevision() const { return _database_revision; }
   const auto& getMacroObsLayerIndexes() const { return _macro_obs_layer_indexes; }
+  const auto& getMacroObsPinIndexes() const { return _macro_obs_pin_indexes; }
   const auto& getDefBlockageLayerEntries() const { return _def_blockage_layer_entries; }
   const auto& getDefBlockageLayerIndexes() const { return _def_blockage_layer_indexes; }
 
@@ -85,6 +87,7 @@ class DataManager
   Config _config;
   Database _database;
   std::map<std::pair<bool, int32_t>, MacroObsLayerRTree> _macro_obs_layer_indexes;
+  std::map<MacroObsLayerId, MacroObsPinRTree> _macro_obs_pin_indexes;
   std::vector<DefBlockageEntry> _raw_def_blockages;
   std::map<std::pair<bool, int32_t>, std::vector<DefBlockageEntry>> _def_blockage_layer_entries;
   std::map<std::pair<bool, int32_t>, DefBlockageRTree> _def_blockage_layer_indexes;

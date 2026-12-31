@@ -4835,13 +4835,6 @@ std::vector<Violation> DetailedRouter::getCachedSubsetRouteViolationList(DRBox& 
   filter.buildIndex();
   const auto rule_match = [&](const ids::Shape& shape, const PlanarRect& rect) { return filter.matches(rect, shape.is_routing, shape.layer_idx, overlaps); };
 
-  std::vector<ids::Shape> filtered_env;
-  for (const ids::Shape& shape : cache.env_ids_shapes) {
-    if (rule_match(shape, PlanarRect(shape.ll_x, shape.ll_y, shape.ur_x, shape.ur_y))) {
-      filtered_env.push_back(shape);
-    }
-  }
-
   // Macro spacing uses its own regions and runs separately from the rule clusters.
   struct MacroRegion
   {
@@ -4860,6 +4853,20 @@ std::vector<Violation> DetailedRouter::getCachedSubsetRouteViolationList(DRBox& 
       }
     }
   }
+  const auto macro_match = [&](const ids::Shape& shape, const PlanarRect& rect) {
+    return std::ranges::any_of(macro_regions, [&](const MacroRegion& region) {
+      return shape.layer_idx == region.layer && shape.is_routing == region.is_routing && overlaps(rect, region.rect);
+    });
+  };
+
+  std::vector<ids::Shape> filtered_env;
+  for (const ids::Shape& shape : cache.env_ids_shapes) {
+    const PlanarRect rect(shape.ll_x, shape.ll_y, shape.ur_x, shape.ur_y);
+    if (rule_match(shape, rect) || (shape.net_idx >= 0 && macro_match(shape, rect))) {
+      filtered_env.push_back(shape);
+    }
+  }
+
   std::vector<ids::Shape> filtered_result;
   cache.visitResultShapeLists(
       [&](const auto& shapes, const PlanarRect* bounds) {
@@ -4868,9 +4875,7 @@ std::vector<Violation> DetailedRouter::getCachedSubsetRouteViolationList(DRBox& 
         }
         for (const ids::Shape& shape : shapes) {
           const PlanarRect rect(shape.ll_x, shape.ll_y, shape.ur_x, shape.ur_y);
-          if (rule_match(shape, rect) || std::ranges::any_of(macro_regions, [&](const MacroRegion& region) {
-                return shape.layer_idx == region.layer && shape.is_routing == region.is_routing && overlaps(rect, region.rect);
-              })) {
+          if (rule_match(shape, rect) || macro_match(shape, rect)) {
             filtered_result.push_back(shape);
           }
         }

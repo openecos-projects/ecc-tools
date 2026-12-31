@@ -33,6 +33,7 @@ struct MacroObsLayer
   PlanarRect bounding_box;
   std::vector<PlanarRect> obs_rect_list;
   std::map<int32_t, std::vector<PlanarRect>> net_pin_rect_map;
+  std::vector<PlanarRect> pin_rect_list;
 };
 
 // 一次检查以一个 macro 为单位
