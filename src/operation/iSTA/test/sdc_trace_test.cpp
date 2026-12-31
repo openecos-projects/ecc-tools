@@ -125,6 +125,11 @@ void testClockSelection()
   run("create_clock -name root -period 10 [get_ports clk]", true);
   run(command, false);
   require(!clocks.contains("bad"), "unconnected physical master was accepted");
+  run("create_generated_clock -name bad -source [get_ports in] -master_clock root -divide_by 2 [get_ports out]", false);
+  require(!clocks.contains("bad"), "explicit master bypassed source connectivity");
+  run("create_clock -name other_root -period 12 [get_ports in]", true);
+  run("create_generated_clock -name bad -source [get_ports in] -master_clock root -divide_by 2 [get_ports out]", false);
+  require(!clocks.contains("bad"), "explicit master replaced the actual source clock");
   run("create_clock -name virtual_only -period 10", true);
   run("create_generated_clock -name G -source [get_pins cdc/source_reg/CK] -divide_by 2 [get_ports out]", true);
   require(clocks.at("G").get_master_clock_name() == "root", "connected master not found");

@@ -105,9 +105,18 @@ auto NativeConstraintFacts(const std::string& path, const std::vector<std::strin
       pin.set_pin_name(name.substr(separator + 1U));
     }
   }
+  // Match the root fanout in ParsedClockGraph during SDC source resolution.
+  auto& root = database.network().nets()["root"];
+  root.set_net_name("root");
+  root.set_pin_name_list({"clkB", "out", "branch"});
+  for (const auto& name : root.get_pin_name_list()) {
+    auto& pin = database.network().pins().at(name);
+    pin.set_net_name(database.strings(), "root");
+    pin.set_direction(name == "clkB" ? ista::PinDirection::kInput : ista::PinDirection::kOutput);
+  }
   ista::SdcCommand interpreter;
   ista::sdc::registerSdcCommands(interpreter);
-  EXPECT_EQ(interpreter.evalScriptFile(path), TCL_OK);
+  EXPECT_EQ(interpreter.evalScriptFile(path), TCL_OK) << Tcl_GetStringResult(interpreter.getInterp());
   return icts::IstaConstraintReader::snapshot(database);
 }
 
@@ -389,7 +398,12 @@ TEST(FastSTAParsedInputTest, GeneratedClockRequiresItsActualMasterAndSourcePath)
   EXPECT_DOUBLE_EQ(generated->period_ns, 40.0);
   EXPECT_EQ(context.nodes.at(2U).side().clock_name, "G");
 
-  auto wrong_master = ParsedClockGraph(ReplaceInput(correct, "-master_clock B", "-master_clock A"));
+  // The reader rejects unreachable masters. Inject inconsistent snapshots after
+  // parsing to exercise FastSTA's independent graph checks.
+  auto wrong_master = ParsedClockGraph(correct);
+  auto mismatched = std::ranges::find(wrong_master.constraints.clocks, "G", &icts::SdcClockDecl::clock_name);
+  ASSERT_NE(mismatched, wrong_master.constraints.clocks.end());
+  mismatched->master_clock_name = "A";
   const auto master_error = icts::FastStaConstraints::prepare(wrong_master);
   if (!master_error.has_value()) {
     FAIL() << "Expected master_error to have a value.";
@@ -405,7 +419,10 @@ TEST(FastSTAParsedInputTest, GeneratedClockRequiresItsActualMasterAndSourcePath)
   ASSERT_NE(icts::FastStaConstraints::clock(wrong_branch, "G"), nullptr);
   EXPECT_DOUBLE_EQ(icts::FastStaConstraints::clock(wrong_branch, "G")->period_ns, 40.0);
 
-  auto no_clock = ParsedClockGraph(ReplaceInput(correct, "[get_ports clkB]", "[get_pins inst/A]"));
+  auto no_clock = ParsedClockGraph(correct);
+  auto missing = std::ranges::find(no_clock.constraints.clocks, "G", &icts::SdcClockDecl::clock_name);
+  ASSERT_NE(missing, no_clock.constraints.clocks.end());
+  missing->generated_sources = {{.kind = icts::SdcObjectKind::kPin, .name = "inst/A"}};
   const auto missing_error = icts::FastStaConstraints::prepare(no_clock);
   if (!missing_error.has_value()) {
     FAIL() << "Expected missing_error to have a value.";
