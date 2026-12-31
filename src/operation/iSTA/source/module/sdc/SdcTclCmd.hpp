@@ -28,6 +28,10 @@
 #include "SdcTrace.hpp"
 #include "query/SdcObject.hpp"
 
+namespace ista {
+class Database;
+}
+
 namespace ista::sdc {
 
 struct ObjectQueryOptions;
@@ -61,9 +65,13 @@ class SdcTclCmd : public ecc::TclCmd
   double timeValue(const std::string& option);
   double capValue(const std::string& option);
   std::vector<double> timeValues(const std::string& option);
-  void setOptionValue(ecc::TclOption* option, const char* value);
+  std::string setOptionValue(ecc::TclOption* option, const char* value, bool capture);
   void setTclError(std::string error_message) { _error_message = std::move(error_message); }
   void warn(const std::string& message) const;
+  void recordAppliedTo(std::vector<SdcAppliedObject> objects, std::string scope = "OBJECTS", std::vector<std::string> wildcards = {});
+  void addAppliedTo(std::string type, std::string name, std::string role = "target", std::string scope = "OBJECTS");
+  void markAppliedTo(std::string attribution, std::string scope, std::vector<std::string> wildcards = {});
+  std::string appliedPinOrPortType(const Database& database, const std::string& name) const;
   void setResult(std::string result);
   void setResult(std::vector<std::string> result, SdcObjectType type = SdcObjectType::kNone);
   static std::vector<std::string> getObjectCollectionNames(Tcl_Obj* object);
@@ -91,6 +99,12 @@ class SdcTclCmd : public ecc::TclCmd
   std::map<std::string, Tcl_Obj*> _option_object_map;
   std::vector<std::pair<std::string, Tcl_Obj*>> _option_object_value_list;
   std::vector<std::pair<std::string, std::string>> _option_value_list;
+  std::vector<SdcParsedOption> _parsed_options;
+  int _invocation_objc = 0;
+  Tcl_Obj* const* _invocation_objv = nullptr;
+  // Captured once per invocation: evidence hooks are skipped outright when no
+  // trace will read them, so tracing off costs nothing.
+  bool _capturing = false;
   bool _has_result = false;
   bool _has_list_result = false;
 };

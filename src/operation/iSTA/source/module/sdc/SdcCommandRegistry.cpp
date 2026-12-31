@@ -33,40 +33,41 @@ namespace {
 
 void registerShellCommands(SdcCommand& interpreter)
 {
-  registerCommand<TclRemoveFromCollection>(interpreter, "remove_from_collection");
-  registerCommand<TclGetDesigns>(interpreter, "get_designs");
-  registerCommand<TclGetDesigns>(interpreter, "get_design");
-  registerCommand<TclGetFullName>(interpreter, "get_object_name");
-  registerCommand<TclGetGeneratedClocks>(interpreter, "get_generated_clocks");
+  registerSelectorCommand<TclRemoveFromCollection>(interpreter, "remove_from_collection");
+  registerSelectorCommand<TclGetDesigns>(interpreter, "get_designs");
+  registerSelectorCommand<TclGetDesigns>(interpreter, "get_design");
+  registerSelectorCommand<TclGetFullName>(interpreter, "get_object_name");
+  registerSelectorCommand<TclGetGeneratedClocks>(interpreter, "get_generated_clocks");
   registerConstraintCommand<TclRemoveClockLatency>(interpreter, "remove_clock_latency");
   registerConstraintCommand<TclRemoveClockUncertainty>(interpreter, "remove_clock_uncertainty");
   registerConstraintCommand<TclRemoveMaxArea>(interpreter, "remove_max_area");
   registerConstraintCommand<TclRemovePropagatedClock>(interpreter, "remove_propagated_clock");
   registerConstraintCommand<TclResetPath>(interpreter, "reset_path");
   interpreter.createCmd("write_sdc", &writeSdcCommand);
+  interpreter.markConstraintCommand("set_units");
 }
 
 void registerObjectQueryCommands(SdcCommand& interpreter)
 {
-  registerCommand<TclCurrentDesign>(interpreter, "current_design");
-  registerCommand<TclAllInputs>(interpreter, "all_inputs");
-  registerCommand<TclAllOutputs>(interpreter, "all_outputs");
-  registerCommand<TclAllClocks>(interpreter, "all_clocks");
-  registerCommand<TclGetClocks>(interpreter, "get_clock");
-  registerCommand<TclGetClocks>(interpreter, "get_clocks");
-  registerCommand<TclGetLibs>(interpreter, "get_lib");
-  registerCommand<TclGetLibs>(interpreter, "get_libs");
-  registerCommand<TclGetLibCells>(interpreter, "get_lib_cell");
-  registerCommand<TclGetLibCells>(interpreter, "get_lib_cells");
-  registerCommand<TclGetLibPins>(interpreter, "get_lib_pin");
-  registerCommand<TclGetLibPins>(interpreter, "get_lib_pins");
-  registerCommand<TclGetPorts>(interpreter, "get_port");
-  registerCommand<TclGetPorts>(interpreter, "get_ports");
-  registerCommand<TclGetCells>(interpreter, "get_cell");
-  registerCommand<TclGetCells>(interpreter, "get_cells");
-  registerCommand<TclGetNets>(interpreter, "get_net");
-  registerCommand<TclGetNets>(interpreter, "get_nets");
-  registerCommand<TclGetPins>(interpreter, "get_pins");
+  registerSelectorCommand<TclCurrentDesign>(interpreter, "current_design");
+  registerSelectorCommand<TclAllInputs>(interpreter, "all_inputs");
+  registerSelectorCommand<TclAllOutputs>(interpreter, "all_outputs");
+  registerSelectorCommand<TclAllClocks>(interpreter, "all_clocks");
+  registerSelectorCommand<TclGetClocks>(interpreter, "get_clock");
+  registerSelectorCommand<TclGetClocks>(interpreter, "get_clocks");
+  registerSelectorCommand<TclGetLibs>(interpreter, "get_lib");
+  registerSelectorCommand<TclGetLibs>(interpreter, "get_libs");
+  registerSelectorCommand<TclGetLibCells>(interpreter, "get_lib_cell");
+  registerSelectorCommand<TclGetLibCells>(interpreter, "get_lib_cells");
+  registerSelectorCommand<TclGetLibPins>(interpreter, "get_lib_pin");
+  registerSelectorCommand<TclGetLibPins>(interpreter, "get_lib_pins");
+  registerSelectorCommand<TclGetPorts>(interpreter, "get_port");
+  registerSelectorCommand<TclGetPorts>(interpreter, "get_ports");
+  registerSelectorCommand<TclGetCells>(interpreter, "get_cell");
+  registerSelectorCommand<TclGetCells>(interpreter, "get_cells");
+  registerSelectorCommand<TclGetNets>(interpreter, "get_net");
+  registerSelectorCommand<TclGetNets>(interpreter, "get_nets");
+  registerSelectorCommand<TclGetPins>(interpreter, "get_pins");
 }
 
 void registerClockConstraintCommands(SdcCommand& interpreter)

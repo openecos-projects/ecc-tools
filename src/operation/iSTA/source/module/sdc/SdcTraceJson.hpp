@@ -22,6 +22,31 @@ inline nlohmann::json traceToJson(const SdcTrace& trace)
     entry["line"] = record.line;
     entry["command"] = record.command;
     entry["raw"] = record.raw;
+    nlohmann::json options = nlohmann::json::array();
+    for (const SdcParsedOption& option : record.options_parsed)
+      options.push_back({{"name", option.name}, {"value", option.value}, {"is_switch", option.is_switch}});
+    entry["options_parsed"] = std::move(options);
+    entry["selector_exprs"] = record.selector_exprs;
+    nlohmann::json resolutions = nlohmann::json::array();
+    for (const SdcSelectorResolution& resolution : record.selector_resolutions) {
+      nlohmann::json objects = nlohmann::json::array();
+      for (const std::string& object : resolution.resolved_objects)
+        objects.push_back(object);
+      resolutions.push_back({{"selector_expr", resolution.selector_expr},
+                             {"resolved_objects", std::move(objects)},
+                             {"resolved_count", resolution.resolved_count < 0 ? nlohmann::json(nullptr) : nlohmann::json(resolution.resolved_count)},
+                             {"attribution", resolution.attribution}});
+    }
+    entry["selector_resolutions"] = std::move(resolutions);
+    entry["resolved_objects"] = record.resolved_objects;
+    entry["resolution_attribution"] = record.resolution_attribution;
+    nlohmann::json applied_to = nlohmann::json::array();
+    for (const SdcAppliedObject& object : record.applied_to)
+      applied_to.push_back({{"type", object.type}, {"name", object.name}, {"role", object.role}});
+    entry["applied_to"] = std::move(applied_to);
+    entry["applied_to_attribution"] = record.applied_to_attribution;
+    entry["applied_to_scope"] = record.applied_to_scope;
+    entry["applied_to_wildcards"] = record.applied_to_wildcards;
     entry["execution_status"] = record.execution_status;
     entry["reason"] = record.reason;
     entry["uncertainty"] = record.uncertainty;

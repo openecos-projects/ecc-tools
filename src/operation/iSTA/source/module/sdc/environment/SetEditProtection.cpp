@@ -570,14 +570,24 @@ unsigned TclSetDontTouch::exec()
   }
   Database& database = STADM.getDatabase();
   const bool enabled = parseEnableFlag(*this, "set_dont_touch");
-  const auto targets = resolveDontTouchTargets(interpreter(), database, getOptionObjects("objects"));
+  const auto objects = getOptionObjects("objects");
+  bool design_wide = false;
+  for (Tcl_Obj* object : objects) {
+    const std::string name = Tcl_GetString(object);
+    const auto type = SdcObject::getType(object);
+    if (type == SdcObjectType::kDesign)
+      design_wide = true;
+  }
+  const auto targets = resolveDontTouchTargets(interpreter(), database, objects);
   auto& sdc = database.sdc();
+  const std::string scope = design_wide ? "DESIGN_WIDE" : "OBJECTS";
   for (const auto& inst : targets.insts) {
     if (enabled) {
       sdc.dontTouchInsts().insert(inst);
     } else {
       sdc.dontTouchInsts().erase(inst);
     }
+    addAppliedTo("cell", inst, enabled ? "inserted" : "erased", scope);
   }
   for (const auto& net : targets.nets) {
     if (enabled) {
@@ -585,6 +595,7 @@ unsigned TclSetDontTouch::exec()
     } else {
       sdc.dontTouchNets().erase(net);
     }
+    addAppliedTo("net", net, enabled ? "inserted" : "erased", scope);
   }
   return 1;
 }
@@ -611,6 +622,12 @@ unsigned TclSetDontTouchNetwork::exec()
   auto& sdc = database.sdc();
   sdc.dontTouchInsts().insert(targets.insts.begin(), targets.insts.end());
   sdc.dontTouchNets().insert(targets.nets.begin(), targets.nets.end());
+  for (const std::string& inst : targets.insts)
+    addAppliedTo("cell", inst, "inserted", "TRANSITIVE_CLOSURE");
+  for (const std::string& net : targets.nets)
+    addAppliedTo("net", net, "inserted", "TRANSITIVE_CLOSURE");
+  if (targets.insts.empty() && targets.nets.empty())
+    markAppliedTo("PROVEN", "TRANSITIVE_CLOSURE");
   return 1;
 }
 
@@ -636,6 +653,7 @@ unsigned TclSetSizeOnly::exec()
     } else {
       sdc.sizeOnlyInsts().erase(inst);
     }
+    addAppliedTo("cell", inst, enabled ? "inserted" : "erased");
   }
   return 1;
 }

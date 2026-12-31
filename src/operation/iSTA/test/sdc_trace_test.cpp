@@ -42,7 +42,8 @@ void expectRecord(const SdcTrace& trace, std::size_t index, unsigned line, const
   const SdcTraceRecord& record = recordAt(trace, index);
   require(record.line == line, "record " + std::to_string(index) + " line mismatch: got " + std::to_string(record.line) + " want " + std::to_string(line));
   require(record.command == command, "record " + std::to_string(index) + " command mismatch: got '" + record.command + "' want '" + command + "'");
-  require(record.execution_status == status, "record " + std::to_string(index) + " status mismatch: got " + record.execution_status + " want " + status);
+  require(record.execution_status == status,
+          "record " + std::to_string(index) + " status mismatch on '" + record.command + "': got " + record.execution_status + " want " + status);
   require(record.reason == reason, "record " + std::to_string(index) + " reason mismatch: got '" + record.reason + "' want '" + reason + "'");
 }
 
@@ -353,13 +354,15 @@ void testTraceJson()
   require(record.at("reason").get<std::string>() == trace_reason::kEmptyMatch, "trace JSON must carry EMPTY_MATCH");
   require(!record.at("resolved_count").is_null() && record.at("resolved_count").get<long>() == 0, "trace JSON must carry resolved_count 0, not null");
 
-  // A command that never resolved a selector keeps resolved_count null so a
-  // stale count cannot be read as a real one. Hold the document in a local so
-  // the reference below does not dangle on a temporary.
+  // A command that did resolve a selector publishes its real count. Hold the
+  // document in a local so the reference below does not dangle on a temporary.
   const SdcTrace applied = run("set_load 0.4 [get_ports out]", true);
   const nlohmann::json applied_json = traceToJson(applied);
   const auto& applied_record = applied_json.at("records").front();
-  require(applied_record.at("resolved_count").is_null(), "unresolved selectors must serialise as null");
+  require(applied_record.at("resolved_count").get<long>() == 1, "a proven single selector must serialise its count");
+  require(applied_record.at("resolved_objects").get<std::vector<std::string>>() == std::vector<std::string>{"out"},
+          "a proven selector must serialise its object");
+  require(applied_record.at("resolution_attribution") == trace_attribution::kProven, "a proven selector must serialise its attribution");
   require(applied_record.at("reason").get<std::string>().empty(), "an APPLIED record must carry no reason");
 
   const std::string serialized = traceToJson(trace).dump();
@@ -477,7 +480,9 @@ void testExecutionBoundaries()
   }
   const auto multiple = runFile("set_input_delay 0.5 -clock [get_clocks master_clk] [get_ports missing]\n");
   expectRecord(multiple, 0, 1, "set_input_delay", trace_status::kRejected, trace_reason::kEmptyMatch);
-  require(recordAt(multiple, 0).resolved_count == 0, "failed port selection lost after clock query");
+  require(recordAt(multiple, 0).resolved_count == 0, "a rejected empty match must record the captured zero");
+  const auto& rows = recordAt(multiple, 0).selector_resolutions;
+  require(rows.size() == 2 && rows[1].resolved_count == 0, "the failed port selection must stay visible on its own row");
   const auto spoof = runFile("error {invalid command name fake}\n");
   expectRecord(spoof, 0, 1, "error", trace_status::kRejected, trace_reason::kExecutionError);
   const auto option = runFile("create_clock -period\n");

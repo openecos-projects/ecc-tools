@@ -151,6 +151,42 @@ TimingException TclPathException::parsePathSelector(Database& database, bool req
   return exception;
 }
 
+void TclPathException::recordAppliedException(const TimingException& exception)
+{
+  const auto type_name = [](ExceptionObjectType type) {
+    switch (type) {
+      case ExceptionObjectType::kPort:
+        return "port";
+      case ExceptionObjectType::kPin:
+        return "pin";
+      case ExceptionObjectType::kCell:
+        return "cell";
+      case ExceptionObjectType::kNet:
+        return "net";
+      case ExceptionObjectType::kClock:
+        return "clock";
+    }
+    return "object";
+  };
+  std::vector<SdcAppliedObject> objects;
+  const auto append = [&](const ExceptionObjects& source, const std::string& role) {
+    for (const ExceptionObject& object : source)
+      objects.push_back({type_name(object.type), object.name, role});
+  };
+  append(exception.get_from_objects(), "from");
+  append(exception.get_to_objects(), "to");
+  for (const TimingExceptionThrough& through : exception.get_through_list())
+    append(through.get_objects(), "through");
+  std::vector<std::string> wildcards;
+  const bool has_from = getOptionOrArg("-from")->is_set_val() || getOptionOrArg("-rise_from")->is_set_val() || getOptionOrArg("-fall_from")->is_set_val();
+  const bool has_to = getOptionOrArg("-to")->is_set_val() || getOptionOrArg("-rise_to")->is_set_val() || getOptionOrArg("-fall_to")->is_set_val();
+  if (!has_from)
+    wildcards.push_back("from");
+  if (!has_to)
+    wildcards.push_back("to");
+  recordAppliedTo(objects, "PATH_PREDICATE", wildcards);
+}
+
 void TclPathException::applyAnalysisQualifiers(TimingException& exception)
 {
   const bool setup = getOptionOrArg("-setup")->is_set_val();

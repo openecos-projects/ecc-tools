@@ -72,6 +72,7 @@ unsigned TclSetInputTransition::exec()
       if (!rise || fall) {
         port_constraint.set_input_transition(analysis_type, TransType::kFall, transition_value);
       }
+      addAppliedTo("port", port_name, "target");
     }
   }
   return 1;

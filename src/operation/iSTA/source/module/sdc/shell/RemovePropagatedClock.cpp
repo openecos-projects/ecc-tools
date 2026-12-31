@@ -41,13 +41,19 @@ unsigned TclRemovePropagatedClock::exec()
   Database& database = STADM.getDatabase();
   const auto targets = resolveClockTargets(interpreter(), database, getOptionObjects("objects"));
   for (const auto& [kind, name] : targets) {
-    if (kind == QueryObjectType::kClock)
+    if (kind == QueryObjectType::kClock) {
       database.sdc().get_clock_map().at(name).set_is_propagated(false);
-    else {
-      database.sdc().editClockPinConstraints(name, [](const std::string&, ClockPinConstraint& value) {
-        if (value.propagated == true)
+      addAppliedTo("clock", name, "cleared");
+    } else {
+      bool cleared = false;
+      database.sdc().editClockPinConstraints(name, [&](const std::string&, ClockPinConstraint& value) {
+        if (value.propagated == true) {
           value.propagated.reset();
+          cleared = true;
+        }
       });
+      if (cleared)
+        addAppliedTo(kind == QueryObjectType::kPin ? "pin" : "port", name, "cleared");
     }
   }
   return 1;

@@ -67,8 +67,8 @@ jobs:
         env:
           SCCACHE_GHA_ENABLED: "true"
         run: |
-          cmake --build build --target test_ista_sdc_trace --parallel 2
-          ctest --test-dir build -R '^ista_sdc_trace$' --output-on-failure --no-tests=error
+          cmake --build build --target test_ista_sdc_trace test_ista_sdc_selector_trace test_ista_sdc_applied_to --parallel 2
+          ctest --test-dir build -R '^ista_sdc_(trace|selector_trace|applied_to)$' --output-on-failure --no-tests=error
 
       - name: Run per-supply power and EMIR regressions
         env:

@@ -75,9 +75,11 @@ unsigned TclSetMaxFanout::exec()
   Sdc& constraint = database.sdc();
   if (design) {
     constraint.get_max_fanout() = fanout;
+    addAppliedTo("design", database.network().name(), "target", "DESIGN_WIDE");
   }
   for (const std::string& port : ports) {
     constraint.get_port_max_fanout_map()[port] = fanout;
+    addAppliedTo("port", port, "target");
   }
   return 1;
 }

@@ -160,6 +160,41 @@ void SdcCommand::registerCommands(std::initializer_list<Command> commands)
   }
 }
 
+void SdcCommand::markSelectorCommand(const char* name)
+{
+  const std::string normalized = std::string(name).starts_with("::") ? std::string(name).substr(2) : std::string(name);
+  std::string qualified = "::" + normalized;
+  if (Tcl_Command token = Tcl_FindCommand(_interp, qualified.c_str(), nullptr, TCL_GLOBAL_ONLY); token != nullptr)
+    _selector_tokens.emplace(normalized, token);
+}
+
+bool SdcCommand::isSelectorCommand(std::string_view name) const
+{
+  if (name.starts_with("::"))
+    name.remove_prefix(2);
+  return _selector_tokens.contains(std::string(name));
+}
+
+void SdcCommand::markConstraintCommand(const char* name)
+{
+  _constraint_commands.emplace(name);
+}
+
+bool SdcCommand::isConstraintCommand(std::string_view name) const
+{
+  if (name.starts_with("::"))
+    name.remove_prefix(2);
+  return _constraint_commands.contains(std::string(name));
+}
+
+bool SdcCommand::isSelectorInvocation(std::string_view name, Tcl_Command token) const
+{
+  if (name.starts_with("::"))
+    name.remove_prefix(2);
+  const auto found = _selector_tokens.find(std::string(name));
+  return found != _selector_tokens.end() && found->second == token;
+}
+
 void SdcCommand::setIgnoreUnknownCommands(bool ignore)
 {
   _ignore_unknown_commands = ignore;

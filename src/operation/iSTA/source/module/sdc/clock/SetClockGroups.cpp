@@ -96,6 +96,9 @@ unsigned TclSetClockGroups::exec()
     relation.set_comment(getOptionOrArg("-comment")->getStringVal());
   }
   STADM.getDatabase().sdc().setClockGroups(std::move(relation));
+  for (const std::set<std::string>& group : groups)
+    for (const std::string& clock : group)
+      addAppliedTo("clock", clock, "group_member", "CLOCK_RELATION");
   return 1;
 }
 

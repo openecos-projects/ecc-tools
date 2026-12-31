@@ -223,12 +223,14 @@ unsigned TclSetLoad::exec()
       for (const std::string& port_name : targets.ports) {
         TimingPortConstraint& port_constraint = getOrCreatePortConstraint(database, port_name);
         port_constraint.set_load(analysis_type, trans_type, load_value, wire_load);
+        addAppliedTo("port", port_name, "target");
       }
     }
     for (TransType trans_type : allTransTypes()) {
       for (const std::string& net_name : targets.nets) {
         const double effective_load = subtract_pin_load ? subtractNetLoadPinCapacitance(database, net_name, load_value, analysis_type, trans_type) : load_value;
         database.sdc().get_net_load_map()[net_name].set(analysis_type, trans_type, effective_load);
+        addAppliedTo("net", net_name, "target");
       }
     }
   }

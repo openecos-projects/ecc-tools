@@ -138,7 +138,8 @@ unsigned TclCreateClock::exec()
 
   TimingClock timing_clock;
   timing_clock.set_source_objects(unique_source_list);
-  timing_clock.set_source_kinds(findClockSourceKinds(interpreter(), database, getOptionObjects("objects"), unique_source_list));
+  const auto source_kinds = findClockSourceKinds(interpreter(), database, getOptionObjects("objects"), unique_source_list);
+  timing_clock.set_source_kinds(source_kinds);
   timing_clock.set_clock_name(clock_name);
   timing_clock.set_period(period);
   timing_clock.set_rise_edge(rise_edge);
@@ -149,6 +150,11 @@ unsigned TclCreateClock::exec()
   }
   timing_clock.set_is_propagated(false);
   database.sdc().defineClock(database.network(), std::move(timing_clock), unique_source_list, getOptionOrArg("-add")->is_set_val());
+  addAppliedTo("clock", clock_name, "created_clock", "CLOCK_DEFINITION");
+  for (std::size_t index = 0; index < unique_source_list.size(); ++index) {
+    const char* type = source_kinds[index] == ClockSourceKind::kPort ? "port" : source_kinds[index] == ClockSourceKind::kPin ? "pin" : "net";
+    addAppliedTo(type, unique_source_list[index], "clock_source", "CLOCK_DEFINITION");
+  }
   return 1;
 }
 

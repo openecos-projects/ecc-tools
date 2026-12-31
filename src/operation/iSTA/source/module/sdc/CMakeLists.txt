@@ -2,6 +2,7 @@ add_library(ista_sdc_frontend
     SdcReader.cpp
     SdcCommand.cpp
     SdcExecutionTrace.cpp
+    SdcTraceContext.cpp
     SdcCommandRegistry.cpp
     compat/CompatibilityCommands.cpp
     compat/GetName.cpp

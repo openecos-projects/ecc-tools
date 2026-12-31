@@ -48,8 +48,10 @@ unsigned TclSetMulticyclePath::exec()
 
   Database& database = STADM.getDatabase();
   TimingException exception = parsePathSelector(database, false);
-  if (hasEmptySelector())
+  if (hasEmptySelector()) {
+    markAppliedTo("PROVEN", "NONE");
     return ignoreCommand(SdcIgnoreReason::kEmptyMatch);
+  }
   exception.set_type(TimingExceptionType::kMulticycle);
   const bool setup = getOptionOrArg("-setup")->is_set_val();
   const bool hold = getOptionOrArg("-hold")->is_set_val();
@@ -66,7 +68,8 @@ unsigned TclSetMulticyclePath::exec()
     applyAnalysisQualifiers(reset_filter);
     database.sdc().resetPathExceptions(reset_filter);
   }
-  database.sdc().get_path_exception_list().push_back(std::move(exception));
+  database.sdc().get_path_exception_list().push_back(exception);
+  recordAppliedException(exception);
   return 1;
 }
 

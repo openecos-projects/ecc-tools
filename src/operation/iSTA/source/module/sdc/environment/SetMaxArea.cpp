@@ -25,6 +25,7 @@ unsigned TclSetMaxArea::exec()
   }
   // Canonicalize -0.0 to +0.0 so write_sdc round-trips stably.
   STADM.getDatabase().sdc().get_max_area() = (area == 0.0) ? 0.0 : area;
+  addAppliedTo("design", STADM.getDatabase().network().name(), "target", "DESIGN_WIDE");
   return 1;
 }
 

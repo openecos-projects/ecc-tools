@@ -30,10 +30,13 @@ unsigned TclResetPath::exec()
 {
   Database& database = STADM.getDatabase();
   TimingException filter = parsePathSelector(database, true);
-  if (hasEmptySelector())
+  if (hasEmptySelector()) {
+    markAppliedTo("PROVEN", "NONE");
     return ignoreCommand(SdcIgnoreReason::kEmptyMatch);
+  }
   applyAnalysisQualifiers(filter);
   database.sdc().resetPathExceptions(filter);
+  markAppliedTo("UNATTRIBUTED", "UNBOUNDED_MUTATION");
   return 1;
 }
 

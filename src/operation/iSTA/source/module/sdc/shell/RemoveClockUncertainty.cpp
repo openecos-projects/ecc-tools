@@ -106,6 +106,10 @@ unsigned TclRemoveClockUncertainty::exec()
     filter.set_setup(remove_setup);
     filter.set_hold(remove_hold);
     database.sdc().removeClockUncertainty(filter);
+    for (const std::string& clock : from_clocks)
+      addAppliedTo("clock", clock, "from", "CLOCK_RELATION");
+    for (const std::string& clock : to_clocks)
+      addAppliedTo("clock", clock, "to", "CLOCK_RELATION");
     return 1;
   }
 
@@ -122,6 +126,7 @@ unsigned TclRemoveClockUncertainty::exec()
         clock.set_setup_uncertainty(0.0);
       if (remove_hold)
         clock.set_hold_uncertainty(0.0);
+      addAppliedTo("clock", name, "cleared");
     } else {
       database.sdc().editClockPinConstraints(name, [&](const std::string&, ClockPinConstraint& value) {
         if (remove_setup)
@@ -129,6 +134,7 @@ unsigned TclRemoveClockUncertainty::exec()
         if (remove_hold)
           value.hold_uncertainty.reset();
       });
+      addAppliedTo(kind == QueryObjectType::kPin ? "pin" : "port", name, "cleared");
     }
   }
   return 1;

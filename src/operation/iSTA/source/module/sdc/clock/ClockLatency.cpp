@@ -103,6 +103,7 @@ unsigned TclSetClockLatency::exec()
             clock.set_network_latency(analysis, edge, latency);
             clock.set_is_propagated(false);
           }
+          addAppliedTo("clock", name, "target");
         } else {
           for (const auto& selector : selectors) {
             auto& value = database.sdc().clockPinConstraints()[name][selector];
@@ -115,6 +116,7 @@ unsigned TclSetClockLatency::exec()
               value.network_latency[analysis][edge] = latency;
               value.propagated = false;
             }
+            addAppliedTo(kind == QueryObjectType::kPin ? "pin" : "port", name, "target");
           }
         }
       }
