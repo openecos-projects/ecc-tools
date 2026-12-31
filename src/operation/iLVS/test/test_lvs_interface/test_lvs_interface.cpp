@@ -2144,6 +2144,394 @@ int main()
     ilvs::DataManager::destroyInst();
   }
 
+  // Symmetric PG classification across Netlist and DEF views when core
+  // SPECIALNETS coexist with regular analog/secondary supply nets (including
+  // untyped top-level IO ports and passive CLASS PAD / CLASS COVER feedthrough
+  // pins), while genuine IO mismatches and mixed digital-pad+PG nets still fail.
+  {
+    idb::IdbLayout pg_sym_layout;
+    pg_sym_layout.initDie(0, 0, 2000, 2000);
+    auto* m1 = pg_sym_layout.get_layers()->set_layer("MET1", "ROUTING");
+    auto* m5 = pg_sym_layout.get_layers()->set_layer("MET5", "ROUTING");
+    m1->set_id(0);
+    m1->set_order(1);
+    m5->set_id(4);
+    m5->set_order(5);
+
+    auto* macro_master = pg_sym_layout.get_cell_master_list()->set_cell_master("MACRO_ANA");
+    macro_master->set_type(idb::CellMasterType::kBlock);
+    macro_master->set_width(200);
+    macro_master->set_height(200);
+    auto add_master_term = [&](idb::IdbCellMaster* master, const std::string& name, idb::IdbConnectDirection dir, idb::IdbConnectType type,
+                               idb::IdbLayer* layer, int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+      auto* term = master->add_term(name);
+      term->set_direction(dir);
+      term->set_type(type);
+      auto* shape = term->add_port(nullptr)->add_layer_shape();
+      shape->set_layer(layer);
+      shape->add_rect(x0, y0, x1, y1);
+      return term;
+    };
+    add_master_term(macro_master, "AVDD", idb::IdbConnectDirection::kInOut, idb::IdbConnectType::kPower, m5, 10, 10, 40, 40);
+    add_master_term(macro_master, "AVSS", idb::IdbConnectDirection::kInOut, idb::IdbConnectType::kGround, m5, 60, 10, 90, 40);
+    add_master_term(macro_master, "REF", idb::IdbConnectDirection::kInput, idb::IdbConnectType::kSignal, m1, 10, 60, 30, 80);
+
+    auto* passive_pad_master = pg_sym_layout.get_cell_master_list()->set_cell_master("PAD_ANA_FEED");
+    passive_pad_master->set_type(idb::CellMasterType::kPad);
+    passive_pad_master->set_width(100);
+    passive_pad_master->set_height(200);
+    add_master_term(passive_pad_master, "PAD", idb::IdbConnectDirection::kInOut, idb::IdbConnectType::kSignal, m5, 10, 10, 90, 90);
+
+    auto* dig_pad_master = pg_sym_layout.get_cell_master_list()->set_cell_master("PAD_DIG_IO");
+    dig_pad_master->set_type(idb::CellMasterType::kPad);
+    dig_pad_master->set_width(100);
+    dig_pad_master->set_height(200);
+    add_master_term(dig_pad_master, "PAD", idb::IdbConnectDirection::kInOut, idb::IdbConnectType::kSignal, m5, 10, 10, 90, 90);
+    add_master_term(dig_pad_master, "DIN", idb::IdbConnectDirection::kInput, idb::IdbConnectType::kSignal, m1, 20, 150, 40, 170);
+
+    auto build_analog_pg_design = [&](idb::IdbDesign& d, bool add_core_special_nets, bool add_extra_signal_io, bool add_mixed_dig_pg) {
+      d.set_design_name("sym_pg_top");
+      auto* io_sig = d.createOrFindIoPin("SIG_REF");
+      io_sig->set_term()->set_name("SIG_REF");
+      io_sig->get_term()->set_direction(idb::IdbConnectDirection::kInput);
+      io_sig->get_term()->set_type(idb::IdbConnectType::kSignal);
+
+      auto* io_avdd = d.createOrFindIoPin("ANA_VDD");
+      io_avdd->set_term()->set_name("ANA_VDD");
+      io_avdd->get_term()->set_direction(idb::IdbConnectDirection::kInOut);
+      io_avdd->get_term()->set_type(idb::IdbConnectType::kSignal);
+
+      auto* io_avss = d.createOrFindIoPin("ANA_VSS");
+      io_avss->set_term()->set_name("ANA_VSS");
+      io_avss->get_term()->set_direction(idb::IdbConnectDirection::kInOut);
+      io_avss->get_term()->set_type(idb::IdbConnectType::kNone);
+
+      auto* u_macro = d.createInstance("u_macro", "MACRO_ANA");
+      u_macro->set_status_fixed();
+      u_macro->set_orient(idb::IdbOrient::kN_R0, false);
+      u_macro->set_coodinate(500, 500);
+      auto* u_pad_avdd = d.createInstance("u_pad_avdd", "PAD_ANA_FEED");
+      u_pad_avdd->set_status_fixed();
+      u_pad_avdd->set_orient(idb::IdbOrient::kN_R0, false);
+      u_pad_avdd->set_coodinate(0, 0);
+
+      auto* net_sig = d.createOrFindNet("SIG_REF", idb::IdbConnectType::kSignal);
+      assert(d.connectPinToNet(io_sig, net_sig));
+      assert(d.connectPinToNet(u_macro->get_pin_by_term("REF"), net_sig));
+
+      auto* net_avdd = d.createOrFindNet("ANA_VDD", idb::IdbConnectType::kSignal);
+      assert(d.connectPinToNet(io_avdd, net_avdd));
+      assert(d.connectPinToNet(u_pad_avdd->get_pin_by_term("PAD"), net_avdd));
+      assert(d.connectPinToNet(u_macro->get_pin_by_term("AVDD"), net_avdd));
+
+      auto* net_avss = d.createOrFindNet("ANA_VSS", idb::IdbConnectType::kNone);
+      assert(d.connectPinToNet(io_avss, net_avss));
+      assert(d.connectPinToNet(u_macro->get_pin_by_term("AVSS"), net_avss));
+
+      if (add_core_special_nets) {
+        d.createOrFindSpecialNet("VDD", idb::IdbConnectType::kPower);
+        d.createOrFindSpecialNet("VSS", idb::IdbConnectType::kGround);
+      }
+      if (add_extra_signal_io) {
+        auto* io_extra = d.createOrFindIoPin("EXTRA_SIG");
+        io_extra->set_term()->set_name("EXTRA_SIG");
+        io_extra->get_term()->set_direction(idb::IdbConnectDirection::kInput);
+        io_extra->get_term()->set_type(idb::IdbConnectType::kSignal);
+      }
+      if (add_mixed_dig_pg) {
+        auto* u_dig = d.createInstance("u_dig", "PAD_DIG_IO");
+        u_dig->set_status_fixed();
+        u_dig->set_coodinate(200, 0);
+        auto* net_bad = d.createOrFindNet("BAD_DIG_PG", idb::IdbConnectType::kSignal);
+        assert(d.connectPinToNet(u_dig->get_pin_by_term("DIN"), net_bad));
+        assert(d.connectPinToNet(u_macro->get_pin_by_term("AVDD"), net_bad));
+      }
+    };
+
+    // Both DEF-with-SPECIALNETS and DEF-without-SPECIALNETS must match Netlist symmetrically.
+    for (const bool def_has_special : {true, false}) {
+      idb::IdbDesign netlist_d(&pg_sym_layout);
+      idb::IdbDesign def_d(&pg_sym_layout);
+      build_analog_pg_design(netlist_d, false, false, false);
+      build_analog_pg_design(def_d, def_has_special, false, false);
+
+      ilvs::DataManager::initInst();
+      auto& db = LVSDM.getDatabase();
+      db.reset();
+      db.set_netlist_data(LVSI.wrapNetlistData(&netlist_d));
+      db.set_def_data(LVSI.wrapDefData(&def_d));
+      assert(!db.get_netlist_data().get_net_map().contains("ANA_VDD"));
+      assert(!db.get_netlist_data().get_net_map().contains("ANA_VSS"));
+      assert(!db.get_def_data().get_net_map().contains("ANA_VDD"));
+      assert(!db.get_def_data().get_net_map().contains("ANA_VSS"));
+      assert(db.get_netlist_data().get_terminal_connect_type_map().at("PIN/ANA_VDD") == ilvs::ConnectType::kPower);
+      assert(db.get_def_data().get_terminal_connect_type_map().at("PIN/ANA_VDD") == ilvs::ConnectType::kPower);
+      assert(db.get_netlist_data().get_terminal_connect_type_map().at("PIN/ANA_VSS") == ilvs::ConnectType::kGround);
+      assert(db.get_def_data().get_terminal_connect_type_map().at("PIN/ANA_VSS") == ilvs::ConnectType::kGround);
+      assert(db.get_def_data().get_physical_graph().get_power_instance_pin_net_map().at("u_macro/AVDD") == "ANA_VDD");
+      assert(db.get_def_data().get_physical_graph().get_ground_instance_pin_net_map().at("u_macro/AVSS") == "ANA_VSS");
+
+      ilvs::EntityChecker::initInst();
+      LVSEC.check();
+      ilvs::EntityChecker::destroyInst();
+      assert(db.get_summary().ec_summary.io_difference_num == 0);
+      assert(db.get_summary().ec_summary.instance_difference_num == 0);
+      assert(db.get_summary().ec_summary.net_difference_num == 0);
+      ilvs::DataManager::destroyInst();
+    }
+
+    // Negative control: genuine extra IO pin and mixed digital-pad-to-PG net must still be caught.
+    {
+      idb::IdbDesign netlist_d(&pg_sym_layout);
+      idb::IdbDesign def_d(&pg_sym_layout);
+      build_analog_pg_design(netlist_d, false, false, true);
+      build_analog_pg_design(def_d, true, true, true);
+
+      ilvs::DataManager::initInst();
+      auto& db = LVSDM.getDatabase();
+      db.reset();
+      db.set_netlist_data(LVSI.wrapNetlistData(&netlist_d));
+      db.set_def_data(LVSI.wrapDefData(&def_d));
+      assert(db.get_netlist_data().get_net_map().contains("BAD_DIG_PG"));
+      assert(db.get_def_data().get_net_map().contains("BAD_DIG_PG"));
+      ilvs::EntityChecker::initInst();
+      LVSEC.check();
+      ilvs::EntityChecker::destroyInst();
+      assert(db.get_summary().ec_summary.io_difference_num == 1);
+      ilvs::DataManager::destroyInst();
+    }
+  }
+
+  // Chip-boundary IO bondpad nets across all 4 padring variants
+  // (placed boundary DEF PINS, separate CLASS COVER BUMP + CLASS PAD, non-routing
+  // passivation opening layers, and higher-layer internal/core pad ports), while
+  // genuinely disconnected pins/nets still report RoutingOpen.
+  {
+    idb::IdbLayout bond_layout;
+    bond_layout.initDie(0, 0, 4000, 4000);
+    auto* m1 = dynamic_cast<idb::IdbLayerRouting*>(bond_layout.get_layers()->set_layer("MET1", "ROUTING"));
+    auto* m2 = dynamic_cast<idb::IdbLayerRouting*>(bond_layout.get_layers()->set_layer("MET2", "ROUTING"));
+    auto* m5 = dynamic_cast<idb::IdbLayerRouting*>(bond_layout.get_layers()->set_layer("MET5", "ROUTING"));
+    auto* m6 = dynamic_cast<idb::IdbLayerRouting*>(bond_layout.get_layers()->set_layer("MET6", "ROUTING"));
+    auto* tm = dynamic_cast<idb::IdbLayerRouting*>(bond_layout.get_layers()->set_layer("TOPM", "ROUTING"));
+    auto* ovl = bond_layout.get_layers()->set_layer("PAD_OVL", "OVERLAP");
+    auto* passiv = bond_layout.get_layers()->set_layer("PASSIV", "MASTERSLICE");
+    assert(m1 && m2 && m5 && m6 && tm && ovl && passiv);
+    m1->set_id(0);
+    m1->set_order(1);
+    m1->set_width(20);
+    m2->set_id(1);
+    m2->set_order(2);
+    m2->set_width(20);
+    m5->set_id(4);
+    m5->set_order(5);
+    m5->set_width(100);
+    m6->set_id(5);
+    m6->set_order(6);
+    m6->set_width(20);
+    tm->set_id(6);
+    tm->set_order(7);
+    tm->set_width(200);
+    ovl->set_order(8);
+    passiv->set_order(9);
+
+    auto add_term_rect = [](idb::IdbCellMaster* master, const std::string& name, idb::IdbLayer* layer, idb::IdbConnectDirection dir,
+                            idb::IdbPortClass port_class, int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+      auto* term = master->add_term(name);
+      term->set_direction(dir);
+      term->set_type(idb::IdbConnectType::kSignal);
+      auto* port = term->add_port(nullptr);
+      port->set_port_class(port_class);
+      auto* shape = port->add_layer_shape();
+      shape->set_layer(layer);
+      shape->add_rect(x0, y0, x1, y1);
+      return term;
+    };
+
+    // 1) Standard CLASS PAD (100x200) with TOPM PAD pin and MET2 core pin.
+    auto* std_pad = bond_layout.get_cell_master_list()->set_cell_master("IO_PAD_STD");
+    std_pad->set_type(idb::CellMasterType::kPad);
+    std_pad->set_width(100);
+    std_pad->set_height(200);
+    add_term_rect(std_pad, "PAD", tm, idb::IdbConnectDirection::kInOut, idb::IdbPortClass::kNone, 20, 20, 80, 120);
+    add_term_rect(std_pad, "CORE_IN", m2, idb::IdbConnectDirection::kInput, idb::IdbPortClass::kCore, 30, 170, 50, 190);
+
+    // 2) CLASS COVER BUMP separate bondpad cell (60x60) on TOPM.
+    auto* bump_master = bond_layout.get_cell_master_list()->set_cell_master("BOND_COVER");
+    bump_master->set_type(idb::CellMasterType::kCoverBump);
+    bump_master->set_width(60);
+    bump_master->set_height(60);
+    add_term_rect(bump_master, "PAD", tm, idb::IdbConnectDirection::kInOut, idb::IdbPortClass::kBump, 0, 0, 60, 60);
+
+    // 3) CLASS PAD with non-routing OVERLAP and MASTERSLICE passivation PAD openings.
+    auto* ovl_pad = bond_layout.get_cell_master_list()->set_cell_master("IO_PAD_OVL");
+    ovl_pad->set_type(idb::CellMasterType::kPad);
+    ovl_pad->set_width(100);
+    ovl_pad->set_height(200);
+    add_term_rect(ovl_pad, "PAD", ovl, idb::IdbConnectDirection::kInOut, idb::IdbPortClass::kNone, 10, 10, 90, 90);
+    add_term_rect(ovl_pad, "CORE_IN", m2, idb::IdbConnectDirection::kInput, idb::IdbPortClass::kNone, 20, 170, 40, 190);
+
+    auto* passiv_pad = bond_layout.get_cell_master_list()->set_cell_master("IO_PAD_PASSIV");
+    passiv_pad->set_type(idb::CellMasterType::kPad);
+    passiv_pad->set_width(100);
+    passiv_pad->set_height(200);
+    add_term_rect(passiv_pad, "PAD", passiv, idb::IdbConnectDirection::kInOut, idb::IdbPortClass::kNone, 10, 10, 90, 90);
+    add_term_rect(passiv_pad, "CORE_IN", m2, idb::IdbConnectDirection::kInput, idb::IdbPortClass::kNone, 20, 170, 40, 190);
+
+    // 4) CLASS PAD with PAD on MET5, PORT CLASS CORE on MET6, internal ring pin on MET6, and OE on MET2.
+    auto* ring_pad = bond_layout.get_cell_master_list()->set_cell_master("IO_PAD_RING");
+    ring_pad->set_type(idb::CellMasterType::kPad);
+    ring_pad->set_width(100);
+    ring_pad->set_height(200);
+    add_term_rect(ring_pad, "PAD", m5, idb::IdbConnectDirection::kInOut, idb::IdbPortClass::kNone, 10, 10, 90, 90);
+    add_term_rect(ring_pad, "CORE_HI", m6, idb::IdbConnectDirection::kOutput, idb::IdbPortClass::kCore, 20, 160, 40, 180);
+    add_term_rect(ring_pad, "RING_BUS", m6, idb::IdbConnectDirection::kInOut, idb::IdbPortClass::kNone, 0, 120, 100, 140);
+    add_term_rect(ring_pad, "OE", m2, idb::IdbConnectDirection::kInput, idb::IdbPortClass::kNone, 60, 170, 80, 190);
+
+    auto add_placed_io = [&](idb::IdbDesign& d, const std::string& name, idb::IdbLayer* layer, int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+      auto* io = d.createOrFindIoPin(name);
+      io->set_term()->set_name(name);
+      io->get_term()->set_direction(idb::IdbConnectDirection::kInOut);
+      if (layer != nullptr) {
+        auto* shape = new idb::IdbLayerShape();
+        shape->set_layer(layer);
+        shape->add_rect(x0, y0, x1, y1);
+        io->get_port_box_list().push_back(shape);
+      }
+      return io;
+    };
+
+    idb::IdbDesign d(&bond_layout);
+    d.set_design_name("bondpad_variants");
+
+    // Clean Case 1: placed DEF PIN on MET5 touching CLASS PAD bbox (TOPM PAD pin, unrouted).
+    auto* u_p1 = d.createInstance("u_p1", "IO_PAD_STD");
+    u_p1->set_status_fixed();
+    u_p1->set_orient(idb::IdbOrient::kN_R0, false);
+    u_p1->set_coodinate(100, 0);
+    auto* io_p1 = add_placed_io(d, "P1_PLACED_OK", m5, 140, 0, 160, 10);
+    auto* net_p1 = d.createOrFindNet("P1_PLACED_OK");
+    assert(d.connectPinToNet(io_p1, net_p1));
+    assert(d.connectPinToNet(u_p1->get_pin_by_term("PAD"), net_p1));
+
+    // Open Negative 1: placed DEF PIN far outside CLASS PAD bbox (unrouted) -> MUST report RoutingOpen!
+    auto* u_p1_bad = d.createInstance("u_p1_bad", "IO_PAD_STD");
+    u_p1_bad->set_status_fixed();
+    u_p1_bad->set_orient(idb::IdbOrient::kN_R0, false);
+    u_p1_bad->set_coodinate(300, 0);
+    auto* io_p1_bad = add_placed_io(d, "P1_FAR_OPEN", m5, 3500, 3500, 3520, 3520);
+    auto* net_p1_bad = d.createOrFindNet("P1_FAR_OPEN");
+    assert(d.connectPinToNet(io_p1_bad, net_p1_bad));
+    assert(d.connectPinToNet(u_p1_bad->get_pin_by_term("PAD"), net_p1_bad));
+
+    // Clean Case 2: separate CLASS COVER BUMP overlapping CLASS PAD/PAD + portless IO pin.
+    auto* u_p2 = d.createInstance("u_p2", "IO_PAD_STD");
+    u_p2->set_status_fixed();
+    u_p2->set_orient(idb::IdbOrient::kN_R0, false);
+    u_p2->set_coodinate(500, 0);
+    auto* u_b2 = d.createInstance("u_b2", "BOND_COVER");
+    u_b2->set_status_fixed();
+    u_b2->set_orient(idb::IdbOrient::kN_R0, false);
+    u_b2->set_coodinate(520, 30);
+    auto* io_p2 = add_placed_io(d, "P2_COVER_OK", nullptr, 0, 0, 0, 0);
+    auto* net_p2 = d.createOrFindNet("P2_COVER_OK");
+    assert(d.connectPinToNet(io_p2, net_p2));
+    assert(d.connectPinToNet(u_b2->get_pin_by_term("PAD"), net_p2));
+    assert(d.connectPinToNet(u_p2->get_pin_by_term("PAD"), net_p2));
+
+    // Open Negative 2: separate CLASS COVER BUMP DISJOINT from CLASS PAD/PAD -> MUST report RoutingOpen!
+    auto* u_p2_bad = d.createInstance("u_p2_bad", "IO_PAD_STD");
+    u_p2_bad->set_status_fixed();
+    u_p2_bad->set_orient(idb::IdbOrient::kN_R0, false);
+    u_p2_bad->set_coodinate(700, 0);
+    auto* u_b2_bad = d.createInstance("u_b2_bad", "BOND_COVER");
+    u_b2_bad->set_status_fixed();
+    u_b2_bad->set_orient(idb::IdbOrient::kN_R0, false);
+    u_b2_bad->set_coodinate(2500, 2500);
+    auto* io_p2_bad = add_placed_io(d, "P2_COVER_OPEN", nullptr, 0, 0, 0, 0);
+    auto* net_p2_bad = d.createOrFindNet("P2_COVER_OPEN");
+    assert(d.connectPinToNet(io_p2_bad, net_p2_bad));
+    assert(d.connectPinToNet(u_b2_bad->get_pin_by_term("PAD"), net_p2_bad));
+    assert(d.connectPinToNet(u_p2_bad->get_pin_by_term("PAD"), net_p2_bad));
+
+    // Clean Case 3: non-routing OVERLAP & MASTERSLICE passivation PAD openings, with overlapping
+    // unrelated MET1 wire proving collision-free negative layer IDs (0 shorts, 0 opens).
+    auto* u_p3_ovl = d.createInstance("u_p3_ovl", "IO_PAD_OVL");
+    u_p3_ovl->set_status_fixed();
+    u_p3_ovl->set_orient(idb::IdbOrient::kN_R0, false);
+    u_p3_ovl->set_coodinate(900, 0);
+    auto* io_p3_ovl = add_placed_io(d, "P3_OVL_OK", nullptr, 0, 0, 0, 0);
+    auto* net_p3_ovl = d.createOrFindNet("P3_OVL_OK");
+    assert(d.connectPinToNet(io_p3_ovl, net_p3_ovl));
+    assert(d.connectPinToNet(u_p3_ovl->get_pin_by_term("PAD"), net_p3_ovl));
+
+    auto* u_p3_passiv = d.createInstance("u_p3_passiv", "IO_PAD_PASSIV");
+    u_p3_passiv->set_status_fixed();
+    u_p3_passiv->set_orient(idb::IdbOrient::kN_R0, false);
+    u_p3_passiv->set_coodinate(1100, 0);
+    auto* io_p3_passiv = add_placed_io(d, "P3_PASSIV_OK", nullptr, 0, 0, 0, 0);
+    auto* net_p3_passiv = d.createOrFindNet("P3_PASSIV_OK");
+    assert(d.connectPinToNet(io_p3_passiv, net_p3_passiv));
+    assert(d.connectPinToNet(u_p3_passiv->get_pin_by_term("PAD"), net_p3_passiv));
+
+    auto* unrelated_m1 = d.createOrFindNet("M1_UNDER_PAD");
+    auto* u_m1_seg = unrelated_m1->get_wire_list()->add_wire()->add_segment();
+    u_m1_seg->set_layer(m1);
+    u_m1_seg->add_point(910, 50);
+    u_m1_seg->add_point(1190, 50);
+
+    // Clean Case 4: higher-layer PORT CLASS CORE (MET6) & internal ring pin (MET6) on pad master
+    // must NOT block MET5 PAD pin, while lower-layer core-side OE (MET2) still fails open.
+    auto* u_p4_a = d.createInstance("u_p4_a", "IO_PAD_RING");
+    u_p4_a->set_status_fixed();
+    u_p4_a->set_orient(idb::IdbOrient::kN_R0, false);
+    u_p4_a->set_coodinate(1300, 0);
+    auto* u_p4_b = d.createInstance("u_p4_b", "IO_PAD_RING");
+    u_p4_b->set_status_fixed();
+    u_p4_b->set_orient(idb::IdbOrient::kN_R0, false);
+    u_p4_b->set_coodinate(1400, 0);
+
+    auto* net_ring_int = d.createOrFindNet("RING_INT_NET");
+    assert(d.connectPinToNet(u_p4_a->get_pin_by_term("RING_BUS"), net_ring_int));
+    assert(d.connectPinToNet(u_p4_b->get_pin_by_term("RING_BUS"), net_ring_int));
+    auto* ring_wire = net_ring_int->get_wire_list()->add_wire()->add_segment();
+    ring_wire->set_layer(m6);
+    ring_wire->add_point(1350, 130);
+    ring_wire->add_point(1450, 130);
+
+    auto* io_p4_ok = add_placed_io(d, "P4_RING_PAD_OK", nullptr, 0, 0, 0, 0);
+    auto* net_p4_ok = d.createOrFindNet("P4_RING_PAD_OK");
+    assert(d.connectPinToNet(io_p4_ok, net_p4_ok));
+    assert(d.connectPinToNet(u_p4_a->get_pin_by_term("PAD"), net_p4_ok));
+
+    auto* io_p4_bad_oe = add_placed_io(d, "P4_BAD_OE_OPEN", nullptr, 0, 0, 0, 0);
+    auto* net_p4_bad_oe = d.createOrFindNet("P4_BAD_OE_OPEN");
+    assert(d.connectPinToNet(io_p4_bad_oe, net_p4_bad_oe));
+    assert(d.connectPinToNet(u_p4_b->get_pin_by_term("OE"), net_p4_bad_oe));
+
+    ilvs::DataManager::initInst();
+    ilvs::RoutingChecker::initInst();
+    auto& db = LVSDM.getDatabase();
+    db.reset();
+    db.set_netlist_data(LVSI.wrapNetlistData(&d));
+    db.set_def_data(LVSI.wrapDefData(&d));
+    ilvs::DataManagerTestAccess::buildPhysicalGraph(LVSDM);
+    LVSRC.check();
+    const auto& rc = db.get_summary().rc_summary;
+    assert(rc.short_net_num == 0);
+    assert(rc.open_net_num == 3);
+    std::set<std::string> open_names;
+    for (const auto& v : rc.violation_list) {
+      if (v.get_violation_type() == ilvs::ViolationType::kRoutingOpen) {
+        open_names.insert(v.get_net_name());
+      }
+    }
+    assert(open_names == std::set<std::string>({"P1_FAR_OPEN", "P2_COVER_OPEN", "P4_BAD_OE_OPEN"}));
+    ilvs::RoutingChecker::destroyInst();
+    ilvs::DataManager::destroyInst();
+  }
+
+
   ilvs::LVSInterface::destroyInst();
   return 0;
 }
