@@ -11,6 +11,10 @@ add_library(
   DriverPlacement.cc
   RadialTopology.cc
   RootClosure.cc
+  RootClosureGeometry.cc
+  RootClosureGeometry.hh
+  SafeCorridor.cc
+  SafeCorridor.hh
   RootClosureEscape.cc
   RootClosureEscape.hh
   RootClosureBoundaryAlign.cc

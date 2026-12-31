@@ -31,6 +31,7 @@
 #include <utility>
 #include <vector>
 
+#include "SafeCorridor.hh"
 #include "routing/legalization/LocalLegalization.hh"
 #include "synthesis/model/ClockLoad.hh"
 #include "synthesis/model/RouteEstimator.hh"
