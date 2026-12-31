@@ -448,7 +448,8 @@ auto DriverPlacement::selectIrreducibleSingleTerminal(const ClockLoad& load, Pol
       if (!late_driver) {
         return;
       }
-      const auto early_driver = multi_arc ? StageTimingModel::evaluateDriver(cell, input_slew, route->timing_load_pf, FastStaAnalysisKind::kEarly) : late_driver;
+      const auto early_driver
+          = multi_arc ? StageTimingModel::evaluateDriver(cell, input_slew, route->timing_load_pf, FastStaAnalysisKind::kEarly) : late_driver;
       if (!early_driver) {
         return;
       }
@@ -477,10 +478,11 @@ auto DriverPlacement::selectIrreducibleSingleTerminal(const ClockLoad& load, Pol
                                     master.driver.input_limits.slew_ns[1U].value_or(master.safe_input_slew_ns)};
       ClockLoad built{
           .kind = LoadKind::kBuiltBuffer,
-          .access_geom = {.point = input,
-                          .pin_layers = master.driver.input_layers,
-                          .movable_cell_span_dbu = CellSpanDbu(pose->geometry),
-                          .cell_footprint = Rect<int>{pose->origin, {pose->origin.get_x() + pose->geometry.width_dbu, pose->origin.get_y() + pose->geometry.height_dbu}}},
+          .access_geom
+          = {.point = input,
+             .pin_layers = master.driver.input_layers,
+             .movable_cell_span_dbu = CellSpanDbu(pose->geometry),
+             .cell_footprint = Rect<int>{pose->origin, {pose->origin.get_x() + pose->geometry.width_dbu, pose->origin.get_y() + pose->geometry.height_dbu}}},
           .pin_cap_pf = cell.input_cap_pf,
           .slew_limit_ns = std::ranges::min(input_limits),
           .arrival_min_ns = window.min_ns,
@@ -494,20 +496,13 @@ auto DriverPlacement::selectIrreducibleSingleTerminal(const ClockLoad& load, Pol
       built.electrical.slew_ns = {input_limits[0U], input_limits[1U]};
       const double wire_um = route->wirelength_um;
       const double stage_cost = built.arrival_max_ns + _timing->masters().front().slope_ns_per_pf * cell.input_cap_pf;
-      const auto key = std::tuple{liberty_cap_excess > 0.0, driver_slew_excess > 0.0, child_slew_excess, liberty_cap_excess, config_cap_excess,
-                                  window.max_ns, wire_um, cell.area_um2};
+      const auto key = std::tuple{
+          liberty_cap_excess > 0.0, driver_slew_excess > 0.0, child_slew_excess, liberty_cap_excess, config_cap_excess, window.max_ns, wire_um, cell.area_um2};
       if (!best || key < best_key) {
         best_key = key;
-        best = DriverChoice{&master,
-                            *pose,
-                            anchor.kind,
-                            std::move(built),
-                            output,
-                            std::move(*route),
-                            stage_cost + (window.max_ns - window.min_ns),
-                            0U,
-                            _placement_revision,
-                            false};
+        best = DriverChoice{
+            &master, *pose, anchor.kind, std::move(built), output, std::move(*route), stage_cost + (window.max_ns - window.min_ns), 0U, _placement_revision,
+            false};
       }
     };
     std::ranges::for_each(anchors, consider);
@@ -976,12 +971,10 @@ auto DriverPlacement::certifyUncached(const MasterTiming& master, const DriverAn
     return std::nullopt;
   }
   const double slew_limit = robust ? std::min(master.slewLimitNs(leaf), _slew_limit_ns) : _slew_limit_ns;
+  const bool trunk = IsSafeCorridorTrunk(has_built, loads);
   const double hpwl_um
       = hpwl(std::min(min_x, output.get_x()), std::max(max_x, output.get_x()), std::min(min_y, output.get_y()), std::max(max_y, output.get_y()));
   if (robust && hpwl_um > master.wireLimitUm(leaf)) {
-    return std::nullopt;
-  }
-  if (min_routed > 0.0 && pin_cap + hpwl_um * min_routed > routed_limit) {
     return std::nullopt;
   }
   PinAccess uncached;
@@ -993,10 +986,10 @@ auto DriverPlacement::certifyUncached(const MasterTiming& master, const DriverAn
     return std::nullopt;
   }
   auto route = _routing->measure(output, loads, master.driver.output_layers);
-  if (!route || (robust && route->wirelength_um > master.wireLimitUm(leaf)) || std::max(route->physical_load_pf, route->timing_load_pf) > cap_limit) {
+  if (!SafeCorridorPlacementEligible(
+          {master, has_built, loads, robust, leaf, hpwl_um, pin_cap, min_routed, routed_limit, cap_limit, route ? &*route : nullptr})) {
     return std::nullopt;
   }
-  const bool trunk = has_built || std::ranges::any_of(loads, [](const auto& load) { return load.kind == LoadKind::kExistingClockBranch; });
   const double working_load = route->loadPf();
   if (working_load > routed_limit) {
     return std::nullopt;

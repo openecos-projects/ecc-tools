@@ -22,6 +22,8 @@
 #include <vector>
 
 #include "ClusterSynthesizer.hh"
+#include "RootClosureGeometry.hh"
+#include "SafeCorridor.hh"
 #include "geometry/Point.hh"
 #include "geometry/Rect.hh"
 #include "synthesis/model/RouteEstimator.hh"

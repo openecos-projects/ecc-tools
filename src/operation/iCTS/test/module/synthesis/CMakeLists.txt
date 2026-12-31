@@ -8,6 +8,15 @@ icts_add_test_executable(
 )
 
 icts_add_test_executable(
+  CorridorTrunkSegmentationTest
+  SOURCES
+    ${ICTS_TEST}/module/synthesis/CorridorTrunkSegmentationTest.cc
+  LIBS
+    icts_source_module_synthesis_clustering
+    icts_source_module_routing
+)
+
+icts_add_test_executable(
   UnifiedOptTest
   SOURCES
     ${ICTS_TEST}/module/synthesis/UnifiedOptTest.cc

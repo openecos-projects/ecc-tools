@@ -1265,6 +1265,11 @@ class RootClosureCache
                               });
   }
 
+  auto corridorDetour(const Point<int>& source, const Point<int>& target, double minimum_route_pitch_dbu) const -> bool
+  {
+    return CorridorDetourRequiresAlternative(_routing, source, ClockLoad{.access_geom = {.point = target}}, min_cell_span_dbu, minimum_route_pitch_dbu);
+  }
+
   auto placementRegion() -> const std::optional<Rect<int>>&
   {
     std::call_once(_placement_once, [&] { _placement_region = placementRegionBounds(_input.placementEnvironment()); });
@@ -1427,20 +1432,6 @@ auto MakeRootClosureCache(const ClusterSynthInput& input, const StageTimingModel
 
 namespace {
 
-auto targetInPlacementRegion(const std::optional<Rect<int>>& region, const Point<int>& target) -> bool
-{
-  return !region.has_value() || region->contains(target);
-}
-
-auto segmentIntersectsBox(const Point<int>& a, const Point<int>& b, const Rect<int>& box) -> bool
-{
-  const int min_x = std::min(a.get_x(), b.get_x());
-  const int max_x = std::max(a.get_x(), b.get_x());
-  const int min_y = std::min(a.get_y(), b.get_y());
-  const int max_y = std::max(a.get_y(), b.get_y());
-  return max_x >= box.get_min_x() && min_x <= box.get_max_x() && max_y >= box.get_min_y() && min_y <= box.get_max_y();
-}
-
 class OccupiedLegs
 {
  public:
@@ -1583,7 +1574,7 @@ auto evaluateBufferedLeg(const ClusterSynthInput& input, const RouteEstimator& r
           const double station = first + static_cast<double>(section - 1U) * step;
           const auto point = pathPoint(leg_path, distances, station);
           const auto& child = result->stages.empty() ? load : result->stages.back()->load;
-          result->all_in_region = result->all_in_region && targetInPlacementRegion(placement_region, point);
+          result->all_in_region = result->all_in_region && TargetInPlacementRegion(placement_region, point);
           auto driver = repeater_reach.repeaterChoice(placement, child, point, std::numeric_limits<double>::infinity(), fallback);
           if (!driver) {
             result->blocked = std::ranges::any_of(repeater_reach.obstacles(), [&](const auto& box) { return box.contains(point); });
@@ -1626,7 +1617,7 @@ auto evaluateBufferedLeg(const ClusterSynthInput& input, const RouteEstimator& r
       }
       if (driver) {
         auto result = *prefix;
-        result.all_in_region = result.all_in_region && targetInPlacementRegion(placement_region, point);
+        result.all_in_region = result.all_in_region && TargetInPlacementRegion(placement_region, point);
         record(result, point, child, std::move(driver));
         auto root_id = start_node;
         for (const auto& stage : result.stages) {
@@ -1679,16 +1670,16 @@ auto evaluateBufferedLeg(const ClusterSynthInput& input, const RouteEstimator& r
     std::optional<LegAttempt> best;
     const auto default_path = routing.path(input.source.point, nodes[root].load);
     best = evaluate_path(default_path, fallback);
-    const auto needs_alternative = [&] { return !best || !best->all_clean || best->overlap_um > 0.0 || best->crossing_um > 0.0; };
-    clean_default = !needs_alternative();
-    if (needs_alternative()) {
+    const auto corridor_detour = repeater_reach.corridorDetour(input.source.point, nodes[root].load.access_geom.point, input.minimum_route_pitch_dbu);
+    clean_default = !NeedsCorridorAlternative(best, corridor_detour);
+    if (!clean_default) {
       const auto diag_path = routing.repeaterPath(input.source.point, nodes[root].load);
       if (!diag_path.empty() && diag_path != default_path) {
         if (auto attempt = evaluate_path(diag_path, fallback); attempt && (!best || better_leg(*attempt, *best))) {
           best = std::move(attempt);
         }
       }
-      if (needs_alternative()) {
+      if (NeedsCorridorAlternative(best, corridor_detour)) {
         const auto alt_path = routing.alternatePath(input.source.point, nodes[root].load);
         if (!alt_path.empty() && alt_path != default_path && alt_path != diag_path) {
           if (auto attempt = evaluate_path(alt_path, fallback); attempt && (!best || better_leg(*attempt, *best))) {
@@ -1707,7 +1698,7 @@ auto evaluateBufferedLeg(const ClusterSynthInput& input, const RouteEstimator& r
         int upper = origin;
         const int clearance = static_cast<int>(std::ceil(min_cell_span_dbu));
         for (const auto& box : repeater_reach.obstacles()) {
-          if (segmentIntersectsBox(from, to, box)) {
+          if (SegmentIntersectsBox(from, to, box)) {
             lower = std::min(lower, (horizontal ? box.get_min_y() : box.get_min_x()) - clearance);
             upper = std::max(upper, (horizontal ? box.get_max_y() : box.get_max_x()) + clearance);
           }
@@ -1718,7 +1709,7 @@ auto evaluateBufferedLeg(const ClusterSynthInput& input, const RouteEstimator& r
           }
           const auto jog = [&](const Point<int>& point) { return horizontal ? Point<int>{point.get_x(), across} : Point<int>{across, point.get_y()}; };
           const std::array path{from, jog(from), jog(to), to};
-          if (targetInPlacementRegion(placement_region, path[1]) && targetInPlacementRegion(placement_region, path[2])) {
+          if (TargetInPlacementRegion(placement_region, path[1]) && TargetInPlacementRegion(placement_region, path[2])) {
             if (auto attempt = evaluate_path(path, fallback, min_cell_span_dbu); attempt && (!best || better_leg(*attempt, *best))) {
               best = std::move(attempt);
             }
@@ -1726,7 +1717,7 @@ auto evaluateBufferedLeg(const ClusterSynthInput& input, const RouteEstimator& r
         }
       }
     }
-    if (best && (best->overlap_um > 0.0 || best->crossing_um > 0.0)) {
+    if (best && (best->overlap_um > 0.0 || best->crossing_um > 0.0 || corridor_detour)) {
       const auto& load = nodes[root].load;
       const double clearance_dbu = min_cell_span_dbu + load.access_geom.movable_cell_span_dbu;
       // Unbuffered input ports can shift the bend of a shared feeder. A
@@ -6977,7 +6968,7 @@ auto evaluateRepeaterPoint(const RouteEstimator& routing, const DriverPlacement&
   if (!upstream || baseline_um - upstream->wirelength_um < min_progress_um) {
     return std::nullopt;
   }
-  const bool in_region = targetInPlacementRegion(placement_region, target);
+  const bool in_region = TargetInPlacementRegion(placement_region, target);
   const double progress_um = baseline_um - upstream->wirelength_um;
   const double detour_um = std::max(0.0, upstream->wirelength_um + driver->route.wirelength_um - baseline_um);
   const double snap_um = ManhattanDbu(target, driver->output) / dbu;
