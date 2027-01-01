@@ -202,27 +202,173 @@ void emitFuncExprRpn(const sta::FuncExpr* expr, std::vector<LogicTermToken>& out
   }
 }
 
-bool isCellThreeState(const sta::LibertyCell* cell) {
+bool isThreeStatePort(const sta::LibertyPort* port) {
+  return (port->direction() && port->direction()->isAnyTristate()) ||
+         port->tristateEnable() != nullptr;
+}
+
+bool isThreeStateArc(const sta::TimingArcSet* arc_set) {
+  if (!arc_set || !arc_set->role()) return false;
+  return arc_set->role() == sta::TimingRole::tristateEnable() ||
+         arc_set->role() == sta::TimingRole::tristateDisable();
+}
+
+bool hasThreeStateSemantics(const sta::LibertyCell* cell) {
   if (!cell) return false;
-  sta::LibertyCellPortIterator piter(cell);
+  sta::LibertyCellPortBitIterator piter(cell);
   while (piter.hasNext()) {
     const sta::LibertyPort* port = piter.next();
     if (!port || port->isPwrGnd()) continue;
-    if (port->direction() && port->direction()->isAnyTristate()) return true;
-    if (port->tristateEnable() != nullptr) return true;
+    if (isThreeStatePort(port)) return true;
   }
   for (const sta::TimingArcSet* arc_set : cell->timingArcSets()) {
-    if (!arc_set || !arc_set->role()) continue;
-    if (arc_set->role() == sta::TimingRole::tristateEnable() ||
-        arc_set->role() == sta::TimingRole::tristateDisable()) {
-      return true;
-    }
+    if (isThreeStateArc(arc_set)) return true;
   }
   return false;
 }
 
+void sortUnique(std::vector<std::string>& entries) {
+  std::sort(entries.begin(), entries.end());
+  entries.erase(std::unique(entries.begin(), entries.end()), entries.end());
+}
+
+std::vector<std::string> collectThreeStatePorts(const sta::LibertyCell* cell) {
+  std::vector<std::string> ports;
+  if (!cell) return ports;
+  sta::LibertyCellPortBitIterator piter(cell);
+  while (piter.hasNext()) {
+    const auto* port = piter.next();
+    if (port && !port->isPwrGnd() && isThreeStatePort(port)) ports.push_back(port->name());
+  }
+  // The arc source controls the high-impedance state of the destination.
+  for (const auto* set : cell->timingArcSets()) {
+    if (isThreeStateArc(set) && set->to()) ports.push_back(set->to()->name());
+  }
+  sortUnique(ports);
+  return ports;
+}
+
+void appendArcSignature(std::vector<std::string>& entries, const sta::LibertyCell* cell,
+                        const sta::TimingArcSet* set, std::string_view tag) {
+  const auto* mode = cell && !set->modeName().empty() ? cell->findModeDef(set->modeName()) : nullptr;
+  const auto* value = mode ? mode->findValueDef(set->modeValue()) : nullptr;
+  const auto prefix = std::string(tag) + (set->from() ? set->from()->name() : "") + "->" +
+                      (set->to() ? set->to()->name() : "") + ":" + set->role()->to_string() + ":" +
+                      (set->cond() ? set->cond()->to_string() : "") + ":" +
+                      set->sdfCondStart() + ":" + set->sdfCondEnd() + ":" +
+                      set->modeName() + ":" + set->modeValue() + ":" +
+                      (value && value->cond() ? value->cond()->to_string() : "") + ":" +
+                      (value ? value->sdfCond() : "") + ":";
+  if (set->arcs().empty()) entries.push_back(prefix + "empty");
+  for (const auto* arc : set->arcs()) {
+    if (!arc) continue;
+    // TimingArc::to_string() dereferences the absent source port on clock tree paths.
+    entries.push_back(prefix + arc->fromEdge()->to_string() + "->" + arc->toEdge()->to_string() + ":" +
+                      std::to_string(static_cast<int>(arc->sense())) + (arc->model() ? ":1" : ":0"));
+  }
+}
+
+std::vector<std::string> collectThreeStateSignature(const sta::LibertyCell* cell) {
+  std::vector<std::string> entries;
+  if (!cell) return entries;
+  sta::LibertyCellPortBitIterator piter(cell);
+  while (piter.hasNext()) {
+    const auto* port = piter.next();
+    if (!port || port->isPwrGnd() || !isThreeStatePort(port)) continue;
+    entries.push_back("P:" + port->name() + ":" + (port->direction() ? std::string(port->direction()->name()) : "") +
+                      ":" + (port->tristateEnable() ? port->tristateEnable()->to_string() : ""));
+  }
+  for (const auto* set : cell->timingArcSets()) {
+    if (isThreeStateArc(set)) appendArcSignature(entries, cell, set, "A:");
+  }
+  sortUnique(entries);
+  return entries;
+}
+
+std::vector<std::string> collectPropagationArcSignature(const sta::LibertyCell* cell, std::string_view corner_tag = "") {
+  std::vector<std::string> entries;
+  if (!cell) return entries;
+  for (const auto* set : cell->timingArcSets()) {
+    if (!set || !set->role() || set->role()->isTimingCheck()) continue;
+    appendArcSignature(entries, cell, set, corner_tag);
+  }
+  sortUnique(entries);
+  return entries;
+}
+
+bool isSequentialCheckRole(const sta::TimingRole* role) {
+  return role == sta::TimingRole::setup() || role == sta::TimingRole::hold() ||
+         role == sta::TimingRole::recovery() || role == sta::TimingRole::removal() ||
+         role == sta::TimingRole::latchSetup() || role == sta::TimingRole::latchHold();
+}
+
+std::vector<std::string> collectTimingCheckSignature(const sta::LibertyCell* cell, std::string_view corner_tag = "",
+                                                     bool include_sequential_checks = true) {
+  std::vector<std::string> checks;
+  if (!cell) return checks;
+  for (const auto* set : cell->timingArcSets()) {
+    if (!set || !set->role() || !set->role()->isTimingCheck() || !set->from() || !set->to()) continue;
+    if (!include_sequential_checks && isSequentialCheckRole(set->role())) continue;
+    // sdfCond() aliases sdfCondStart() for checks. Preserve both endpoints.
+    appendArcSignature(checks, cell, set, corner_tag);
+  }
+  sortUnique(checks);
+  return checks;
+}
+
+std::vector<std::string> collectSequentialModelSignature(const sta::LibertyCell* cell, std::string_view corner_tag = "") {
+  std::vector<std::string> entries;
+  if (!cell) return entries;
+  const auto expr = [](const sta::FuncExpr* fn) { return fn ? fn->to_string() : std::string{}; };
+  const auto name = [](const sta::LibertyPort* port) { return port ? port->name() : std::string{}; };
+  for (const auto& seq : cell->sequentials()) {
+    std::string entry(corner_tag);
+    entry += seq.isRegister() ? "REG:" : "LATCH:";
+    entry += expr(seq.clock()) + "|D=" + expr(seq.data());
+    entry += "|C=" + expr(seq.clear()) + "|P=" + expr(seq.preset());
+    entry += "|CP=" + std::to_string(static_cast<int>(seq.clearPresetOutput())) + "," +
+             std::to_string(static_cast<int>(seq.clearPresetOutputInv()));
+    entry += "|O=" + name(seq.output()) + "|OI=" + name(seq.outputInv());
+    entries.push_back(std::move(entry));
+  }
+  if (const auto* st = cell->statetable()) {
+    // Port order defines the meaning of the columns. Row order is immaterial.
+    std::string table = std::string(corner_tag) + "ST:";
+    for (const auto* port : st->inputPorts()) table += name(port) + ",";
+    table += "/";
+    for (const auto* port : st->internalPorts()) table += name(port) + ",";
+    const auto values = [](const auto& column) {
+      std::string result;
+      for (auto value : column) result += std::to_string(static_cast<int>(value)) + ",";
+      return result;
+    };
+    std::vector<std::string> rows;
+    for (const auto& row : st->table()) {
+      rows.push_back(values(row.inputValues()) + ":" + values(row.currentValues()) + ":" + values(row.nextValues()));
+    }
+    std::sort(rows.begin(), rows.end());
+    for (const auto& row : rows) table += "[" + row + "]";
+    entries.push_back(std::move(table));
+  }
+  std::sort(entries.begin(), entries.end());
+  return entries;
+}
+
+bool hasAllOutputFunctions(const sta::LibertyCell* cell) {
+  if (!cell) return false;
+  bool has_output = false;
+  sta::LibertyCellPortBitIterator piter(cell);
+  while (piter.hasNext()) {
+    const sta::LibertyPort* port = piter.next();
+    if (!port || port->isPwrGnd() || !port->direction() || !port->direction()->isAnyOutput()) continue;
+    if (!port->function()) return false;
+    has_output = true;
+  }
+  return has_output;
+}
+
 std::string buildIcgEquivSignature(const sta::LibertyCell* cell) {
-  if (!cell || !cell->isClockGate()) return {};
+  if (!cell || !cell->isClockGate() || !hasAllOutputFunctions(cell)) return {};
   std::vector<std::string> port_sigs;
   sta::LibertyCellPortIterator piter(cell);
   while (piter.hasNext()) {
@@ -249,90 +395,27 @@ std::string buildIcgEquivSignature(const sta::LibertyCell* cell) {
   else sig += "OTH|";
   for (const auto& s : port_sigs) sig += s + ";";
 
-  std::vector<std::string> seq_sigs;
-  for (const sta::Sequential& seq : cell->sequentials()) {
-    if (!seq.clock() || !seq.data()) {
-      return {};
-    }
-    std::string ss = seq.isRegister() ? "REG:" : "LATCH:";
-    ss += seq.clock()->to_string();
-    ss += "|D=" + seq.data()->to_string();
-    ss += "|C=" + (seq.clear() ? seq.clear()->to_string() : std::string{});
-    ss += "|P=" + (seq.preset() ? seq.preset()->to_string() : std::string{});
-    ss += "|CP=" + std::to_string(static_cast<int>(seq.clearPresetOutput())) + "," +
-          std::to_string(static_cast<int>(seq.clearPresetOutputInv()));
-    ss += "|O=" + (seq.output() ? seq.output()->name() : std::string{});
-    ss += "|OI=" + (seq.outputInv() ? seq.outputInv()->name() : std::string{});
-    seq_sigs.push_back(std::move(ss));
+  // Missing or malformed state models cannot establish gate equivalence.
+  for (const auto& seq : cell->sequentials()) {
+    if (!seq.clock() || !seq.data()) return {};
   }
-  std::sort(seq_sigs.begin(), seq_sigs.end());
-  sig += "SEQ[";
-  for (const auto& s : seq_sigs) sig += s + ";";
-  sig += "]|";
-  const sta::Statetable* st = cell->statetable();
-  if (seq_sigs.empty() && (!st || st->table().empty())) {
-    // Fail closed when neither Sequential nor non-empty Statetable semantics exist.
-    return {};
+  if (const auto* st = cell->statetable()) {
+    if (st->table().empty()) return {};
+    for (const auto* port : st->inputPorts()) if (!port) return {};
+    for (const auto* port : st->internalPorts()) if (!port) return {};
+    for (const auto& row : st->table()) {
+      if (row.inputValues().size() != st->inputPorts().size() ||
+          row.currentValues().size() != st->internalPorts().size() ||
+          row.nextValues().size() != st->internalPorts().size()) return {};
+    }
   }
-  if (st) {
-    const auto& in_ports = st->inputPorts();
-    const auto& int_ports = st->internalPorts();
-    const auto& rows = st->table();
-    if (rows.empty()) {
-      return {};
-    }
-    sig += "ST(" + std::to_string(rows.size()) + ":";
-    for (const sta::LibertyPort* p : in_ports) {
-      if (!p) return {};
-      sig += p->name() + ",";
-    }
-    sig += "/";
-    for (const sta::LibertyPort* p : int_ports) {
-      if (!p) return {};
-      sig += p->name() + ",";
-    }
-    sig += ":";
-    std::vector<std::string> row_sigs;
-    row_sigs.reserve(rows.size());
-    for (const sta::StatetableRow& row : rows) {
-      if (row.inputValues().size() != in_ports.size() ||
-          row.currentValues().size() != int_ports.size() ||
-          row.nextValues().size() != int_ports.size()) {
-        return {};
-      }
-      std::string rs;
-      for (sta::StateInputValue v : row.inputValues()) {
-        rs += std::to_string(static_cast<int>(v)) + ",";
-      }
-      rs += ":";
-      for (sta::StateInternalValue v : row.currentValues()) {
-        rs += std::to_string(static_cast<int>(v)) + ",";
-      }
-      rs += ":";
-      for (sta::StateInternalValue v : row.nextValues()) {
-        rs += std::to_string(static_cast<int>(v)) + ",";
-      }
-      row_sigs.push_back(std::move(rs));
-    }
-    std::sort(row_sigs.begin(), row_sigs.end());
-    for (const auto& rs : row_sigs) sig += "[" + rs + "]";
-    sig += ")|";
-  }
+  const auto state = collectSequentialModelSignature(cell);
+  if (state.empty()) return {};
+  for (const auto& entry : state) sig += entry + ";";
 
-  std::vector<std::string> arc_sigs;
-  for (const sta::TimingArcSet* aset : cell->timingArcSets()) {
-    if (!aset || !aset->from() || !aset->to() || !aset->role()) continue;
-    std::string cond_str;
-    if (const sta::FuncExpr* cond = aset->cond()) {
-      cond_str = cond->to_string();
-    }
-    arc_sigs.push_back(aset->from()->name() + "->" + aset->to()->name() + ":" +
-                       aset->role()->to_string() + ":" +
-                       std::to_string(static_cast<int>(aset->sense())) + ":" + cond_str);
-  }
-  std::sort(arc_sigs.begin(), arc_sigs.end());
-  arc_sigs.erase(std::unique(arc_sigs.begin(), arc_sigs.end()), arc_sigs.end());
-  for (const auto& s : arc_sigs) sig += s + ",";
+  for (const auto& s : collectTimingCheckSignature(cell, "CHK:")) sig += s + ",";
+  for (const auto& s : collectPropagationArcSignature(cell, "ARC:")) sig += s + ",";
+  for (const auto& s : collectThreeStateSignature(cell)) sig += s + ",";
   return sig;
 }
 
@@ -398,12 +481,28 @@ bool evalFuncExprBool(const sta::FuncExpr* expr,
   }
 }
 
+bool hasSequentialTimingCheck(const sta::LibertyCell* cell) {
+  // Width, period and other non-sequential checks also occur on ordinary buffers.
+  for (const auto* set : cell->timingArcSets()) {
+    if (set && isSequentialCheckRole(set->role())) return true;
+  }
+  return false;
+}
+
+bool isOpaqueEtmMacro(const sta::LibertyCell* cell) {
+  return cell && cell->isMacro() && !cell->hasSequentials() && !cell->statetable() && !cell->isClockGate();
+}
+
+bool isSequentialLibertyCell(const sta::LibertyCell* cell) {
+  return cell && (cell->hasSequentials() || cell->hasInferedRegTimingArcs() || hasSequentialTimingCheck(cell));
+}
+
 /// Canonical equivalence signature for single-output combinational cells that is
 /// invariant to the output pin name (e.g., NOR4BX1P4/Z <-> NOR4BX4/Y,
 /// OAI2BB1X4/Z <-> OAI2BB1X6/Y) while strictly preserving exact input pin names
 /// and Boolean function.
 std::string buildSingleOutputCombEquivSignature(const sta::LibertyCell* cell) {
-  if (!cell || cell->hasSequentials() || cell->isClockGate() || isCellThreeState(cell) ||
+  if (!cell || isSequentialLibertyCell(cell) || cell->isClockGate() || hasThreeStateSemantics(cell) ||
       isDelayCellName(cell->name())) {
     return {};
   }
@@ -610,6 +709,39 @@ sta::LibertyCell* OpenStaIncBackend::resolveMasterLibertyCell(MasterId mid, int 
   return mc.lib_cell[0];
 }
 
+void OpenStaIncBackend::syncMasterMetadataToDesign() {
+  std::vector<int8_t> overrides(design_.numMasters(), -1);
+  for (MasterId mid = 0; mid < master_caches_.size() && mid < overrides.size(); ++mid) {
+    const auto& mc = master_caches_[mid];
+    const auto* cell = mc.lib_cell[0] ? mc.lib_cell[0] : (mc.lib_cell[1] ? mc.lib_cell[1] : mc.link_cell);
+    if (!cell || design_.masterName(mid) != cell->name()) continue;
+    overrides[mid] = (mc.is_sequential && !mc.is_clock_gating) ? 1 : 0;
+    if (cell->dontUse()) design_.setDontUseMaster(mid, true);
+  }
+  design_.setMasterSequentialOverrides(this, overrides);
+  published_seq_overrides_ = true;
+}
+
+bool OpenStaIncBackend::isLinkCellCompatible(const sta::LibertyCell* link_cell, const sta::LibertyCell* corner_cell) {
+  if (!link_cell || !corner_cell) return false;
+  // Opaque ETMs may split or prune sequential checks by corner. equivCells
+  // compares all arcs for functionless cells, so compare the arc classes separately.
+  const bool include_sequential_checks = !isOpaqueEtmMacro(link_cell);
+  if (!sta::equivCellPorts(link_cell, corner_cell) || !sta::equivCellFuncs(link_cell, corner_cell) ||
+      !sta::equivCellSequentials(link_cell, corner_cell) ||
+      hasThreeStateSemantics(link_cell) != hasThreeStateSemantics(corner_cell) ||
+      collectThreeStateSignature(link_cell) != collectThreeStateSignature(corner_cell) ||
+      isSequentialLibertyCell(link_cell) != isSequentialLibertyCell(corner_cell) ||
+      link_cell->hasSequentials() != corner_cell->hasSequentials() ||
+      link_cell->isClockGate() != corner_cell->isClockGate() ||
+      link_cell->isMacro() != corner_cell->isMacro() ||
+      collectSequentialModelSignature(link_cell) != collectSequentialModelSignature(corner_cell) ||
+      collectTimingCheckSignature(link_cell, "", include_sequential_checks) !=
+          collectTimingCheckSignature(corner_cell, "", include_sequential_checks) ||
+      collectPropagationArcSignature(link_cell) != collectPropagationArcSignature(corner_cell)) return false;
+  return !link_cell->isClockGate() || buildIcgEquivSignature(link_cell) == buildIcgEquivSignature(corner_cell);
+}
+
 void OpenStaIncBackend::buildMasterCaches() {
   master_caches_.clear();
   if (!sta_ || !concrete_net_) return;
@@ -637,58 +769,75 @@ void OpenStaIncBackend::buildMasterCaches() {
   libcell_to_master.reserve(n_masters * 2);
   std::unordered_map<std::string, std::vector<MasterId>> icg_groups;
   std::unordered_map<std::string, std::vector<MasterId>> single_out_comb_groups;
-  std::vector<std::string> master_single_out_sig(n_masters);
+  std::vector<std::string> group_sig(n_masters);
+  std::vector<uint8_t> corner_class_mismatch(n_masters, 0);
 
   for (MasterId mid = 0; mid < n_masters; ++mid) {
     auto& mc = master_caches_[mid];
     const std::string_view mname = design_.masterName(mid);
     if (mname.empty()) continue;
 
-    // Resolve late-corner LibertyCell first from late_scene_, then network fallback
-    sta::LibertyCell* late_cell = nullptr;
-    if (late_scene_) {
-      for (sta::LibertyLibrary* lib : late_scene_->libertyLibraries(sta::MinMax::max())) {
+    // A network-wide lookup can find a cell in any loaded library, including min.
+    const auto scene_cell = [mname](sta::Scene* scene, const sta::MinMax* mode) -> sta::LibertyCell* {
+      if (!scene) return nullptr;
+      // LibertyLibrary::makeSceneMap lets the last definition win.
+      const auto& libs = scene->libertyLibraries(mode);
+      for (auto it = libs.rbegin(); it != libs.rend(); ++it) {
+        auto* lib = *it;
         if (!lib) continue;
-        late_cell = lib->findLibertyCell(mname);
-        if (late_cell) break;
+        if (auto* cell = lib->findLibertyCell(mname)) return cell;
       }
-    }
-    if (!late_cell && config_.link_lib_paths.empty()) {
-      late_cell = concrete_net_->findLibertyCell(mname);
-    }
-    if (!late_cell) continue;
-
-    mc.link_cell = config_.link_lib_paths.empty() ? late_cell : concrete_net_->findLibertyCell(mname);
-    if (!mc.link_cell) mc.link_cell = late_cell;
-    sta::LibertyCell* early_cell = nullptr;
-    if (early_scene_) {
-      early_cell = mc.link_cell->sceneCell(early_scene_, sta::MinMax::min());
-      if (!early_cell) {
-        for (sta::LibertyLibrary* lib : early_scene_->libertyLibraries(sta::MinMax::min())) {
-          if (!lib) continue;
-          early_cell = lib->findLibertyCell(mname);
-          if (early_cell) break;
-        }
-      }
-    }
+      return nullptr;
+    };
+    auto* late_cell = scene_cell(late_scene_, sta::MinMax::max());
+    auto* early_cell = early_scene_ == late_scene_ ? late_cell : scene_cell(early_scene_, sta::MinMax::min());
     if (!early_cell) early_cell = late_cell;
-
     mc.lib_cell[0] = late_cell;
     mc.lib_cell[1] = early_cell;
+    const auto& link_paths = config_.link_lib_paths;
+    mc.link_cell = link_paths.empty() ? late_cell : concrete_net_->findLibertyCell(mname);
+    if (!link_paths.empty() && mc.link_cell &&
+        std::ranges::find(link_paths, mc.link_cell->libertyLibrary()->filename()) == link_paths.end()) {
+      mc.link_cell = nullptr;
+    }
+
+    // Preserve protection flags even when this master has no setup model.
+    if (!late_cell && !early_cell && !mc.link_cell) continue;
+    auto& ports = mc.three_state_ports;
+    const bool late_seq = isSequentialLibertyCell(late_cell);
+    bool mismatch = false;
+    const auto collect_metadata = [&](const sta::LibertyCell* cell) {
+      if (!cell) return;
+      const bool sequential = cell == late_cell ? late_seq : isSequentialLibertyCell(cell);
+      if (late_cell && cell != late_cell) {
+        mismatch |= late_seq != sequential || late_cell->isClockGate() != cell->isClockGate() ||
+                    late_cell->isMacro() != cell->isMacro() || late_cell->hasSequentials() != cell->hasSequentials();
+      }
+      const auto extra = collectThreeStatePorts(cell);
+      ports.insert(ports.end(), extra.begin(), extra.end());
+      mc.is_three_state |= hasThreeStateSemantics(cell);
+      mc.is_sequential |= sequential;
+      mc.is_clock_gating |= cell->isClockGate();
+      mc.is_macro |= cell->isMacro();
+    };
+    collect_metadata(late_cell);
+    if (early_cell != late_cell) collect_metadata(early_cell);
+    if (mc.link_cell != late_cell && mc.link_cell != early_cell) collect_metadata(mc.link_cell);
+    sortUnique(ports);
+    mc.is_three_state |= !ports.empty();
+    if (!late_cell || !mc.link_cell) {
+      mc.equiv_masters = {mid};
+      continue;
+    }
     libcell_to_master[late_cell] = mid;
 
     mc.lib_area = static_cast<double>(late_cell->area());
-    mc.is_buffer = late_cell->isBuffer();
-    mc.is_inverter = late_cell->isInverter();
-    mc.is_sequential = late_cell->hasSequentials();
-    mc.is_clock_gating = late_cell->isClockGate();
-    mc.is_three_state = isCellThreeState(late_cell);
-    mc.lib_name = late_cell->libertyLibrary() ? late_cell->libertyLibrary()->name() : "";
-
-    // Sync Liberty dont_use attribute directly into DesignView!
-    if (late_cell->dontUse()) {
-      design_.setDontUseMaster(mid, true);
+    corner_class_mismatch[mid] = mismatch;
+    if (!mc.is_three_state && !mc.is_sequential && !mc.is_clock_gating && !mc.is_macro && !mismatch) {
+      mc.is_buffer = late_cell->isBuffer();
+      mc.is_inverter = late_cell->isInverter();
     }
+    mc.lib_name = late_cell->libertyLibrary() ? late_cell->libertyLibrary()->name() : "";
 
     // Leakage power in Watts (SI)
     float leak = 0.0f;
@@ -704,12 +853,13 @@ void OpenStaIncBackend::buildMasterCaches() {
       mc.leakage_w = sum / static_cast<double>(late_cell->leakagePowers().size());
     }
 
-    // CMOS series stack depth from output port Boolean function
+    // Compute stack depth from output functions.
     uint32_t max_depth = 1u;
-    sta::LibertyCellPortIterator piter(late_cell);
+    sta::LibertyCellPortBitIterator piter(late_cell);
     while (piter.hasNext()) {
       const sta::LibertyPort* port = piter.next();
-      if (!port || port->isPwrGnd() || !port->function()) continue;
+      if (!port || port->isPwrGnd()) continue;
+      if (!port->function()) continue;
       StackPair dp;
       if (!computeCanonicalUnateStackDepth(port->function(), dp)) {
         dp = computeFuncStackDepth(port->function());
@@ -722,14 +872,41 @@ void OpenStaIncBackend::buildMasterCaches() {
     mc.drive_res_ohm[0] = computeDriveResForCell(late_cell, sta::MinMax::max());
     mc.drive_res_ohm[1] = computeDriveResForCell(early_cell, sta::MinMax::min());
 
+    // Boolean equivalence alone does not preserve three-state enable semantics.
+    if (mc.is_three_state || mc.is_macro || mismatch) continue;
     if (mc.is_clock_gating) {
-      const std::string icg_sig = buildIcgEquivSignature(late_cell);
-      if (!icg_sig.empty()) icg_groups[icg_sig].push_back(mid);
-    } else if (!mc.is_sequential && !mc.is_three_state) {
+      auto sig = buildIcgEquivSignature(late_cell);
+      if (sig.empty()) continue;
+      if (early_cell && early_cell != late_cell) {
+        const auto early_sig = buildIcgEquivSignature(early_cell);
+        if (early_sig.empty()) continue;
+        sig += "|E:" + early_sig;
+      }
+      icg_groups[sig].push_back(mid);
+      group_sig[mid] = std::move(sig);
+    } else if (mc.is_sequential) {
+      // Each corner must identify the state and how it drives every output bit.
+      if (!late_cell->hasSequentials() || !hasAllOutputFunctions(late_cell) ||
+          (early_cell && (!early_cell->hasSequentials() || !hasAllOutputFunctions(early_cell)))) {
+        continue;
+      }
+      // Launch arcs alone must never make an unchecked sequential cell resizable.
+      const bool separate_early = early_cell && early_cell != late_cell;
+      auto append = [&](const std::vector<std::string>& entries) {
+        mc.check_sig.insert(mc.check_sig.end(), entries.begin(), entries.end());
+      };
+      mc.check_sig = collectTimingCheckSignature(late_cell, "L:");
+      if (separate_early) append(collectTimingCheckSignature(early_cell, "E:"));
+      if (mc.check_sig.empty()) continue;
+      append(collectSequentialModelSignature(late_cell, "LS:"));
+      if (separate_early) append(collectSequentialModelSignature(early_cell, "ES:"));
+      append(collectPropagationArcSignature(late_cell, "LA:"));
+      if (separate_early) append(collectPropagationArcSignature(early_cell, "EA:"));
+    } else {
       std::string comb_sig = buildSingleOutputCombEquivSignature(late_cell);
       if (!comb_sig.empty()) {
         single_out_comb_groups[comb_sig].push_back(mid);
-        master_single_out_sig[mid] = std::move(comb_sig);
+        group_sig[mid] = std::move(comb_sig);
       }
     }
   }
@@ -739,30 +916,36 @@ void OpenStaIncBackend::buildMasterCaches() {
     auto& mc = master_caches_[mid];
     sta::LibertyCell* lcell = mc.lib_cell[0];
     if (!lcell) continue;
+    if (!mc.link_cell || mc.is_three_state || mc.is_macro || corner_class_mismatch[mid] ||
+        (mc.is_sequential && !mc.is_clock_gating && mc.check_sig.empty())) {
+      mc.equiv_masters = {mid};
+      continue;
+    }
 
     std::vector<MasterId> eq;
     if (mc.is_clock_gating) {
       // Clock-gating cells must satisfy full semantic equivalence (port roles/functions,
       // latch polarity, Sequential/Statetable transitions, and timing arcs). Never bypass
       // via sta_->equivCells(), which can group incompatible ICG state-table polarities.
-      const std::string icg_sig = buildIcgEquivSignature(lcell);
-      if (!icg_sig.empty()) {
-        auto git = icg_groups.find(icg_sig);
-        if (git != icg_groups.end() && !git->second.empty()) {
-          eq = git->second;
-        }
-      }
+      if (auto it = icg_groups.find(group_sig[mid]); it != icg_groups.end()) eq = it->second;
     } else {
       if (sta::LibertyCellSeq* seq = sta_->equivCells(lcell)) {
         for (sta::LibertyCell* ec : *seq) {
           auto it = libcell_to_master.find(ec);
-          if (it != libcell_to_master.end() && !master_caches_[it->second].is_clock_gating) {
-            eq.push_back(it->second);
+          if (it == libcell_to_master.end() || corner_class_mismatch[it->second]) continue;
+          const auto& other = master_caches_[it->second];
+          if (other.is_clock_gating || other.is_three_state || other.is_macro || other.is_sequential != mc.is_sequential) continue;
+          if (mc.is_sequential) {
+            if (other.check_sig != mc.check_sig) continue;
+            if (mc.lib_cell[1] && other.lib_cell[1] &&
+                (mc.lib_cell[1] != lcell || other.lib_cell[1] != other.lib_cell[0]) &&
+                !sta::equivCells(mc.lib_cell[1], other.lib_cell[1])) continue;
           }
+          eq.push_back(it->second);
         }
       }
-      if (!master_single_out_sig[mid].empty()) {
-        auto git = single_out_comb_groups.find(master_single_out_sig[mid]);
+      if (!group_sig[mid].empty()) {
+        auto git = single_out_comb_groups.find(group_sig[mid]);
         if (git != single_out_comb_groups.end() && git->second.size() > 1) {
           eq.insert(eq.end(), git->second.begin(), git->second.end());
         }
@@ -818,6 +1001,30 @@ bool OpenStaIncBackend::isMasterClockGating(MasterId master) const {
 
 bool OpenStaIncBackend::isMasterThreeState(MasterId master) const {
   return attached_ && master < master_caches_.size() && master_caches_[master].is_three_state;
+}
+
+bool OpenStaIncBackend::isPinThreeState(PinId pin) const {
+  if (!attached_ || !design_.isPinAlive(pin)) return false;
+  if (design_.pinDir(pin) == PinDir::kInout) return true;
+  if (design_.pinIsIoPort(pin)) return false;
+  const InstId inst = design_.pinInst(pin);
+  if (inst == kInvalidId || !design_.isInstAlive(inst)) return false;
+  const MasterId mid = design_.instMaster(inst);
+  if (mid >= master_caches_.size()) return false;
+  const auto& mc = master_caches_[mid];
+  if (!mc.is_three_state) return false;
+  const auto& ports = mc.three_state_ports;
+  auto matches = [&](std::string_view name) {
+    return std::binary_search(ports.begin(), ports.end(), name);
+  };
+  const auto tname = design_.pinTermName(pin);
+  return matches(tname) ||
+         (tname.find('\\') != std::string_view::npos && matches(unescapePortName(tname))) ||
+         (tname.find_first_of("/[]") != std::string_view::npos && matches(toStaFlatEscapedName(tname)));
+}
+
+bool OpenStaIncBackend::isMasterMacro(MasterId master) const {
+  return attached_ && master < master_caches_.size() && master_caches_[master].is_macro;
 }
 
 float OpenStaIncBackend::masterPinCap(MasterId master, std::string_view term_name, CornerMode mode,

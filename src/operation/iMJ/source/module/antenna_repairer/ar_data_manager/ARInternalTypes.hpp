@@ -263,6 +263,7 @@ struct RoutingLayerInfo
   bool routing_width_legal = true;
   int32_t min_spacing = 1;
   int32_t max_spacing = 1;
+  int32_t max_rule_width = 0;
   int64_t min_area = 0;
   int32_t pitch_x = 1;
   int32_t pitch_y = 1;

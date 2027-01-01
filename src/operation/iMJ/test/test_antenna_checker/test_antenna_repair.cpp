@@ -204,6 +204,7 @@ class AntennaRepairTest
     testTieCellNotSelectedAsDiode();
     testWrongLayerDiodeRejected();
     testSpecialNetRectObstacleNotDoubleShifted();
+    testFollowpinRailObstacleClearance();
     testDiodePGPinShortRejected();
     testCoalescedPRLSpacingReroutesCleanly();
     testRepairRoutingBoundedByDieArea();
@@ -861,6 +862,106 @@ END DESIGN
     }
 
     verifyRoundTripClean(case_dir / "repaired.def", (case_dir / "mj_recheck").string());
+  }
+
+  void testFollowpinRailObstacleClearance()
+  {
+    // The nearest free site for each gate is across the shared VDD rail. Both M1 stubs
+    // must stay on the gate's side, with only 50 DBU of slack on the existing routes.
+    loadCase("followpin", R"(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN followpin ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 28000 14000 ) ;
+ROW lower CORE 0 1000 N DO 14 BY 1 STEP 2000 0 ;
+ROW upper CORE 0 7000 FS DO 14 BY 1 STEP 2000 0 ;
+COMPONENTS 2 ;
+- gate_n GATE_M1 + PLACED ( 2000 1000 ) N ;
+- gate_fs GATE_M1 + PLACED ( 22000 7000 ) FS ;
+END COMPONENTS
+BLOCKAGES 2 ;
+- PLACEMENT RECT ( 0 1000 ) ( 10000 7000 ) ;
+- PLACEMENT RECT ( 16000 7000 ) ( 28000 13000 ) ;
+END BLOCKAGES
+SPECIALNETS 2 ;
+- VDD + USE POWER
+  + ROUTED M1 300 + SHAPE FOLLOWPIN ( 0 7000 ) ( 28000 7000 ) ;
+- VSS + USE GROUND
+  + ROUTED M1 300 + SHAPE FOLLOWPIN ( 0 1000 ) ( 28000 1000 )
+  NEW M1 300 + SHAPE FOLLOWPIN ( 0 13000 ) ( 28000 13000 ) ;
+END SPECIALNETS
+NETS 2 ;
+- net_n ( gate_n A ) + USE SIGNAL
+  + ROUTED M1 ( 3000 4000 ) ( 3000 5300 ) ( 7000 5300 ) ;
+- net_fs ( gate_fs A ) + USE SIGNAL
+  + ROUTED M1 ( 23000 10000 ) ( 23000 8700 ) ( 19000 8700 ) ;
+END NETS
+END DESIGN
+)");
+    auto* design = dmInst->get_idb_design();
+    auto* diode = dmInst->get_idb_layout()->get_cell_master_list()->find_cell_master("ANTENNA_DIODE");
+    require(diode != nullptr, "missing diode master");
+    diode->set_symmetry_x(true);
+
+    std::vector<idb::IdbRect> rails;
+    for (const char* supply : {"VDD", "VSS"}) {
+      auto* net = design->get_special_net_list()->find_net(supply);
+      require(net != nullptr, "missing supply net");
+      for (auto* wire : net->get_wire_list()->get_wire_list()) {
+        for (auto* segment : wire->get_segment_list()) {
+          require(segment->is_follow_pin() && segment->get_point_num() == 2 && segment->get_route_width() == 300,
+                  "expected a two-point 300 DBU FOLLOWPIN rail");
+          const auto rects = segment->get_metal_rects();
+          rails.insert(rails.end(), rects.begin(), rects.end());
+        }
+      }
+    }
+    require(rails.size() == 3, "expected shared VDD and two VSS rails");
+
+    const auto dir = _root / "followpin";
+    const auto step = dir / "repair.step.json";
+    MJI.initMJ({{"-temp_directory_path", (dir / "mj").string()}});
+    require(MJI.repairAntenna({{"-max_iter", 2}, {"-search_radius_um", 30.0}, {"-step_json", step.string()}}),
+            "FOLLOWPIN repair failed");
+    MJI.destroyMJ();
+    const auto result = nlohmann::json::parse(readText(step)).at("antenna_repair");
+    require(result.at("violations_before") > 0 && result.at("violations_after") == 0 && result.at("diodes_inserted") == 2,
+            "expected both rows repaired: " + result.dump());
+
+    auto checkClearance = [&](const idb::IdbRect& rect) {
+      for (const auto& rail : rails) {
+        require(!rectsViolateSpacing(rect, rail, 1000), "M1 signal violated FOLLOWPIN clearance");
+      }
+    };
+    for (const auto& [name, orient] : {std::pair{"net_n", idb::IdbOrient::kN_R0}, std::pair{"net_fs", idb::IdbOrient::kFS_MX}}) {
+      auto* net = design->get_net_list()->find_net(name);
+      require(net != nullptr, "missing repaired net");
+      bool found_diode = false;
+      for (auto* pin : net->get_instance_pin_list()->get_pin_list()) {
+        if (pin->get_instance()->get_cell_master() == diode) {
+          require(pin->get_instance()->get_orient() == orient, "diode placed across the shared rail");
+          checkClearance(*pin->get_bounding_box());
+          found_diode = true;
+        }
+      }
+      require(found_diode, "expected a diode on each repaired net");
+      int edges = 0;
+      for (auto* wire : net->get_wire_list()->get_wire_list()) {
+        for (auto* segment : wire->get_segment_list()) {
+          require(!segment->is_via() && segment->get_layer()->get_name() == "M1", "unexpected layer for M1 repair");
+          segment->for_each_wire_rect([&](size_t, const idb::IdbRect& rect) {
+            ++edges;
+            checkClearance(rect);
+          });
+          if (segment->is_rect()) {
+            checkClearance(segment->get_segment_rect());
+          }
+        }
+      }
+      require(edges > 2, "expected a new M1 stub on each row");
+    }
+    verifyRoundTripClean(dir / "repaired.def", (dir / "mj_recheck").string());
   }
 
   void testDiodePGPinShortRejected()

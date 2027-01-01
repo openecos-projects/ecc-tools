@@ -265,6 +265,11 @@ idb::IdbSpecialNet* resolvePGSpecialNet(idb::IdbDesign* design, idb::IdbTerm* te
   }
   auto* snets = design->get_special_net_list();
   idb::IdbSpecialNet* sn = snets->find_net(term->get_name());
+  if (sn != nullptr &&
+      ((term->is_power() && sn->get_connect_type() == idb::IdbConnectType::kGround) ||
+       (term->is_ground() && sn->get_connect_type() == idb::IdbConnectType::kPower))) {
+    sn = nullptr;
+  }
   if (!sn && term->is_power()) {
     sn = pg_nets.default_pwr;
   } else if (!sn && term->is_ground()) {

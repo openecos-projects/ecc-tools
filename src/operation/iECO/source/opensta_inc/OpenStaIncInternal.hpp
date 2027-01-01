@@ -66,10 +66,6 @@ inline bool isStaFinite(float v) { return std::isfinite(v) && std::abs(v) < kSta
 /// SdcNetwork::parsePath and SPEF reader match flat hierarchical/bus names identically to dbNetwork.
 std::string toStaFlatEscapedName(std::string_view raw_name);
 
-/// Remove DEF backslash escapes (e.g. "din\[0\]" -> "din[0]") for top-level IO port names
-/// so ConcreteNetwork::groupBusPorts groups flat bus bits into SDC bus ports.
-std::string unescapePortName(std::string_view raw_name);
-
 }  // namespace opensta_detail
 
 /// Quiet stderr-only Report for embedded OpenSTA so stdout is never polluted.
@@ -93,6 +89,7 @@ class IecoSta final : public sta::Sta {
 
   // Match Sta::slack's level-bounded update for a non-cached pin query.
   using sta::Sta::findRequired;
+  using sta::Sta::idealClockMode;
 
   IecoStaReport* iecoReport() const { return ieco_report_; }
 
@@ -116,7 +113,7 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
   bool loadMinCornerLiberty(const std::vector<std::string>& min_lib_paths) override;
   bool readSpef(std::string_view spef_path, CornerMode mode) override;
   void setThreadCount(int thread_count) override;
-  void detach() override;
+  void detach() override { detachInternal(/*preserve_owner_slot=*/false); }
   bool isAttached() const override { return attached_; }
   bool hasDualCorner() const override { return dual_corner_; }
   void syncFromAuthoritativeSta() override;
@@ -144,6 +141,7 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
   float pinRequired(PinId pin, CornerMode mode, RiseFall rf) const override;
   float pinSlack(PinId pin, CornerMode mode, RiseFall rf) const override;
   float pinWorstSlack(PinId pin, CornerMode mode) const override;
+  float endpointWorstSlack(PinId pin, CornerMode mode) const override;
   PinPathTiming pinWorstPathTiming(PinId pin, CornerMode mode) const override;
   float pinSlew(PinId pin, CornerMode mode, RiseFall rf) const override;
   float pinMaxSlewLimit(PinId pin) const override;
@@ -166,6 +164,7 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
   bool isEndpointPin(PinId pin) const override;
   bool isStartpointPin(PinId pin) const override;
   bool isClockPin(PinId pin) const override;
+  bool isClockPin(PinId pin, CornerMode mode) const override;
   bool isClockNet(NetId net) const override;
 
   // --- Design / Clock Constraint Queries ---
@@ -185,6 +184,8 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
   bool isMasterSequential(MasterId master) const override;
   bool isMasterClockGating(MasterId master) const override;
   bool isMasterThreeState(MasterId master) const override;
+  bool isPinThreeState(PinId pin) const override;
+  bool isMasterMacro(MasterId master) const override;
   float masterPinCap(MasterId master, std::string_view term_name, CornerMode mode,
                      RiseFall rf) const override;
   float masterDriveResistance(MasterId master, CornerMode mode) const override;
@@ -240,12 +241,30 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
   struct SavedPiElmoreNet {
     std::vector<SavedPiElmoreEntry> entries;
   };
+
+  // Unlike an explicit NetRcTree, SPEF can include pin caps and coupling devices.
+  struct SavedSpefNetwork {
+    struct Node {
+      PinId pin;
+      uint32_t subnode;
+      float ground_cap;
+    };
+    struct Device {
+      uint32_t id, u, v;
+      float value;
+    };
+    bool includes_pin_caps = false;
+    std::vector<Node> nodes;
+    std::unordered_map<uint32_t, std::string> external_nets;
+    std::vector<Device> resistors;
+    std::vector<Device> capacitors;
+  };
   struct SavedRcSnapshot {
     std::shared_ptr<const NetRcTree> rc[2];
     std::shared_ptr<const SavedPiElmoreNet> pi_elmore[2];
     bool has_rc[2] = {false, false};
     bool was_dirty[2] = {false, false};
-    std::shared_ptr<const NetRcTree> spef_net_rc[2];
+    std::shared_ptr<const SavedSpefNetwork> spef_net_rc[2];
     std::vector<SavedPiElmoreEntry> spef_pi_elmore[2];
   };
 
@@ -292,6 +311,7 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
   };
 
   struct TrialFrame {
+    uint64_t synced_topo_seq = 0;
     uint64_t scope_id = 0;
     uint64_t orig_tx_id = 0;
     uint64_t orig_last_ended_tx_id = 0;
@@ -299,6 +319,7 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
     std::vector<SeedPose> seed_poses;
     std::unordered_set<InstId> touched_insts;
     std::unordered_set<NetId> touched_nets;
+    std::unordered_set<NetId> speculative_elmore_nets;
     std::unordered_map<NetId, SavedRcSnapshot> saved_rc;
     std::unordered_map<PinId, SavedPinSlewState> saved_slew_viol;
     std::unordered_map<NetId, bool> saved_cap_viol;
@@ -408,8 +429,11 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
     bool is_sequential = false;
     bool is_clock_gating = false;
     bool is_three_state = false;
+    bool is_macro = false;
     float drive_res_ohm[2] = {0.0f, 0.0f};
     std::string lib_name;
+    std::vector<std::string> three_state_ports;
+    std::vector<std::string> check_sig;
     std::vector<MasterId> equiv_masters;
   };
 
@@ -430,22 +454,27 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
   sta::Instance* buildConcreteNetworkFromDesign(std::string_view top_cell_name);
   void bindInstancePins(InstId iid, sta::Instance* sta_inst);
   void unbindInstancePins(InstId iid);
-  void syncDesignDeltaToSta(const std::unordered_set<InstId>& extra_insts,
+  bool isExplicitLinkLiveInstValid(InstId iid) const;
+  bool validateLiveInstOrDetach(InstId iid);
+  bool syncDesignDeltaToSta(const std::unordered_set<InstId>& extra_insts,
                             const std::unordered_set<NetId>& extra_nets,
-                            bool record_in_trial);
+                            bool record_in_trial, bool allow_fast_swap = true);
   void syncAllDirtyParasiticsToSta(const std::unordered_set<NetId>& extra_nets,
                                    std::unordered_set<NetId>& rc_changed_nets);
   void applyNetRcTreeToParasitics(NetId nid, int corner_idx, sta::Parasitics* parasitics);
   void materializeSpefNetIfNeeded(NetId nid);
   void ensureSeparateEarlyParasitics();
   void invalidateStaNet(NetId nid, bool delete_reduced);
+  void invalidateCachedElmore(NetId nid);
   bool applyFastEquivSwapInPlace(InstId iid, sta::Instance* sinst, MasterId target_mid,
                                  sta::Cell* target_cell, sta::LibertyCell* target_lcell,
                                  bool invalidate_small_input_pi);
   void commitFastEquivSwapInvalidations(const TrialFrame& frame);
 
   // --- Cell Modeling Helpers (OpenStaCellModels.cpp) ---
+  static bool isLinkCellCompatible(const sta::LibertyCell* link_cell, const sta::LibertyCell* corner_cell);
   void buildMasterCaches();
+  void syncMasterMetadataToDesign();
   sta::LibertyCell* linkCell(MasterId mid) const {
     return mid < master_caches_.size() ? master_caches_[mid].link_cell : nullptr;
   }
@@ -463,6 +492,7 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
   void retireStaInstance(sta::Instance* inst) noexcept;
   std::string makeUniqueStaChildName(const std::string& base);
   SavedRcSnapshot captureTrialRcSnapshot(NetId nid) const;
+  void captureCornerSpef(NetId nid, int corner_idx, sta::Parasitics* parasitics, SavedRcSnapshot& snap) const;
   void restoreSpefSnapshotToParasitics(NetId nid, int corner_idx, const SavedRcSnapshot& snap,
                                        sta::Parasitics* parasitics);
   void rebuildGenclkProtectionCache();
@@ -478,6 +508,7 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
   void invalidateGenclksIfInstTouched(const sta::Instance* inst);
   void invalidateGenclksIfInstOrPropCapTouched(const sta::Instance* inst);
   void invalidateGenclksIfNetTouched(const sta::Net* net);
+  bool syncIfTopologyStale() const;
   void ensureTimingUpdated(bool need_requireds) const;
   void runIncrementalUpdateImpl(bool need_requireds);
   bool refreshPinSlewViol(PinId pid);
@@ -506,6 +537,7 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
   sta::Vertex* pinVertex(PinId pin) const;
   PinId lookupPinId(const sta::Pin* pin) const;
   bool isClockNetEffective(NetId nid) const;
+  void detachInternal(bool preserve_owner_slot);
   void clearInternalState();
 
   DesignView& design_;
@@ -513,6 +545,8 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
 
   OpenStaAttachConfig config_;
   bool attached_ = false;
+  bool subscribed_bus_ = false;
+  bool published_seq_overrides_ = false;
   bool dual_corner_ = false;
   bool propagated_clock_ = false;
   bool has_generated_clocks_ = false;

@@ -16,6 +16,7 @@
 // ***************************************************************************************
 #include "LibertyArcSelector.hpp"
 
+#include <algorithm>
 #include <map>
 #include <optional>
 #include <string>
@@ -31,14 +32,10 @@ bool LibertyArcSelector::isClockArcTriggerTrans(TimingCellArc& timing_cell_arc, 
   if (timing_cell_arc.get_timing_arc_list().empty()) {
     return true;
   }
-  TimingArc& timing_arc = timing_cell_arc.get_timing_arc_list().front();
-  if (timing_arc.get_trigger_trans_type() == TransType::kFall) {
-    return input_trans_type == TransType::kFall;
-  }
-  if (timing_arc.get_trigger_trans_type() == TransType::kRise) {
-    return input_trans_type == TransType::kRise;
-  }
-  return input_trans_type == TransType::kRise;
+  return std::ranges::any_of(timing_cell_arc.get_timing_arc_list(), [input_trans_type](const auto& variant) {
+    const auto trigger = variant.get_trigger_trans_type();
+    return trigger == TransType::kNone || trigger == input_trans_type;
+  });
 }
 
 TimingCellArc* LibertyArcSelector::cellArc(Arc& arc)
@@ -111,7 +108,7 @@ std::vector<TimingArc*> LibertyArcSelector::cellCandidates(TimingCellArc& timing
     is_virtual_driver = pin != database.network().pins().end() && pin->second.get_is_port();
   }
   for (TimingArc& timing_arc : timing_cell_arc.get_timing_arc_list()) {
-    if (timing_arc.isThreeStateArc()) {
+    if (timing_cell_arc.get_is_clock_arc() || timing_arc.isThreeStateArc()) {
       const auto trigger = timing_arc.get_trigger_trans_type();
       if (trigger != TransType::kNone && trigger != input_trans_type)
         continue;

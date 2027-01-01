@@ -37,9 +37,9 @@ namespace ista {
 void QorReportWriter::write()
 {
   auto summary = _qor_summary_builder.build(_report_path_selector);
-  auto& [setup_wns_map, setup_tns_map, setup_nvp_map, setup_frequency_map, hold_wns_map, hold_tns_map, hold_nvp_map, group_set, total_setup_tns,
-         total_setup_nvp, total_hold_tns, total_hold_nvp, setup_group_list, hold_group_list, fanout_violations, capacitance_violations, transition_violations,
-         min_period_violations, min_pulse_width_violations, cell_area, leaf_cell_k]
+  auto& [setup_wns_map, setup_tns_map, setup_nvp_map, setup_frequency_map, setup_reg2reg_frequency_map, summary_reg2reg_frequency_mhz, hold_wns_map,
+         hold_tns_map, hold_nvp_map, group_set, total_setup_tns, total_setup_nvp, total_hold_tns, total_hold_nvp, setup_group_list, hold_group_list,
+         fanout_violations, capacitance_violations, transition_violations, min_period_violations, min_pulse_width_violations, cell_area, leaf_cell_k]
       = summary;
   int32_t max_group_length = 20;
   for (std::string group_name : group_set) {
@@ -92,6 +92,8 @@ void QorReportWriter::write()
       output_double(setup_tns_map[group_name], 1);
       json_file << ",\"nvp\":" << setup_nvp_map[group_name] << ",\"frequency_mhz\":";
       output_frequency(setup_frequency_map[group_name]);
+      json_file << ",\"reg2reg_frequency_mhz\":";
+      output_frequency(setup_reg2reg_frequency_map[group_name]);
       json_file << "}";
     };
     auto output_hold = [&](const std::string& group_name) {
@@ -143,6 +145,8 @@ void QorReportWriter::write()
       output_double(total_setup_tns, 1);
       json_file << ",\"nvp\":" << total_setup_nvp << ",\"frequency_mhz\":";
       output_frequency(setup_frequency_map[setup_group_list.front()]);
+      json_file << ",\"reg2reg_frequency_mhz\":";
+      output_frequency(summary_reg2reg_frequency_mhz);
       json_file << "}";
     }
     json_file << ",\"hold\":";

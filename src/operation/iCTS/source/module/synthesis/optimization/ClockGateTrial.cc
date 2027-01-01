@@ -36,6 +36,7 @@
 #include "ClockOptSession.hh"
 #include "ClockOptimizer.hh"
 #include "FastSTALiberty.hh"
+#include "Lib.hh"
 #include "LogTable.hh"
 #include "Logger.hh"
 #include "Monitor.hh"
@@ -252,6 +253,11 @@ auto upgradeSharedClockBuffer(Design& design, ClockLayout& layout, const Design&
     const auto current_cell = FastStaLiberty::extractBufferCell(wrapper, inst->get_cell_master());
     if (!current_cell || !isNonInvertingBufferCell(*current_cell))
       continue;
+    auto* current_lib = wrapper.findLibertyCell(inst->get_cell_master());
+    const bool is_buffer = current_lib != nullptr && current_lib->isBuffer();
+    const bool is_inverter = current_lib != nullptr && current_lib->isInverter();
+    if (current_lib != nullptr && (!is_buffer || is_inverter))
+      continue;
     auto masters = std::vector<std::string>(allowed_buffers.begin(), allowed_buffers.end());
     std::ranges::stable_sort(masters, [&](const auto& a, const auto& b) {
       return wrapper.queryCellOutPinCapTableAxisMax(a).value_or(0.0) < wrapper.queryCellOutPinCapTableAxisMax(b).value_or(0.0);
@@ -261,6 +267,12 @@ auto upgradeSharedClockBuffer(Design& design, ClockLayout& layout, const Design&
     const auto compatible_master = [&](const std::string& master) -> bool {
       if (tried_masters[key].contains(master))
         return false;
+      // Omitted timing_sense can make an inverter's arc appear positive unate.
+      if (current_lib != nullptr) {
+        auto* cand_lib = wrapper.findLibertyCell(master);
+        if (cand_lib == nullptr || cand_lib->isBuffer() != is_buffer || cand_lib->isInverter() != is_inverter)
+          return false;
+      }
       const auto cand_cell = FastStaLiberty::extractBufferCell(wrapper, master);
       if (!cand_cell || !isNonInvertingBufferCell(*cand_cell) || cand_cell->input_port != current_cell->input_port
           || cand_cell->output_port != current_cell->output_port)

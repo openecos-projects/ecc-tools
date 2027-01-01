@@ -16,6 +16,7 @@
 #include <tcl.h>
 
 #include "search/Genclks.hh"
+#include "search/Latches.hh"
 #include "search/Levelize.hh"
 #include "search/Sim.hh"
 #include "search/Tag.hh"
@@ -24,6 +25,7 @@
 #include "sta/Clock.hh"
 #include "sta/ClockLatency.hh"
 #include "sta/CycleAccting.hh"
+#include "sta/Error.hh"
 #include "sta/ExceptionPath.hh"
 #include "sta/GraphDelayCalc.hh"
 #include "sta/Network.hh"
@@ -102,6 +104,74 @@ OpenStaIncBackend::ScopedStaTcl::ScopedStaTcl(sta::Sta* target) : lock(staGlobal
 OpenStaIncBackend::ScopedStaTcl::~ScopedStaTcl() { sta::Sta::setSta(prev_sta); }
 
 namespace {
+
+// Advance the slow pointer every other step of the caller's prevPath walk.
+// A meeting means the caller has already visited the full tail and cycle.
+struct PrevPathCycleGuard {
+  const sta::Path* slow;
+  size_t steps = 0;
+
+  bool reachedCycle(const sta::Path* cur) {
+    ++steps;
+    if ((steps & 1u) == 0u && slow && !slow->isNull()) slow = slow->prevPath();
+    return cur == slow;
+  }
+};
+
+bool isClockedLatchArc(const sta::Path* cur, const sta::TimingRole* role,
+                       const sta::StaState* st) {
+  if (!role || !role->isLatchDtoQ()) return false;
+  const sta::Edge* edge = cur->prevEdge(st);
+  return st->latches() && edge && st->latches()->isLatchDtoQ(edge, cur->mode(st));
+}
+
+bool isIoLaunchPath(const sta::Path* p, const sta::StaState* st) {
+  if (!p || p->isNull() || !st) return false;
+  const sta::Path* cur = p;
+  const sta::Path* start = p;
+  PrevPathCycleGuard guard{p};
+  while (cur) {
+    start = cur;
+    const sta::Path* prev = cur->prevPath();
+    if (!prev || prev->isNull() || prev->isClock(st)) break;
+
+    // PathExpanded starts at a borrowing latch's Q, but traces through an open latch.
+    if (const sta::TimingArc* arc = cur->prevArc(st)) {
+      const sta::TimingRole* role = arc->role();
+      if (role == sta::TimingRole::regClkToQ() || role == sta::TimingRole::latchEnToQ() ||
+          isClockedLatchArc(cur, role, st)) {
+        return false;
+      }
+    }
+    cur = prev;
+    if (guard.reachedCycle(cur)) return false;
+  }
+  if (!start || start->isNull()) return false;
+  if (const sta::Tag* t = start->tag(st); t && t->inputDelay() != nullptr) return true;
+  const sta::Pin* spin = start->pin(st);
+  return spin != nullptr && st->network() && st->network()->isTopLevelPort(spin);
+}
+
+// PathExpanded stops at a clocked D->Q before the first launch boundary.
+// After a register or enable arc it keeps walking the clock path to its root.
+bool canExpandPath(const sta::Path* path, const sta::StaState* st) {
+  if (!path || path->isNull()) return false;
+  PrevPathCycleGuard guard{path};
+  bool found_start = false;
+  while (const sta::Path* prev = path->prevPath()) {
+    if (prev->isNull()) return false;
+    if (!found_start) {
+      const sta::TimingArc* arc = path->prevArc(st);
+      if (!arc || !arc->role()) return false;
+      const sta::TimingRole* role = arc->role();
+      if (isClockedLatchArc(path, role, st)) return true;
+      found_start = role == sta::TimingRole::regClkToQ() || role == sta::TimingRole::latchEnToQ();
+    }
+    path = prev;
+    if (guard.reachedCycle(path)) return false;
+  }
+  return true;
+}
 
 std::string quoteTclWord(std::string_view word) {
   std::string out;
@@ -303,8 +373,20 @@ void OpenStaIncBackend::syncClockNetCacheIfNeeded() {
 // Lifecycle: attachFromOpenSta / loadMinCornerLiberty / readSpef / detach
 // ============================================================================
 
-bool OpenStaIncBackend::attachFromOpenSta(const OpenStaAttachConfig& config) {
-  if (!design_.isAttached()) return false;
+bool OpenStaIncBackend::attachFromOpenSta(const OpenStaAttachConfig& config) try {
+  // Reattachment retains the previous owner slot until the new session commits.
+  struct AttachFailureGuard {
+    OpenStaIncBackend* self;
+    bool committed = false;
+    ~AttachFailureGuard() {
+      if (!committed) self->detach();
+    }
+  } failure_guard{this};
+
+  const bool was_attached = attached_;
+  if (!design_.isAttached()) {
+    return false;
+  }
   if (config.max_lib_paths.empty()) {
     std::cerr << "[iECO-OpenSTA] attachFromOpenSta failed: max_lib_paths is empty\n";
     return false;
@@ -314,13 +396,16 @@ bool OpenStaIncBackend::attachFromOpenSta(const OpenStaAttachConfig& config) {
     std::cerr << "[iECO-OpenSTA] min_sdc_path requires a min Liberty corner\n";
     return false;
   }
-  detach();
+  // Rebuilding the STA session must preserve this view's priority over later views.
+  detachInternal(/*preserve_owner_slot=*/was_attached);
   config_ = config;
   ensureOpenStaProcessInit();
 
   // 1. Initialize per-session Tcl interpreter and OpenSTA instance
   interp_ = Tcl_CreateInterp();
-  if (!interp_) return false;
+  if (!interp_) {
+    return false;
+  }
   if (Tcl_Init(interp_) == TCL_ERROR) {
     // Non-fatal in minimal environments without init.tcl; proceed with core commands.
     Tcl_ResetResult(interp_);
@@ -350,20 +435,18 @@ bool OpenStaIncBackend::attachFromOpenSta(const OpenStaAttachConfig& config) {
   concrete_net_ = dynamic_cast<sta::ConcreteNetwork*>(sta_->network());
   if (!concrete_net_) {
     std::cerr << "[iECO-OpenSTA] unexpected non-ConcreteNetwork inside Sta\n";
-    detach();
     return false;
   }
 
   // A reference netlist may be linked against a typical library while
   // timing uses SS/FF. Load the link cells first, then replace the default
   // scene. The reference is not an extra timing scene or an RC corner.
-  const bool link_first = !config.link_lib_paths.empty() &&
-                          config.link_lib_paths != config.max_lib_paths;
+  const bool has_explicit_link = !config.link_lib_paths.empty();
+  const bool link_first = has_explicit_link && config.link_lib_paths != config.max_lib_paths;
   if (link_first) {
     for (const auto& path : config.link_lib_paths) {
       if (!sta_->readLiberty(path, sta_->cmdScene(), sta::MinMaxAll::all(), true)) {
         std::cerr << "[iECO-OpenSTA] failed to read link Liberty: " << path << "\n";
-        detach();
         return false;
       }
     }
@@ -394,21 +477,18 @@ bool OpenStaIncBackend::attachFromOpenSta(const OpenStaAttachConfig& config) {
     late_scene_ = sta_->findScene("typ");
     early_scene_ = sta_->findScene("min");
     if (!late_scene_ || !early_scene_) {
-      detach();
       return false;
     }
     sta_->setCmdScene(late_scene_);
     for (const auto& path : config.max_lib_paths) {
       if (!load_liberty(path, late_scene_)) {
         std::cerr << "[iECO-OpenSTA] failed to read max Liberty: " << path << "\n";
-        detach();
         return false;
       }
     }
     for (const auto& path : config.min_lib_paths) {
       if (!load_liberty(path, early_scene_)) {
         std::cerr << "[iECO-OpenSTA] failed to read min Liberty: " << path << "\n";
-        detach();
         return false;
       }
     }
@@ -420,13 +500,11 @@ bool OpenStaIncBackend::attachFromOpenSta(const OpenStaAttachConfig& config) {
     late_scene_ = sta_->cmdScene();
     early_scene_ = late_scene_;
     if (!late_scene_) {
-      detach();
       return false;
     }
     for (const auto& path : config.max_lib_paths) {
       if (!load_liberty(path, late_scene_)) {
         std::cerr << "[iECO-OpenSTA] failed to read Liberty: " << path << "\n";
-        detach();
         return false;
       }
     }
@@ -437,13 +515,42 @@ bool OpenStaIncBackend::attachFromOpenSta(const OpenStaAttachConfig& config) {
 
   // 3. Build Master caches BEFORE ConcreteNetwork link so resolveMasterLibertyCell works O(1)
   buildMasterCaches();
-  if (link_first) {
-    for (const auto& mc : master_caches_) {
+  if (has_explicit_link) {
+    std::vector<bool> has_live_inst(master_caches_.size());
+    std::vector<bool> has_live_signal_master(master_caches_.size());
+    for (InstId iid = 0; iid < design_.numInstSlots(); ++iid) {
+      if (!design_.isInstAlive(iid)) continue;
+      const auto mid = design_.instMaster(iid);
+      if (mid >= has_live_inst.size() || has_live_signal_master[mid]) continue;
+      has_live_inst[mid] = true;
+      // Physical-only fillers and taps have no signal pins in DesignView.
+      has_live_signal_master[mid] = std::ranges::any_of(design_.instPins(iid), [&](PinId pin) {
+        return design_.isPinAlive(pin);
+      });
+    }
+    for (MasterId mid = 0; mid < master_caches_.size(); ++mid) {
+      const auto& mc = master_caches_[mid];
+      if (has_live_signal_master[mid] && !mc.link_cell && !mc.lib_cell[0] && !mc.lib_cell[1]) {
+        std::cerr << "[iECO-OpenSTA] live signal master unmodeled in explicit link/corner Liberty: "
+                  << design_.masterName(mid) << "\n";
+        return false;
+      }
+      if (has_live_inst[mid] && ((mc.link_cell && !mc.lib_cell[0]) ||
+                                 (!mc.link_cell && (mc.lib_cell[0] || mc.lib_cell[1])))) {
+        std::cerr << "[iECO-OpenSTA] live master missing from " << (mc.link_cell ? "setup" : "link")
+                  << " Liberty: " << design_.masterName(mid) << "\n";
+        return false;
+      }
       if (mc.link_cell && mc.lib_cell[0] && mc.link_cell != mc.lib_cell[0] &&
-          !sta::equivCells(mc.link_cell, mc.lib_cell[0])) {
+          !isLinkCellCompatible(mc.link_cell, mc.lib_cell[0])) {
         std::cerr << "[iECO-OpenSTA] incompatible link and setup cells: "
                   << mc.link_cell->name() << "\n";
-        detach();
+        return false;
+      }
+      if (dual_corner_ && mc.link_cell && mc.lib_cell[1] && mc.link_cell != mc.lib_cell[1] &&
+          !isLinkCellCompatible(mc.link_cell, mc.lib_cell[1])) {
+        std::cerr << "[iECO-OpenSTA] incompatible link and hold cells: "
+                  << mc.link_cell->name() << "\n";
         return false;
       }
     }
@@ -463,7 +570,6 @@ bool OpenStaIncBackend::attachFromOpenSta(const OpenStaAttachConfig& config) {
 
   if (!sta_->linkDesign(top_name.c_str(), /*make_black_boxes=*/false) || !top_inst_) {
     std::cerr << "[iECO-OpenSTA] linkDesign failed for top=" << top_name << "\n";
-    detach();
     return false;
   }
 
@@ -497,7 +603,6 @@ bool OpenStaIncBackend::attachFromOpenSta(const OpenStaAttachConfig& config) {
   };
   if (!read_constraints(late_scene_, config.sdc_path) ||
       !read_constraints(early_scene_, config.min_sdc_path)) {
-    detach();
     return false;
   }
   sta_->setCmdScene(late_scene_);
@@ -512,11 +617,11 @@ bool OpenStaIncBackend::attachFromOpenSta(const OpenStaAttachConfig& config) {
   if ((!config.spef_path.empty() && !readSpef(config.spef_path, CornerMode::kLate)) ||
       (!early_spef.empty() && !readSpef(early_spef, CornerMode::kEarly))) {
     std::cerr << "[iECO-OpenSTA] failed to read initial SPEF\n";
-    detach();
     return false;
   }
 
   // 7. Initial timing propagation, clock/constraint extraction, and EventBus subscription
+  syncMasterMetadataToDesign();
   if (sta_->search()) {
     sta_->search()->setTrackDirtyEndpoints(true);
   }
@@ -532,8 +637,15 @@ bool OpenStaIncBackend::attachFromOpenSta(const OpenStaAttachConfig& config) {
   reconciled_topo_seq_ = design_.topologyMutationSeq();
   recomputeGlobalMetrics();
 
-  bus_.subscribe(this);
+  if (!subscribed_bus_) {
+    bus_.subscribe(this);
+    subscribed_bus_ = true;
+  }
+  failure_guard.committed = true;
   return true;
+} catch (const sta::Exception& error) {
+  std::cerr << "[iECO-OpenSTA] attachFromOpenSta failed: " << error.what() << "\n";
+  return false;
 }
 
 bool OpenStaIncBackend::loadMinCornerLiberty(const std::vector<std::string>& min_lib_paths) {
@@ -581,76 +693,168 @@ bool OpenStaIncBackend::loadMinCornerLiberty(const std::vector<std::string>& min
   return true;
 }
 
+namespace {
+
+// SpefReader imports standalone R_NET models only at rise/max. Fill missing
+// slots in this store, leaving detailed networks and their reductions alone.
+void populateStandalonePiElmores(sta::Parasitics* store, sta::ConcreteNetwork* network,
+                                 std::span<sta::Net* const> nets) {
+  if (!network) return;
+  for (sta::Net* snet : nets) {
+    if (!snet || store->findParasiticNetwork(snet)) continue;
+    const auto* drivers = network->drivers(snet);
+    if (!drivers || drivers->empty()) continue;
+    std::vector<const sta::Pin*> loads;
+    bool loads_collected = false;
+    for (const sta::Pin* dpin : *drivers) {
+      if (!dpin) continue;
+      const auto* src_pi = store->findPiElmore(dpin, sta::RiseFall::rise(), sta::MinMax::max());
+      if (!src_pi || store->isReducedParasiticNetwork(src_pi)) continue;
+
+      bool any_missing = false;
+      for (const auto* rf : sta::RiseFall::range()) {
+        for (const auto* mm : sta::MinMax::range()) {
+          if (!store->findPiElmore(dpin, rf, mm)) {
+            any_missing = true;
+            break;
+          }
+        }
+        if (any_missing) break;
+      }
+      if (!any_missing) continue;
+      if (!loads_collected) {
+        std::unique_ptr<sta::NetConnectedPinIterator> pit(network->connectedPinIterator(snet));
+        while (pit->hasNext()) {
+          const auto* pin = pit->next();
+          if (pin && network->isLoad(pin)) loads.push_back(pin);
+        }
+        loads_collected = true;
+      }
+
+      float c2 = 0.0f, rpi = 0.0f, c1 = 0.0f;
+      store->piModel(src_pi, c2, rpi, c1);
+      std::vector<std::pair<const sta::Pin*, float>> elmores;
+      elmores.reserve(loads.size());
+      for (const sta::Pin* load : loads) {
+        float delay = 0.0f;
+        bool exists = false;
+        store->findElmore(src_pi, load, delay, exists);
+        if (exists) elmores.emplace_back(load, delay);
+      }
+      for (const auto* rf : sta::RiseFall::range()) {
+        for (const auto* mm : sta::MinMax::range()) {
+          if (store->findPiElmore(dpin, rf, mm)) continue;
+          auto* copy = store->makePiElmore(dpin, rf, mm, c2, rpi, c1);
+          if (!copy) continue;
+          store->setIsReducedParasiticNetwork(copy, false);
+          for (const auto& [load, delay] : elmores) store->setElmore(copy, load, delay);
+        }
+      }
+    }
+  }
+}
+
+}  // namespace
+
 bool OpenStaIncBackend::readSpef(std::string_view spef_path, CornerMode mode) {
   if (!attached_ || !sta_ || !top_inst_ || spef_path.empty()) return false;
   if (!std::filesystem::exists(std::string(spef_path))) return false;
 
   sta::Scene* target_scene = sceneFor(mode);
-  const sta::MinMaxAll* mm = sta::MinMaxAll::all();
-  if (mode == CornerMode::kEarly && !dual_corner_) {
-    ensureSeparateEarlyParasitics();
-    mm = sta::MinMaxAll::min();
-  } else if (mode == CornerMode::kEarly && dual_corner_) {
-    ensureSeparateEarlyParasitics();
-    mm = sta::MinMaxAll::all();
+  const sta::MinMaxAll* mm =
+      (mode == CornerMode::kEarly && !dual_corner_) ? sta::MinMaxAll::min() : sta::MinMaxAll::all();
+
+  // OpenSTA can finish several nets before reporting a syntax error. Keep
+  // the named store unbound so neither live corner sees a partial read.
+  constexpr const char* kStagingName = "ieco_spef_staging";
+  sta::Parasitics* staging = sta_->makeConcreteParasitics(kStagingName, "");
+  if (!staging) return false;
+  struct StagingClearGuard {
+    sta::Parasitics* store;
+    ~StagingClearGuard() {
+      if (store) store->clear();
+    }
+  } clear_staging{staging};
+
+  // Reducing at read time discards the network and folds the original pin
+  // caps into the Pi model. Keep the wire data across ECO load changes.
+  bool ok = false;
+  bool threw = false;
+  try {
+    ok = sta_->readSpef(kStagingName, spef_path, top_inst_, target_scene, mm,
+                        /*pin_cap_included=*/false,
+                        /*keep_coupling_caps=*/false,
+                        /*coupling_cap_factor=*/1.0f,
+                        /*reduce=*/false);
+  } catch (const sta::Exception& error) {
+    std::cerr << "[iECO-OpenSTA] readSpef failed: " << error.what() << "\n";
+    ok = false;
+    threw = true;
+  }
+  if (!ok) {
+    if (!threw) {
+      // Sta::readSpef calls delaysInvalid() on a normal false return.
+      metrics_dirty_ = true;
+      requireds_dirty_ = true;
+      rollback_baseline_valid_ = false;
+    }
+    return false;
   }
 
-  // A named read in OpenSTA populates the named store, independently of
-  // the scene argument. Select the object actually bound to this corner.
-  const auto* store = target_scene->parasitics(toStaMinMax(mode));
-  if (!store) return false;
-  const std::string sp_name(store->name());
-  const bool ok = sta_->readSpef(sp_name, spef_path, top_inst_, target_scene, mm,
-                                 /*pin_cap_included=*/false,
-                                 /*keep_coupling_caps=*/false,
-                                 /*coupling_cap_factor=*/1.0f,
-                                 /*reduce=*/false);
-  if (ok) {
-    had_spef_loaded_ = true;
-    late_parasitics_ = late_scene_->parasitics(sta::MinMax::max());
-    early_parasitics_ = early_scene_->parasitics(sta::MinMax::min());
-    const int cm_start = (mode == CornerMode::kEarly && split_corner_parasitics_) ? 1 : 0;
-    const int cm_end = (mode == CornerMode::kLate && !split_corner_parasitics_) ? 2 : (cm_start + 1);
-    sta::Parasitics* loaded_par = (mode == CornerMode::kLate) ? late_parasitics_ : early_parasitics_;
-    if (loaded_par) {
-      for (NetId nid = 0; nid < net_to_sta_.size(); ++nid) {
-        sta::Net* snet = net_to_sta_[nid];
-        if (!snet) continue;
-        bool has_spef_on_net = (loaded_par->findParasiticNetwork(snet) != nullptr);
-        if (!has_spef_on_net && concrete_net_) {
-          if (sta::PinSet* drvrs = concrete_net_->drivers(snet)) {
-            for (const sta::Pin* dpin : *drvrs) {
-              if (loaded_par->findPiElmore(dpin, sta::RiseFall::rise(), sta::MinMax::max()) ||
-                  loaded_par->findPiElmore(dpin, sta::RiseFall::rise(), sta::MinMax::min())) {
-                has_spef_on_net = true;
-                break;
-              }
-            }
-          }
-        }
-        if (has_spef_on_net) {
-          for (int c = cm_start; c < cm_end; ++c) {
-            rc_trees_[c][nid].reset();
-            pi_elmore_backups_[c][nid].reset();
-            has_rc_tree_[c][nid] = 0;
-            rc_dirty_[c][nid] = 0;
-          }
+  if (mode == CornerMode::kEarly) ensureSeparateEarlyParasitics();
+  sta::Parasitics* target_store = target_scene->parasitics(toStaMinMax(mode));
+  if (!target_store) return false;
+  const int target_c = (mode == CornerMode::kEarly && split_corner_parasitics_) ? 1 : 0;
+  const bool shared_store = !split_corner_parasitics_;
+
+  populateStandalonePiElmores(staging, concrete_net_, net_to_sta_);
+  auto hasAnyParasitic = [&](sta::Parasitics* par, sta::Net* snet) {
+    if (par->findParasiticNetwork(snet)) return true;
+    const auto* drivers = concrete_net_ ? concrete_net_->drivers(snet) : nullptr;
+    if (!drivers) return false;
+    for (const sta::Pin* dpin : *drivers) {
+      if (!dpin) continue;
+      for (const auto* rf : sta::RiseFall::range()) {
+        for (const auto* m : sta::MinMax::range()) {
+          if (par->findPiElmore(dpin, rf, m)) return true;
         }
       }
     }
-    sta_->delaysInvalid();
-    if (has_generated_clocks_) {
-      invalidateGenclksAndArrivals();
-    } else {
-      genclk_cache_.clear();
-    }
-    metrics_dirty_ = true;
-    requireds_dirty_ = true;
-    drv_sets_dirty_ = true;
-    rollback_baseline_valid_ = false;
-    invalidateEndpointCache();
+    return false;
+  };
+  for (NetId nid = 0; nid < net_to_sta_.size(); ++nid) {
+    sta::Net* snet = net_to_sta_[nid];
+    if (!snet || !hasAnyParasitic(staging, snet)) continue;
+    SavedRcSnapshot snap;
+    captureCornerSpef(nid, target_c, staging, snap);
+    restoreSpefSnapshotToParasitics(nid, target_c, snap, target_store);
+
+    // Supersede both committed trees and pending edits on replaced nets only.
+    auto clearTree = [&](int c) {
+      has_rc_tree_[c][nid] = 0;
+      rc_trees_[c][nid].reset();
+      pi_elmore_backups_[c][nid].reset();
+      rc_dirty_[c][nid] = 0;
+    };
+    clearTree(target_c);
+    if (shared_store) clearTree(1);
   }
-  return ok;
+
+  had_spef_loaded_ = true;
+  late_parasitics_ = late_scene_->parasitics(sta::MinMax::max());
+  early_parasitics_ = early_scene_->parasitics(sta::MinMax::min());
+  sta_->delaysInvalid();
+  if (has_generated_clocks_) {
+    invalidateGenclksAndArrivals();
+  } else {
+    genclk_cache_.clear();
+  }
+  metrics_dirty_ = true;
+  requireds_dirty_ = true;
+  drv_sets_dirty_ = true;
+  rollback_baseline_valid_ = false;
+  invalidateEndpointCache();
+  return true;
 }
 
 void OpenStaIncBackend::setThreadCount(int thread_count) {
@@ -660,11 +864,18 @@ void OpenStaIncBackend::setThreadCount(int thread_count) {
   config_.thread_count = thread_count;
 }
 
-void OpenStaIncBackend::detach() {
-  if (attached_) {
-    bus_.unsubscribe(this);
-    attached_ = false;
+void OpenStaIncBackend::detachInternal(bool preserve_owner_slot) {
+  if (!preserve_owner_slot) {
+    if (published_seq_overrides_) {
+      design_.clearMasterSequentialOverrides(this);
+      published_seq_overrides_ = false;
+    }
+    if (subscribed_bus_) {
+      bus_.unsubscribe(this);
+      subscribed_bus_ = false;
+    }
   }
+  attached_ = false;
   clearInternalState();
   {
     std::lock_guard<std::recursive_mutex> lk(staGlobalMutex());
@@ -684,6 +895,11 @@ void OpenStaIncBackend::syncFromAuthoritativeSta() {
   // Consume logged topology mutations and reconcile any paused-callback edits or reclaimed slots
   // before refreshing authoritative timing so reconciled_topo_seq_ never skips unapplied edits.
   reconcileReclaimedSlots();
+  if (!attached_ || !sta_) return;
+  if (!config_.link_lib_paths.empty()) {
+    for (InstId iid = 0; iid < design_.numInstSlots(); ++iid)
+      if (!validateLiveInstOrDetach(iid)) return;
+  }
   pullDesignLimitsAndClocks();
   refreshGeneratedClockMastersAndWaveforms();
   sta_->updateTiming(/*full=*/true);
@@ -773,7 +989,8 @@ void OpenStaIncBackend::pullDesignLimitsAndClocks() {
 
   // Sync any Liberty/SDC set_dont_use marks into DesignView
   for (MasterId mid = 0; mid < master_caches_.size(); ++mid) {
-    if (sta::LibertyCell* lc = master_caches_[mid].lib_cell[0]; lc && lc->dontUse()) {
+    const auto* lc = master_caches_[mid].lib_cell[0];
+    if (lc && lc->dontUse() && design_.masterName(mid) == lc->name()) {
       design_.setDontUseMaster(mid, true);
     }
   }
@@ -926,88 +1143,84 @@ OpenStaIncBackend::SavedRcSnapshot OpenStaIncBackend::captureTrialRcSnapshot(Net
   if (!had_spef_loaded_ || !concrete_net_ || nid >= net_to_sta_.size() || !net_to_sta_[nid]) {
     return snap;
   }
-  sta::Net* snet = net_to_sta_[nid];
-  auto captureCornerSpef = [&](int c, sta::Parasitics* parasitics) {
-    if (!parasitics || snap.has_rc[c]) return;
-    if (sta::Parasitic* pnet = parasitics->findParasiticNetwork(snet)) {
-      auto tree = std::make_shared<NetRcTree>();
-      tree->net = nid;
-      std::unordered_map<const sta::ParasiticNode*, uint32_t> node_idx;
-      const auto pnodes = parasitics->nodes(pnet);
-      tree->node_pins.reserve(pnodes.size());
-      tree->node_cap_f.reserve(pnodes.size());
-      for (const sta::ParasiticNode* pn : pnodes) {
-        if (!pn) continue;
-        const uint32_t idx = static_cast<uint32_t>(tree->node_pins.size());
-        node_idx.emplace(pn, idx);
-        const sta::Pin* spin = parasitics->pin(pn);
-        tree->node_pins.push_back(spin ? lookupPinId(spin) : kInvalidId);
-        tree->node_cap_f.push_back(static_cast<double>(parasitics->nodeGndCap(pn)));
-      }
-      for (const sta::ParasiticResistor* r : parasitics->resistors(pnet)) {
-        if (!r) continue;
-        auto it1 = node_idx.find(parasitics->node1(r));
-        auto it2 = node_idx.find(parasitics->node2(r));
-        if (it1 != node_idx.end() && it2 != node_idx.end()) {
-          tree->segments.push_back({it1->second, it2->second,
-                                    static_cast<double>(parasitics->value(r)), 0.0});
-        }
-      }
-      for (const sta::ParasiticCapacitor* cap : parasitics->capacitors(pnet)) {
-        if (!cap) continue;
-        const double cv = static_cast<double>(parasitics->value(cap)) *
-                          static_cast<double>(parasitics->couplingCapFactor());
-        auto it1 = node_idx.find(parasitics->node1(cap));
-        auto it2 = node_idx.find(parasitics->node2(cap));
-        if (it1 != node_idx.end()) tree->node_cap_f[it1->second] += cv;
-        if (it2 != node_idx.end()) tree->node_cap_f[it2->second] += cv;
-      }
-      if (!tree->node_pins.empty() || !tree->segments.empty()) {
-        snap.spef_net_rc[c] = std::move(tree);
-      }
-      return;
-    }
-    // SPEF loaded with reduce=true stores reduced PiElmore per driver pin instead of ParasiticNetwork.
-    if (sta::PinSet* drvrs = concrete_net_->drivers(snet)) {
-      std::vector<std::pair<PinId, const sta::Pin*>> load_pins;
-      std::unique_ptr<sta::NetConnectedPinIterator> pit(concrete_net_->connectedPinIterator(snet));
-      while (pit->hasNext()) {
-        const sta::Pin* p = pit->next();
-        if (p && concrete_net_->isLoad(p)) {
-          const PinId lpid = lookupPinId(p);
-          if (lpid != kInvalidId) load_pins.emplace_back(lpid, p);
-        }
-      }
-      for (const sta::Pin* dpin : *drvrs) {
-        if (!dpin) continue;
-        const PinId dpid = lookupPinId(dpin);
-        if (dpid == kInvalidId) continue;
-        for (const sta::RiseFall* rf : sta::RiseFall::range()) {
-          for (const sta::MinMax* mm : sta::MinMax::range()) {
-            sta::Parasitic* pi = parasitics->findPiElmore(dpin, rf, mm);
-            if (!pi) continue;
-            SavedPiElmoreEntry ent;
-            ent.drvr_pin = dpid;
-            ent.rf_idx = rf->index();
-            ent.mm_idx = mm->index();
-            parasitics->piModel(pi, ent.c2, ent.rpi, ent.c1);
-            for (const auto& [lpid, lspin] : load_pins) {
-              float elmore = 0.0f;
-              bool exists = false;
-              parasitics->findElmore(pi, lspin, elmore, exists);
-              if (exists) ent.load_elmores.emplace_back(lpid, elmore);
-            }
-            snap.spef_pi_elmore[c].push_back(std::move(ent));
-          }
-        }
-      }
-    }
-  };
-  captureCornerSpef(0, late_parasitics_);
-  if (split_corner_parasitics_ && early_parasitics_ && early_parasitics_ != late_parasitics_) {
-    captureCornerSpef(1, early_parasitics_);
+  captureCornerSpef(nid, 0, late_parasitics_, snap);
+  if (split_corner_parasitics_ && early_parasitics_ != late_parasitics_) {
+    captureCornerSpef(nid, 1, early_parasitics_, snap);
   }
   return snap;
+}
+
+void OpenStaIncBackend::captureCornerSpef(NetId nid, int c, sta::Parasitics* parasitics,
+                                          SavedRcSnapshot& snap) const {
+  if (!parasitics || snap.has_rc[c] || snap.was_dirty[c]) return;
+  sta::Net* snet = net_to_sta_[nid];
+  if (const auto* pnet = parasitics->findParasiticNetwork(snet)) {
+    auto network = std::make_shared<SavedSpefNetwork>();
+    network->includes_pin_caps = parasitics->includesPinCaps(pnet);
+    std::unordered_map<const sta::ParasiticNode*, uint32_t> node_idx;
+    const auto nodes = parasitics->nodes(pnet);
+    network->nodes.reserve(nodes.size());
+    node_idx.reserve(nodes.size());
+    for (const auto* node : nodes) {
+      const auto idx = static_cast<uint32_t>(network->nodes.size());
+      node_idx.emplace(node, idx);
+      const auto* pin = parasitics->pin(node);
+      network->nodes.push_back({lookupPinId(pin), parasitics->netId(node), parasitics->nodeGndCap(node)});
+      if (!pin && parasitics->isExternal(node)) {
+        const auto* other = parasitics->net(node, concrete_net_);
+        network->external_nets.emplace(idx, concrete_net_->name(other));
+      }
+    }
+    auto saveDevices = [&](const auto& devices, auto& saved) {
+      saved.reserve(devices.size());
+      for (const auto* device : devices) {
+        saved.push_back({parasitics->id(device), node_idx.at(parasitics->node1(device)),
+                         node_idx.at(parasitics->node2(device)), parasitics->value(device)});
+      }
+    };
+    saveDevices(parasitics->resistors(pnet), network->resistors);
+    saveDevices(parasitics->capacitors(pnet), network->capacitors);
+    snap.spef_net_rc[c] = std::move(network);
+    return;  // Regenerate cached reductions from the detailed network on demand.
+  }
+  // R_NET has no detailed network. Preserve every driver model and its load delays.
+  if (sta::PinSet* drvrs = concrete_net_->drivers(snet)) {
+    std::vector<std::pair<PinId, const sta::Pin*>> load_pins;
+    for (const sta::Pin* dpin : *drvrs) {
+      if (!dpin) continue;
+      const PinId dpid = lookupPinId(dpin);
+      if (dpid == kInvalidId) continue;
+      for (const sta::RiseFall* rf : sta::RiseFall::range()) {
+        for (const sta::MinMax* mm : sta::MinMax::range()) {
+          sta::Parasitic* pi = parasitics->findPiElmore(dpin, rf, mm);
+          if (!pi) continue;
+          if (snap.spef_pi_elmore[c].empty()) {
+            std::unique_ptr<sta::NetConnectedPinIterator> pit(concrete_net_->connectedPinIterator(snet));
+            while (pit->hasNext()) {
+              const sta::Pin* p = pit->next();
+              if (p && concrete_net_->isLoad(p)) {
+                const PinId lpid = lookupPinId(p);
+                if (lpid != kInvalidId) load_pins.emplace_back(lpid, p);
+              }
+            }
+          }
+          SavedPiElmoreEntry ent;
+          ent.drvr_pin = dpid;
+          ent.rf_idx = rf->index();
+          ent.mm_idx = mm->index();
+          ent.is_reduced = parasitics->isReducedParasiticNetwork(pi);
+          parasitics->piModel(pi, ent.c2, ent.rpi, ent.c1);
+          for (const auto& [lpid, lspin] : load_pins) {
+            float elmore = 0.0f;
+            bool exists = false;
+            parasitics->findElmore(pi, lspin, elmore, exists);
+            if (exists) ent.load_elmores.emplace_back(lpid, elmore);
+          }
+          snap.spef_pi_elmore[c].push_back(std::move(ent));
+        }
+      }
+    }
+  }
 }
 
 void OpenStaIncBackend::restoreSpefSnapshotToParasitics(NetId nid, int corner_idx,
@@ -1015,14 +1228,30 @@ void OpenStaIncBackend::restoreSpefSnapshotToParasitics(NetId nid, int corner_id
                                                         sta::Parasitics* parasitics) {
   if (!parasitics || !concrete_net_ || nid >= net_to_sta_.size() || !net_to_sta_[nid]) return;
   if (snap.has_rc[corner_idx]) return;
-  if (snap.spef_net_rc[corner_idx]) {
-    // Temporarily bind spef_net_rc to reuse applyNetRcTreeToParasitics cleanly, then restore
-    // has_rc_tree_[corner_idx][nid] = 0 so the net remains a pure SPEF-backed net.
-    rc_trees_[corner_idx][nid] = snap.spef_net_rc[corner_idx];
-    has_rc_tree_[corner_idx][nid] = 1;
-    applyNetRcTreeToParasitics(nid, corner_idx, parasitics);
-    rc_trees_[corner_idx][nid].reset();
-    has_rc_tree_[corner_idx][nid] = 0;
+  if (const auto& network = snap.spef_net_rc[corner_idx]) {
+    auto* net = net_to_sta_[nid];
+    parasitics->deleteParasitics(net);
+    auto* pnet = parasitics->makeParasiticNetwork(net, network->includes_pin_caps);
+    std::vector<sta::ParasiticNode*> nodes(network->nodes.size());
+    for (uint32_t i = 0; i < nodes.size(); ++i) {
+      const auto& node = network->nodes[i];
+      if (node.pin != kInvalidId) {
+        if (node.pin >= pin_to_sta_.size() || !pin_to_sta_[node.pin]) continue;
+        nodes[i] = parasitics->ensureParasiticNode(pnet, pin_to_sta_[node.pin], concrete_net_);
+      } else {
+        const auto it = network->external_nets.find(i);
+        auto* owner = it == network->external_nets.end() ? net : concrete_net_->findNet(top_inst_, it->second);
+        if (!owner) continue;
+        nodes[i] = parasitics->ensureParasiticNode(pnet, owner, node.subnode, concrete_net_);
+      }
+      parasitics->incrCap(nodes[i], node.ground_cap);
+    }
+    for (const auto& r : network->resistors) {
+      if (nodes[r.u] && nodes[r.v]) parasitics->makeResistor(pnet, r.id, r.value, nodes[r.u], nodes[r.v]);
+    }
+    for (const auto& cap : network->capacitors) {
+      if (nodes[cap.u] && nodes[cap.v]) parasitics->makeCapacitor(pnet, cap.id, cap.value, nodes[cap.u], nodes[cap.v]);
+    }
     return;
   }
   if (!snap.spef_pi_elmore[corner_idx].empty()) {
@@ -1038,7 +1267,7 @@ void OpenStaIncBackend::restoreSpefSnapshotToParasitics(NetId nid, int corner_id
       sta::Parasitic* pi =
           parasitics->makePiElmore(pin_to_sta_[ent.drvr_pin], rf, mm, ent.c2, ent.rpi, ent.c1);
       if (!pi) continue;
-      parasitics->setIsReducedParasiticNetwork(pi, true);
+      parasitics->setIsReducedParasiticNetwork(pi, ent.is_reduced);
       for (const auto& [lpid, elmore] : ent.load_elmores) {
         if (lpid < pin_to_sta_.size() && pin_to_sta_[lpid]) {
           parasitics->setElmore(pi, pin_to_sta_[lpid], elmore);
@@ -1309,6 +1538,7 @@ void OpenStaIncBackend::rebuildGenclkProtectionCache() {
           for (const sta::RiseFall* rf : sta::RiseFall::range()) {
             for (const sta::MinMax* mm : sta::MinMax::range()) {
               const sta::Path* p = genclks->srcPath(clk, gp, rf, mm);
+              PrevPathCycleGuard guard{p};
               while (p && !p->isNull()) {
                 if (sta::Vertex* pv = p->vertex(sta_.get())) {
                   genclk_cache_.vertices.insert(pv);
@@ -1317,6 +1547,7 @@ void OpenStaIncBackend::rebuildGenclkProtectionCache() {
                   }
                 }
                 p = p->prevPath();
+                if (guard.reachedCycle(p)) break;
               }
             }
           }
@@ -1613,17 +1844,20 @@ void OpenStaIncBackend::markDirtyInst(InstId inst) {
 
 void OpenStaIncBackend::updateIncremental() {
   if (!attached_) return;
-  if (rollback_baseline_valid_ && dirty_insts_.empty() && dirty_nets_.empty()) return;
+  const bool has_unseen_topo = design_.topologyMutationSeq() != reconciled_topo_seq_;
+  if (!has_unseen_topo && rollback_baseline_valid_ && dirty_insts_.empty() && dirty_nets_.empty()) return;
   rollback_baseline_valid_ = false;
   runIncrementalUpdateImpl(/*need_requireds=*/true);
-  if (dirty_insts_.empty() && dirty_nets_.empty() && sta_ && sta_->graph() && sta_->search() &&
-      sta_->search()->requiredsExist()) {
+  if (!attached_) return;
+  if (trial_stack_.empty() && dirty_insts_.empty() && dirty_nets_.empty() && sta_ &&
+      sta_->graph() && sta_->search() && sta_->search()->requiredsExist()) {
     rollback_baseline_valid_ = true;
   }
 }
 
 bool OpenStaIncBackend::canUseReadOnlyBaseline() const {
-  return rollback_baseline_valid_ && dirty_insts_.empty() && dirty_nets_.empty() &&
+  return design_.topologyMutationSeq() == reconciled_topo_seq_ &&
+         rollback_baseline_valid_ && dirty_insts_.empty() && dirty_nets_.empty() &&
          sta_ && sta_->graph() && sta_->search() && sta_->search()->requiredsExist();
 }
 
@@ -1632,7 +1866,7 @@ void OpenStaIncBackend::ensureTimingUpdated(bool need_requireds) const {
   if (!trial_stack_.empty() && trial_stack_.back().used_local_eval) return;
   if (!need_requireds && canUseReadOnlyBaseline()) return;
   auto* self = const_cast<OpenStaIncBackend*>(this);
-  if (self->metrics_dirty_ || (need_requireds && self->requireds_dirty_)) {
+  if (design_.topologyMutationSeq() != reconciled_topo_seq_ || self->metrics_dirty_ || (need_requireds && self->requireds_dirty_)) {
     self->rollback_baseline_valid_ = false;
     self->runIncrementalUpdateImpl(need_requireds);
   }
@@ -1674,12 +1908,20 @@ bool OpenStaIncBackend::refreshPinSlewViol(PinId pid) {
     cached_pin_late_slew_[pid] = {kNegInf, kNegInf};
     return false;
   }
-  const float sr = (late_scene_seq_.size() == 1)
-                       ? readPinSlewDirect(pid, CornerMode::kLate, RiseFall::kRise)
-                       : pinSlew(pid, CornerMode::kLate, RiseFall::kRise);
-  const float sf = (late_scene_seq_.size() == 1)
-                       ? readPinSlewDirect(pid, CornerMode::kLate, RiseFall::kFall)
-                       : pinSlew(pid, CornerMode::kLate, RiseFall::kFall);
+  // Trial edits still differ from the baseline cursor. Read slews directly
+  // without entering public timing queries that call ensureTimingUpdated().
+  auto readLateSlewNoSync = [&](RiseFall rf) -> float {
+    if (late_scene_seq_.size() == 1) {
+      return readPinSlewDirect(pid, CornerMode::kLate, rf);
+    }
+    sta::Vertex* v = pinVertex(pid);
+    if (!v) return 0.0f;
+    const float val = static_cast<float>(
+        sta_->slew(v, toStaRfBoth(rf), scenesFor(CornerMode::kLate), sta::MinMax::max()));
+    return (isStaFinite(val) && val >= 0.0f) ? val : 0.0f;
+  };
+  const float sr = readLateSlewNoSync(RiseFall::kRise);
+  const float sf = readLateSlewNoSync(RiseFall::kFall);
   cached_pin_late_slew_[pid] = {sr, sf};
   const bool slew_changed =
       (std::isfinite(sr) != std::isfinite(prev_slew[0])) ||
@@ -1863,10 +2105,11 @@ void OpenStaIncBackend::refreshDrvSetsIncremental(
 
 MeasuredEndpointPins OpenStaIncBackend::measuredEndpointPins() const {
   MeasuredEndpointPins out;
-  if (!attached_ || !sta_ || (!trial_stack_.empty() && trial_stack_.back().used_local_eval)) {
+  if (!syncIfTopologyStale() || (!trial_stack_.empty() && trial_stack_.back().used_local_eval)) {
     return out;
   }
   ensureTimingUpdated(/*need_requireds=*/true);
+  if (!attached_) return out;
   // Collect identities only when requested. The common sizing and repair path
   // does not allocate sets or perform pin lookups for every timing iteration.
   const_cast<OpenStaIncBackend*>(this)->recomputeGlobalMetrics(&out);
@@ -1890,6 +2133,7 @@ TaggedSnapshot OpenStaIncBackend::collectTaggedChecks(std::span<const PinId> pin
   }
 
   ensureTimingUpdated(/*need_requireds=*/true);
+  if (!attached_) return snap;
   // Report `has_early = true` ONLY when a genuinely distinct min/early library & scene
   // is loaded (`dual_corner_ && early_scene_ != late_scene_`), never via single-corner aliasing.
   sta::Scene* hold_sc = (dual_corner_ && early_scene_ && early_scene_ != late_scene_)
@@ -1934,27 +2178,9 @@ TaggedSnapshot OpenStaIncBackend::collectTaggedChecks(std::span<const PinId> pin
   const sta::MinMaxAll* mm_all = sta::MinMaxAll::all();
   const sta::Search* srch = sta_->search();
 
-  auto isIoLaunchPath = [&](const sta::Path* p) -> bool {
-    if (!p || !sta_) return false;
-    const sta::Path* cur = p;
-    const sta::Path* start = cur;
-    while (cur) {
-      start = cur;
-      const sta::Path* prev = cur->prevPath();
-      if (!prev || prev->isClock(sta_.get())) break;
-      cur = prev;
-    }
-    if (!start) return false;
-    if (const sta::Tag* t = start->tag(sta_.get())) {
-      if (t->inputDelay() != nullptr) return true;
-    }
-    const sta::Pin* spin = start->pin(sta_.get());
-    return spin != nullptr && sta_->network() && sta_->network()->isTopLevelPort(spin);
-  };
-
   auto classifyGroup = [&](PinId pid, sta::PathEnd* pe, const std::string& lclk,
                            const std::string& cclk) -> std::string {
-    const bool io_launch = isIoLaunchPath(pe->path());
+    const bool io_launch = isIoLaunchPath(pe->path(), sta_.get());
     const bool io_cap =
         design_.pinIsIoPort(pid) || pe->type() == sta::PathEnd::Type::output_delay;
     const InstId inst = design_.pinInst(pid);
@@ -2238,21 +2464,7 @@ void OpenStaIncBackend::recomputeGlobalMetrics(MeasuredEndpointPins* measured) {
           : st(s), setup_sc(ss), hold_sc_ptr(hs) {}
       sta::PathEndVisitor* copy() const override { return new EndSlackCollector(*this); }
       bool isIoLaunch(const sta::Path* p) const {
-        if (!p || !st) return false;
-        const sta::Path* cur = p;
-        const sta::Path* start = cur;
-        while (cur) {
-          start = cur;
-          const sta::Path* prev = cur->prevPath();
-          if (!prev || prev->isClock(st)) break;
-          cur = prev;
-        }
-        if (!start) return false;
-        if (const sta::Tag* t = start->tag(st)) {
-          if (t->inputDelay() != nullptr) return true;
-        }
-        const sta::Pin* spin = start->pin(st);
-        return spin != nullptr && st->network() && st->network()->isTopLevelPort(spin);
+        return isIoLaunchPath(p, st);
       }
       uint8_t classifyPathGroup(sta::PathEnd* path_end) const {
         const auto ptype = path_end->type();
@@ -2643,6 +2855,57 @@ void OpenStaIncBackend::recomputeGlobalMetrics(MeasuredEndpointPins* measured) {
   cached_metrics_ = m;
 }
 
+namespace {
+// Collection advances its cursor even on overflow. Keep the baseline cursor
+// unchanged until sync succeeds, and throughout a speculative trial.
+bool collectUnseenTopology(const DesignView& design, uint64_t since, std::unordered_set<InstId>& insts,
+                           std::unordered_set<NetId>& nets, std::vector<uint8_t>& clock_flags) {
+  if (since == design.topologyMutationSeq()) return true;
+  std::vector<InstId> mut_insts;
+  std::vector<NetId> mut_nets;
+  if (!design.collectTopologyMutationsSince(since, mut_insts, mut_nets)) return false;
+  insts.insert(mut_insts.begin(), mut_insts.end());
+  for (NetId nid : mut_nets) {
+    nets.insert(nid);
+    if (nid >= clock_flags.size()) continue;
+    if (design.isNetAlive(nid) && design.isClockNet(nid)) clock_flags[nid] |= kDvClkNetBit;
+    else clock_flags[nid] &= static_cast<uint8_t>(~kDvClkNetBit);
+  }
+  return true;
+}
+}  // namespace
+
+bool OpenStaIncBackend::syncIfTopologyStale() const {
+  if (!attached_ || !sta_) return false;
+  auto* self = const_cast<OpenStaIncBackend*>(this);
+  const auto seq = design_.topologyMutationSeq();
+  if (trial_stack_.empty()) {
+    if (seq == reconciled_topo_seq_) return true;
+    self->rollback_baseline_valid_ = false;
+    self->runIncrementalUpdateImpl(/*need_requireds=*/false);
+    return attached_ && sta_ != nullptr;
+  }
+
+  auto& frame = self->trial_stack_.back();
+  if (seq == frame.synced_topo_seq) return true;
+  std::unordered_set<InstId> insts;
+  std::unordered_set<NetId> nets;
+  if (!collectUnseenTopology(design_, frame.synced_topo_seq, insts, nets, self->cached_is_clk_net_)) {
+    frame.requires_full_timing = true;
+    for (InstId iid = 0; iid < std::max<size_t>(design_.numInstSlots(), inst_to_sta_.size()); ++iid)
+      insts.insert(iid);
+    for (NetId nid = 0; nid < std::max<size_t>(design_.numNetSlots(), net_to_sta_.size()); ++nid)
+      nets.insert(nid);
+  }
+  frame.touched_insts.insert(insts.begin(), insts.end());
+  frame.touched_nets.insert(nets.begin(), nets.end());
+  frame.sta_mutated_in_trial = true;
+  // Explicit link validation may detach and discard all trial frames.
+  if (!self->syncDesignDeltaToSta(insts, nets, /*record_in_trial=*/true) || !attached_ || !sta_) return false;
+  frame.synced_topo_seq = seq;
+  return true;
+}
+
 void OpenStaIncBackend::runIncrementalUpdateImpl(bool need_requireds) {
   if (!attached_ || !sta_) return;
 
@@ -2651,6 +2914,14 @@ void OpenStaIncBackend::runIncrementalUpdateImpl(bool need_requireds) {
   const size_t prev_net_slots = net_to_sta_.size();
   std::unordered_set<NetId> touched_nets = dirty_nets_;
   std::unordered_set<InstId> touched_insts = dirty_insts_;
+  std::unordered_set<InstId> extra_insts;
+  std::unordered_set<NetId> extra_nets;
+  if (!collectUnseenTopology(design_, reconciled_topo_seq_, extra_insts, extra_nets, cached_is_clk_net_)) {
+    reconcileReclaimedSlots();
+    if (!attached_ || !sta_) return;
+  }
+  touched_insts.insert(extra_insts.begin(), extra_insts.end());
+  touched_nets.insert(extra_nets.begin(), extra_nets.end());
   std::unordered_set<NetId> rc_mutated_nets;
   for (NetId nid : touched_nets) {
     if (nid < rc_dirty_[0].size() && (rc_dirty_[0][nid] || rc_dirty_[1][nid])) {
@@ -2658,7 +2929,28 @@ void OpenStaIncBackend::runIncrementalUpdateImpl(bool need_requireds) {
     }
   }
 
-  syncDesignDeltaToSta({}, {}, /*record_in_trial=*/!trial_stack_.empty());
+  if (!syncDesignDeltaToSta(extra_insts, extra_nets, /*record_in_trial=*/!trial_stack_.empty(),
+                            /*allow_fast_swap=*/false)) return;
+  if (trial_stack_.empty()) {
+    reconciled_topo_seq_ = design_.topologyMutationSeq();
+  } else {
+    const bool any_prop_clk_net =
+        propagated_clock_ || (has_generated_clocks_ && genclk_cache_.any_propagated_genclk);
+    for (auto& tf : trial_stack_) {
+      commitFastEquivSwapInvalidations(tf);
+      for (const auto& [nid, snap] : tf.saved_rc) {
+        if (!isClockNetEffective(nid) || any_prop_clk_net) {
+          invalidateStaNet(nid, /*delete_reduced=*/false);
+        }
+      }
+      tf.graph_snapshot_valid = false;
+      tf.used_local_eval = false;
+      tf.requires_full_timing = true;
+      tf.sta_mutated_in_trial = true;
+    }
+    rollback_baseline_valid_ = false;
+    trial_stack_.back().synced_topo_seq = design_.topologyMutationSeq();
+  }
   dirty_insts_.clear();
   dirty_nets_.clear();
 
@@ -4267,8 +4559,10 @@ uint64_t OpenStaIncBackend::beginTrialScope(std::span<const InstId> seed_insts) 
   // per committed state! Consecutive rolled-back trials reuse rollback_baseline_valid_ with ZERO
   // calls to sta_->updateTiming() or sta_->findRequireds()!
   if (!canUseReadOnlyBaseline()) {
-    if (metrics_dirty_ || requireds_dirty_ || !sta_->search()->requiredsExist()) {
+    if (design_.topologyMutationSeq() != reconciled_topo_seq_ || metrics_dirty_ ||
+        requireds_dirty_ || !sta_->search()->requiredsExist()) {
       runIncrementalUpdateImpl(/*need_requireds=*/true);
+      if (!attached_) return 0;
     }
     if (drv_sets_dirty_) {
       rebuildDrvViolSets();
@@ -4279,6 +4573,7 @@ uint64_t OpenStaIncBackend::beginTrialScope(std::span<const InstId> seed_insts) 
   }
 
   TrialFrame frame;
+  frame.synced_topo_seq = trial_stack_.empty() ? reconciled_topo_seq_ : trial_stack_.back().synced_topo_seq;
   frame.scope_id = next_scope_id_++;
   frame.orig_tx_id = design_.currentTransactionId();
   frame.orig_last_ended_tx_id = design_.lastEndedTransactionId();
@@ -4433,7 +4728,14 @@ TrialTimingResult OpenStaIncBackend::evaluateTrialScopeDetailed(uint64_t scope_i
 
   // Sync only local trial edits (including paused-EventBus edits!) into OpenSTA
   std::unordered_set<InstId> seed_set(frame.seed_insts.begin(), frame.seed_insts.end());
-  syncDesignDeltaToSta(seed_set, frame.touched_nets, /*record_in_trial=*/true);
+  auto extra_nets = frame.touched_nets;
+  if (!collectUnseenTopology(design_, reconciled_topo_seq_, seed_set, extra_nets, cached_is_clk_net_)) {
+    reconcileReclaimedSlots();
+    if (!attached_ || !sta_) return {};
+    frame.requires_full_timing = true;
+  }
+  if (!syncDesignDeltaToSta(seed_set, extra_nets, /*record_in_trial=*/true)) return {};
+  frame.synced_topo_seq = design_.topologyMutationSeq();
   if (frame.had_structural_mutation || !frame.fast_equiv_swaps.empty()) {
     frame.had_design_diff_at_eval = true;
   }
@@ -4656,6 +4958,18 @@ void OpenStaIncBackend::commitTrialScope(uint64_t scope_id) {
   }
 }
 
+void OpenStaIncBackend::invalidateCachedElmore(NetId nid) {
+  if (nid >= net_to_sta_.size() || !net_to_sta_[nid]) return;
+  auto* net = net_to_sta_[nid];
+  // Only a detailed network can regenerate a Pi model. An R_NET Pi is authoritative.
+  if (late_parasitics_ && late_parasitics_->findParasiticNetwork(net)) {
+    late_parasitics_->deleteReducedParasitics(net);
+  }
+  if (split_corner_parasitics_ && early_parasitics_ && early_parasitics_->findParasiticNetwork(net)) {
+    early_parasitics_->deleteReducedParasitics(net);
+  }
+}
+
 void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
   if (!attached_ || trial_stack_.empty() || trial_stack_.back().scope_id != scope_id) {
     return;
@@ -4784,6 +5098,11 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
   }
 
   if (is_rollback) {
+    // A query can reduce a net even when a high-fanout swap skipped driver
+    // invalidation. Drop only the cached models, after restoring the network.
+    auto invalidateTrialElmore = [&] {
+      for (NetId nid : frame.speculative_elmore_nets) invalidateCachedElmore(nid);
+    };
     // ULTRA-FAST NON-POLLUTING ROLLBACK PATH:
     // For non-structural trials (including trials with RC updates and endpoint check updates!),
     // restore ConcreteNetwork + Edge TimingArcSets + ParasiticNetworks + Graph slews/arcDelays
@@ -4802,6 +5121,7 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
         }
       }
     }
+    uint64_t restored_topo_seq = reconciled_topo_seq_;
     if (can_fast_rollback) {
       std::unordered_map<InstId, const FastEquivSwapRec*> sw_map;
       sw_map.reserve(frame.fast_equiv_swaps.size() * 2 + 4);
@@ -4811,12 +5131,22 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
           can_fast_rollback = false;
           break;
         }
-        if (design_.instMaster(iid) != synced_inst_master_[iid]) {
-          auto it = sw_map.find(iid);
-          if (it == sw_map.end() || it->second->orig_mid != design_.instMaster(iid)) {
-            can_fast_rollback = false;
-            break;
-          }
+        const auto it = sw_map.find(iid);
+        const MasterId original = it == sw_map.end() ? synced_inst_master_[iid] : it->second->orig_mid;
+        if (design_.instMaster(iid) != original) {
+          can_fast_rollback = false;
+          break;
+        }
+      }
+      // Both replaceMaster and its undo advance the topology log. Consume only
+      // verified swaps, leaving unrelated (possibly paused) edits for normal sync.
+      if (can_fast_rollback && trial_stack_.empty() && !sw_map.empty()) {
+        auto since = reconciled_topo_seq_;
+        std::vector<InstId> insts;
+        std::vector<NetId> nets;
+        if (design_.collectTopologyMutationsSince(since, insts, nets) && nets.empty() &&
+            std::all_of(insts.begin(), insts.end(), [&](InstId iid) { return sw_map.contains(iid); })) {
+          restored_topo_seq = since;
         }
       }
       if (can_fast_rollback) {
@@ -4854,6 +5184,7 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
           }
           rc_dirty_[1][nid] = 0;
         }
+        invalidateTrialElmore();
         sta::Graph* graph = sta_->graph();
         const size_t ap_count = graph->slewCount() / sta::RiseFall::index_count;
         for (const auto& sv : frame.saved_vertex_slews) {
@@ -4907,6 +5238,7 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
           else fo_viol_nets_.erase(nid);
         }
         cached_metrics_ = frame.saved_metrics;
+        reconciled_topo_seq_ = restored_topo_seq;
         rollback_baseline_valid_ = true;
         metrics_dirty_ = false;
         requireds_dirty_ = false;
@@ -4989,8 +5321,10 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
         dirty_nets_.insert(nid);
       }
     }
-    syncDesignDeltaToSta(frame.touched_insts, frame.touched_nets,
-                         /*record_in_trial=*/!trial_stack_.empty());
+    // Keep the parent's soft-deleted clock instances alive, but never record a
+    // child's reverse swap with its trial master as the parent's original.
+    if (!syncDesignDeltaToSta(frame.touched_insts, frame.touched_nets,
+                              /*record_in_trial=*/!trial_stack_.empty(), /*allow_fast_swap=*/false)) return;
     for (NetId nid : spef_restored_nets) {
       auto it = frame.saved_rc.find(nid);
       if (it == frame.saved_rc.end()) continue;
@@ -5012,6 +5346,7 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
       }
       invalidateStaNet(nid, /*delete_reduced=*/false);
     }
+    invalidateTrialElmore();
     trimReclaimedTailSlots();
     dirty_insts_.clear();
     dirty_nets_.clear();
@@ -5171,8 +5506,8 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
       }
     }
     const bool nested_commit = !trial_stack_.empty();
-    syncDesignDeltaToSta(frame.touched_insts, frame.touched_nets,
-                         /*record_in_trial=*/nested_commit);
+    if (!syncDesignDeltaToSta(frame.touched_insts, frame.touched_nets,
+                              /*record_in_trial=*/nested_commit)) return;
     if (!nested_commit) {
       for (const auto& [iid, rec] : frame.soft_replaced_insts) {
         for (PinId pid : rec.orig_pins) clk_latency_offsets_.erase(pid);
@@ -5193,6 +5528,7 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
     if (nested_commit) {
       auto& parent = trial_stack_.back();
       parent.sta_mutated_in_trial = true;
+      parent.speculative_elmore_nets.merge(frame.speculative_elmore_nets);
       parent.genclk_invalidated |= frame.genclk_invalidated;
       parent.any_design_mutated_in_trial |= frame.any_design_mutated_in_trial;
       parent.had_topology_or_master_mutation |= frame.had_topology_or_master_mutation;
@@ -5282,6 +5618,7 @@ TrialTimingResult OpenStaIncBackend::globalMetricsDetailed() const {
     return out;
   }
   ensureTimingUpdated(/*need_requireds=*/true);
+  if (!attached_) return out;
   if (drv_sets_dirty_) {
     const_cast<OpenStaIncBackend*>(this)->rebuildDrvViolSets();
     const_cast<OpenStaIncBackend*>(this)->cached_metrics_.slew_violations =
@@ -5347,6 +5684,10 @@ void OpenStaIncBackend::reconcileReclaimedSlots() {
       return;
     }
     const bool dv_alive = (iid < dv_insts) && design_.isInstAlive(iid);
+    if (!config_.link_lib_paths.empty() && dv_alive && !isExplicitLinkLiveInstValid(iid)) {
+      extra_insts.insert(iid);
+      return;
+    }
     const MasterId cur_mid = dv_alive ? design_.instMaster(iid) : kInvalidId;
     const bool is_phys = dv_alive && cur_mid != kInvalidId &&
                          (design_.isMasterFiller(cur_mid) || design_.isMasterEndcap(cur_mid) ||
@@ -5398,8 +5739,9 @@ void OpenStaIncBackend::reconcileReclaimedSlots() {
 
   std::vector<InstId> mut_insts;
   std::vector<NetId> mut_nets;
-  const bool log_covered =
-      design_.collectTopologyMutationsSince(reconciled_topo_seq_, mut_insts, mut_nets);
+  auto since = reconciled_topo_seq_;
+  const bool log_covered = design_.collectTopologyMutationsSince(since, mut_insts, mut_nets);
+  if (trial_stack_.empty()) reconciled_topo_seq_ = since;
 
   if (log_covered) {
     for (InstId iid : dirty_insts_) checkInstSlot(iid);
@@ -5438,7 +5780,7 @@ void OpenStaIncBackend::reconcileReclaimedSlots() {
 
   for (InstId iid : dirty_insts_) extra_insts.insert(iid);
   for (NetId nid : dirty_nets_) extra_nets.insert(nid);
-  syncDesignDeltaToSta(extra_insts, extra_nets, /*record_in_trial=*/!trial_stack_.empty());
+  if (!syncDesignDeltaToSta(extra_insts, extra_nets, /*record_in_trial=*/!trial_stack_.empty())) return;
   trimReclaimedTailSlots();
   dirty_insts_.clear();
   dirty_nets_.clear();
@@ -5539,6 +5881,7 @@ PinPathTiming OpenStaIncBackend::readPinPathTiming(PinId pin, CornerMode mode,
   }
   const bool read_only = local || canUseReadOnlyBaseline();
   if (!read_only) ensureTimingUpdated(/*need_requireds=*/false);
+  if (!attached_ || !sta_) return {};
   sta::Vertex* vertex = pinVertex(pin);
   if (vertex && !read_only) sta_->findRequired(vertex);
   return worstVertexTiming(vertex, sta_.get(), sceneFor(mode), toStaMinMax(mode), rf);
@@ -5550,6 +5893,23 @@ float OpenStaIncBackend::pinSlack(PinId pin, CornerMode mode, RiseFall rf) const
 
 float OpenStaIncBackend::pinWorstSlack(PinId pin, CornerMode mode) const {
   return pinWorstPathTiming(pin, mode).slack_s;
+}
+
+float OpenStaIncBackend::endpointWorstSlack(PinId pin, CornerMode mode) const {
+  if (!attached_ || !sta_) return kPosInf;
+  if (!trial_stack_.empty() && trial_stack_.back().used_local_eval) return pinWorstSlack(pin, mode);
+
+  ensureTimingUpdated(/*need_requireds=*/true);
+  if (!attached_) return kPosInf;
+  if (!ep_cache_valid_ || metrics_dirty_) {
+    const_cast<OpenStaIncBackend*>(this)->recomputeGlobalMetrics();
+  }
+  sta::Vertex* v = pinVertex(pin);
+  const auto it = ep_cache_idx_.find(v);
+  if (it == ep_cache_idx_.end()) return isEndpointPin(pin) ? kPosInf : pinWorstSlack(pin, mode);
+  const auto& ep = ep_cache_[it->second];
+  const float slk = (mode == CornerMode::kLate) ? ep.max_slk : ep.min_slk;
+  return isStaFinite(slk) ? slk : kPosInf;
 }
 
 PinPathTiming OpenStaIncBackend::pinWorstPathTiming(PinId pin, CornerMode mode) const {
@@ -5570,7 +5930,7 @@ float OpenStaIncBackend::pinSlew(PinId pin, CornerMode mode, RiseFall rf) const 
 }
 
 float OpenStaIncBackend::pinMaxSlewLimit(PinId pin) const {
-  if (!attached_ || !sta_) return design_max_slew_s_;
+  if (!syncIfTopologyStale()) return design_max_slew_s_;
   if (pin >= pin_to_sta_.size() || !pin_to_sta_[pin]) return design_max_slew_s_;
   sta::Pin* spin = pin_to_sta_[pin];
 
@@ -5596,7 +5956,7 @@ float OpenStaIncBackend::pinMaxSlewLimit(PinId pin) const {
 }
 
 float OpenStaIncBackend::pinMaxCapLimit(PinId pin) const {
-  if (!attached_ || !sta_) return design_max_cap_f_;
+  if (!syncIfTopologyStale()) return design_max_cap_f_;
   if (pin >= pin_to_sta_.size() || !pin_to_sta_[pin]) return design_max_cap_f_;
   sta::Pin* spin = pin_to_sta_[pin];
 
@@ -5630,7 +5990,7 @@ float OpenStaIncBackend::pinMaxCapLimit(PinId pin) const {
 }
 
 float OpenStaIncBackend::pinMaxFanoutLimit(PinId pin) const {
-  if (!attached_ || !sta_) return design_max_fanout_;
+  if (!syncIfTopologyStale()) return design_max_fanout_;
   if (pin >= pin_to_sta_.size() || !pin_to_sta_[pin]) return design_max_fanout_;
   sta::Pin* spin = pin_to_sta_[pin];
 
@@ -5659,7 +6019,7 @@ float OpenStaIncBackend::pinMaxFanoutLimit(PinId pin) const {
 }
 
 float OpenStaIncBackend::pinFanoutLoad(PinId pin) const {
-  if (!attached_ || !sta_ || !design_.isPinAlive(pin)) return 1.0f;
+  if (!syncIfTopologyStale() || !design_.isPinAlive(pin)) return 1.0f;
   if (pin >= pin_to_sta_.size() || !pin_to_sta_[pin]) return 1.0f;
   if (sta::LibertyPort* lport = concrete_net_->libertyPort(pin_to_sta_[pin])) {
     float fload = 1.0f;
@@ -5672,7 +6032,7 @@ float OpenStaIncBackend::pinFanoutLoad(PinId pin) const {
 }
 
 float OpenStaIncBackend::pinInputCap(PinId pin, CornerMode mode, RiseFall rf) const {
-  if (!attached_ || !sta_ || !design_.isPinAlive(pin)) return 0.0f;
+  if (!syncIfTopologyStale() || !design_.isPinAlive(pin)) return 0.0f;
   if (design_.pinIsIoPort(pin)) {
     if (pin < pin_to_sta_.size() && pin_to_sta_[pin] && sceneFor(mode)->sdc()) {
       if (sta::Port* port = concrete_net_->port(pin_to_sta_[pin])) {
@@ -5688,11 +6048,73 @@ float OpenStaIncBackend::pinInputCap(PinId pin, CornerMode mode, RiseFall rf) co
 }
 
 float OpenStaIncBackend::netTotalCap(NetId net, CornerMode mode) const {
-  if (!attached_ || !sta_ || !design_.isNetAlive(net)) return 0.0f;
+  if (!syncIfTopologyStale() || !design_.isNetAlive(net)) return 0.0f;
   const int cm = (mode == CornerMode::kEarly && split_corner_parasitics_) ? 1 : 0;
   // Fast O(degree) exact wire + pin capacitance query without triggering full-chip
   // updateTiming() or recomputeGlobalMetrics() (critical for RepairDesign/RepairHold loops!).
-  if (net < has_rc_tree_[cm].size() && has_rc_tree_[cm][net] && rc_trees_[cm][net]) {
+  const bool explicit_tree = net < has_rc_tree_[cm].size() && has_rc_tree_[cm][net] && rc_trees_[cm][net];
+  const bool clean_sta_net = net < net_to_sta_.size() && net_to_sta_[net] &&
+                             (net >= rc_dirty_[cm].size() || !rc_dirty_[cm][net]);
+  const PinId drv = design_.netDriverPin(net);
+  const sta::Pin* sta_drv = (drv != kInvalidId && drv < pin_to_sta_.size()) ? pin_to_sta_[drv] : nullptr;
+  if (!sta_drv && concrete_net_ && net < net_to_sta_.size() && net_to_sta_[net]) {
+    if (auto* drivers = concrete_net_->drivers(net_to_sta_[net]); drivers && !drivers->empty()) {
+      sta_drv = *drivers->begin();
+    }
+  }
+  auto* scene = sceneFor(mode);
+  const auto* mm = toStaMinMax(mode);
+  if (!explicit_tree && clean_sta_net && !metrics_dirty_ && (trial_stack_.empty() || canUseReadOnlyBaseline())) {
+    if (sta_drv) {
+      const float cr = sta_->graphDelayCalc()->loadCap(sta_drv, sta::RiseFall::rise(), scene, mm);
+      const float cf = sta_->graphDelayCalc()->loadCap(sta_drv, sta::RiseFall::fall(), scene, mm);
+      const float best = (mode == CornerMode::kLate) ? std::max(cr, cf) : std::min(cr, cf);
+      if (isStaFinite(best) && best >= 0.0f) return best;
+    }
+    float pin_cap = 0.0f, connected_wire = 0.0f;
+    sta_->connectedCap(net_to_sta_[net], scene, mm, pin_cap, connected_wire);
+    const float tot = pin_cap + connected_wire;
+    if (isStaFinite(tot) && tot >= 0.0f) return tot;
+  }
+
+  // Sdc::connectedCap subtracts pin loads but retains external port wire loads.
+  auto* sdc = scene ? scene->sdc() : nullptr;
+  double pin_cap_r = 0.0, pin_cap_f = 0.0, wire_cap_r = 0.0, wire_cap_f = 0.0;
+  for (PinId p : design_.netPins(net)) {
+    if (!design_.isPinAlive(p)) continue;
+    if (design_.pinIsIoPort(p)) {
+      if (!sdc || p >= pin_to_sta_.size() || !pin_to_sta_[p]) continue;
+      sta::Port* port = concrete_net_->port(pin_to_sta_[p]);
+      if (!port) continue;
+      auto addPortCap = [&](const sta::RiseFall* rf, double& pin_cap, double& wire_cap) {
+        float port_pin = 0.0f, port_wire = 0.0f;
+        int port_fo = 0;
+        bool has_pin = false, has_wire = false, has_fo = false;
+        sdc->portExtCap(port, rf, mm, port_pin, has_pin, port_wire, has_wire, port_fo, has_fo);
+        if (has_pin && isStaFinite(port_pin) && port_pin > 0.0f) pin_cap += port_pin;
+        if (has_wire && isStaFinite(port_wire) && port_wire > 0.0f) wire_cap += port_wire;
+      };
+      addPortCap(sta::RiseFall::rise(), pin_cap_r, wire_cap_r);
+      addPortCap(sta::RiseFall::fall(), pin_cap_f, wire_cap_f);
+      continue;
+    }
+    const float cr = pinInputCap(p, mode, RiseFall::kRise);
+    const float cf = pinInputCap(p, mode, RiseFall::kFall);
+    if (isStaFinite(cr) && cr > 0.0f) pin_cap_r += cr;
+    if (isStaFinite(cf) && cf > 0.0f) pin_cap_f += cf;
+  }
+  bool has_net_load = false;
+  if (sta_drv && sdc) {
+    float sdc_net_cap = 0.0f;
+    bool subtract_pin_cap = false;
+    sdc->drvrPinWireCap(sta_drv, mm, sdc_net_cap, has_net_load, subtract_pin_cap);
+    if (subtract_pin_cap) pin_cap_r = pin_cap_f = 0.0;
+    if (has_net_load && isStaFinite(sdc_net_cap) && sdc_net_cap > 0.0f) {
+      wire_cap_r += sdc_net_cap;
+      wire_cap_f += sdc_net_cap;
+    }
+  }
+  if (!has_net_load && explicit_tree) {
     double wire_cap = 0.0;
     const NetRcTree& tree = *rc_trees_[cm][net];
     for (double c : tree.node_cap_f) {
@@ -5701,63 +6123,69 @@ float OpenStaIncBackend::netTotalCap(NetId net, CornerMode mode) const {
     for (const auto& seg : tree.segments) {
       if (seg.capacitance_f > 0.0) wire_cap += seg.capacitance_f;
     }
-    double pin_cap_r = 0.0;
-    double pin_cap_f = 0.0;
-    const PinId drv = design_.netDriverPin(net);
-    for (PinId p : design_.netPins(net)) {
-      if (p == drv || !design_.isPinAlive(p)) continue;
-      const float cr = pinInputCap(p, mode, RiseFall::kRise);
-      const float cf = pinInputCap(p, mode, RiseFall::kFall);
-      if (std::isfinite(cr) && cr > 0.0f) pin_cap_r += cr;
-      if (std::isfinite(cf) && cf > 0.0f) pin_cap_f += cf;
+    wire_cap_r += wire_cap;
+    wire_cap_f += wire_cap;
+  } else if (!has_net_load && had_spef_loaded_ && clean_sta_net) {
+    // Prefer the detailed network over reductions cached before a trial resize.
+    // A standalone R_NET Pi model already includes the load capacitance.
+    auto* par = scene ? scene->parasitics(mm) : nullptr;
+    if (const auto* pnet = par ? par->findParasiticNetwork(net_to_sta_[net]) : nullptr) {
+      const float cap = par->capacitance(pnet);
+      if (isStaFinite(cap) && cap > 0.0f) {
+        if (par->includesPinCaps(pnet)) {
+          wire_cap_r = cap >= pin_cap_r ? cap - pin_cap_r : 0.0;
+          wire_cap_f = cap >= pin_cap_f ? cap - pin_cap_f : 0.0;
+        } else {
+          wire_cap_r += cap;
+          wire_cap_f += cap;
+        }
+      }
+    } else if (par && sta_drv) {
+      auto includePi = [&](const sta::RiseFall* rf, double pin_cap, double& wire_cap) {
+        if (const auto* pi = par->findPiElmore(sta_drv, rf, mm)) {
+          const float cap = par->capacitance(pi);
+          if (isStaFinite(cap) && cap > 0.0f) wire_cap = cap >= pin_cap ? cap - pin_cap : 0.0;
+        }
+      };
+      includePi(sta::RiseFall::rise(), pin_cap_r, wire_cap_r);
+      includePi(sta::RiseFall::fall(), pin_cap_f, wire_cap_f);
     }
-    const double tot_r = wire_cap + pin_cap_r;
-    const double tot_f = wire_cap + pin_cap_f;
-    const double best = (mode == CornerMode::kLate) ? std::max(tot_r, tot_f) : std::min(tot_r, tot_f);
-    return (std::isfinite(best) && best >= 0.0) ? static_cast<float>(best) : 0.0f;
   }
-
-  if (net < net_to_sta_.size() && net_to_sta_[net] && !metrics_dirty_ &&
-      (net >= rc_dirty_[cm].size() || !rc_dirty_[cm][net])) {
-    sta::Scene* sc = sceneFor(mode);
-    const sta::MinMax* mm = toStaMinMax(mode);
-    const PinId drv = design_.netDriverPin(net);
-    if (drv != kInvalidId && drv < pin_to_sta_.size() && pin_to_sta_[drv]) {
-      const float cr = sta_->graphDelayCalc()->loadCap(pin_to_sta_[drv], sta::RiseFall::rise(), sc, mm);
-      const float cf = sta_->graphDelayCalc()->loadCap(pin_to_sta_[drv], sta::RiseFall::fall(), sc, mm);
-      const float best = (mode == CornerMode::kLate) ? std::max(cr, cf) : std::min(cr, cf);
-      if (isStaFinite(best) && best >= 0.0f) return best;
-    }
-    float pin_cap = 0.0f, wire_cap = 0.0f;
-    sta_->connectedCap(net_to_sta_[net], sc, mm, pin_cap, wire_cap);
-    const float tot = pin_cap + wire_cap;
-    if (isStaFinite(tot) && tot >= 0.0f) return tot;
-  }
-
-  // Fallback when net has no RC tree yet and timing is dirty: sum live load pin caps directly.
-  double pin_cap_r = 0.0;
-  double pin_cap_f = 0.0;
-  const PinId drv = design_.netDriverPin(net);
-  for (PinId p : design_.netPins(net)) {
-    if (p == drv || !design_.isPinAlive(p)) continue;
-    const float cr = pinInputCap(p, mode, RiseFall::kRise);
-    const float cf = pinInputCap(p, mode, RiseFall::kFall);
-    if (std::isfinite(cr) && cr > 0.0f) pin_cap_r += cr;
-    if (std::isfinite(cf) && cf > 0.0f) pin_cap_f += cf;
-  }
-  const double best = (mode == CornerMode::kLate) ? std::max(pin_cap_r, pin_cap_f)
-                                                  : std::min(pin_cap_r, pin_cap_f);
+  const double cap_r = pin_cap_r + wire_cap_r;
+  const double cap_f = pin_cap_f + wire_cap_f;
+  const double best = mode == CornerMode::kLate ? std::max(cap_r, cap_f) : std::min(cap_r, cap_f);
   return (std::isfinite(best) && best >= 0.0) ? static_cast<float>(best) : 0.0f;
 }
 
 float OpenStaIncBackend::elmoreDelay(PinId sink_pin, CornerMode mode, RiseFall rf) const {
-  if (!attached_ || !sta_ || !design_.isPinAlive(sink_pin)) return 0.0f;
+  if (!syncIfTopologyStale() || !design_.isPinAlive(sink_pin)) return 0.0f;
   const NetId nid = design_.pinNet(sink_pin);
   if (nid == kInvalidId || !design_.isNetAlive(nid)) return 0.0f;
-  const PinId drv = design_.netDriverPin(nid);
-  if (drv == kInvalidId || drv >= pin_to_sta_.size() || sink_pin >= pin_to_sta_.size()) return 0.0f;
-  sta::Pin* drv_pin = pin_to_sta_[drv];
-  sta::Pin* load_pin = pin_to_sta_[sink_pin];
+  // A trial swap can change load capacitance without changing the RC tree.
+  // Synchronize pending RC edits before acquiring live STA pin pointers.
+  const bool dirty_rc = nid < rc_dirty_[0].size() && (rc_dirty_[0][nid] || rc_dirty_[1][nid]);
+  const bool live_trial = !trial_stack_.empty() &&
+                          (dirty_rc || trial_stack_.back().touched_nets.contains(nid) || !canUseReadOnlyBaseline());
+  if (live_trial && dirty_rc) {
+    auto* self = const_cast<OpenStaIncBackend*>(this);
+    self->trial_stack_.back().sta_mutated_in_trial = true;
+    if (!self->syncDesignDeltaToSta({}, {nid}, /*record_in_trial=*/true)) return 0.0f;
+  }
+  auto resolveDriver = [&](const sta::Pin* load) -> const sta::Pin* {
+    const PinId drv = design_.netDriverPin(nid);
+    if (drv != kInvalidId && drv < pin_to_sta_.size() && pin_to_sta_[drv]) return pin_to_sta_[drv];
+    // OpenSTA also recognizes bidirectional drivers omitted by netDriverPin.
+    if (!concrete_net_ || nid >= net_to_sta_.size() || !net_to_sta_[nid]) return nullptr;
+    const auto* drivers = concrete_net_->drivers(net_to_sta_[nid]);
+    if (!drivers || drivers->empty()) return nullptr;
+    for (const sta::Pin* pin : *drivers) {
+      if (pin != load) return pin;
+    }
+    return *drivers->begin();
+  };
+  if (sink_pin >= pin_to_sta_.size()) return 0.0f;
+  const sta::Pin* load_pin = pin_to_sta_[sink_pin];
+  const sta::Pin* drv_pin = resolveDriver(load_pin);
   if (!drv_pin || !load_pin) return 0.0f;
 
   const int cm = modeIdx(mode);
@@ -5765,7 +6193,7 @@ float OpenStaIncBackend::elmoreDelay(PinId sink_pin, CornerMode mode, RiseFall r
   const sta::MinMax* mm = toStaMinMax(mode);
   sta::Parasitics* par = sc ? sc->parasitics(mm) : late_parasitics_;
   // Fast read-only lookup when this net's RC is clean (avoids full STA trigger on VG queries!)
-  if (par && (nid >= rc_dirty_[cm].size() || !rc_dirty_[cm][nid])) {
+  if (!live_trial && par && (nid >= rc_dirty_[cm].size() || !rc_dirty_[cm][nid])) {
     if (const sta::Parasitic* pi = par->findPiElmore(drv_pin, toStaRf(rf), mm)) {
       float elmore = 0.0f;
       bool exists = false;
@@ -5773,13 +6201,24 @@ float OpenStaIncBackend::elmoreDelay(PinId sink_pin, CornerMode mode, RiseFall r
       if (exists && isStaFinite(elmore) && elmore >= 0.0f) return elmore;
     }
   }
-  if (!canUseReadOnlyBaseline()) {
+  if (!live_trial && !canUseReadOnlyBaseline()) {
     ensureTimingUpdated(/*need_requireds=*/false);
+    if (!attached_ || !sta_ || sink_pin >= pin_to_sta_.size()) return 0.0f;
+    load_pin = pin_to_sta_[sink_pin];
+    drv_pin = resolveDriver(load_pin);
+    if (!drv_pin || !load_pin) return 0.0f;
+    sc = sceneFor(mode);
+    par = sc ? sc->parasitics(mm) : late_parasitics_;
   }
   if (par) {
     const sta::Parasitic* pi = par->findPiElmore(drv_pin, toStaRf(rf), mm);
-    if (!pi && sc && nid < net_to_sta_.size() && net_to_sta_[nid]) {
+    if ((live_trial || !pi) && sc && nid < net_to_sta_.size() && net_to_sta_[nid]) {
       if (const sta::Parasitic* pnet = par->findParasiticNetwork(net_to_sta_[nid])) {
+        if (!trial_stack_.empty()) {
+          auto& frame = const_cast<OpenStaIncBackend*>(this)->trial_stack_.back();
+          frame.speculative_elmore_nets.insert(nid);
+          frame.sta_mutated_in_trial = true;
+        }
         pi = par->reduceToPiElmore(pnet, drv_pin, toStaRf(rf), sc, mm);
       }
     }
@@ -5793,8 +6232,8 @@ float OpenStaIncBackend::elmoreDelay(PinId sink_pin, CornerMode mode, RiseFall r
 
   // Fallback: inspect wire graph edge delay directly from drv_vertex -> load_vertex
   sta::Graph* graph = sta_->graph();
-  sta::Vertex* dv = pinVertex(drv);
-  sta::Vertex* lv = pinVertex(sink_pin);
+  sta::Vertex* dv = graph ? graph->pinDrvrVertex(drv_pin) : nullptr;
+  sta::Vertex* lv = graph ? graph->pinLoadVertex(load_pin) : pinVertex(sink_pin);
   if (graph && dv && lv && sc) {
     const sta::DcalcAPIndex ap = sc->dcalcAnalysisPtIndex(mm);
     sta::VertexOutEdgeIterator eiter(dv, graph);
@@ -5818,6 +6257,7 @@ std::vector<PathEndSummary> OpenStaIncBackend::findPathEnds(CornerMode mode,
   } else if (!canUseReadOnlyBaseline()) {
     ensureTimingUpdated(/*need_requireds=*/true);
   }
+  if (!attached_) return out;
 
   const bool is_setup = (mode == CornerMode::kLate);
   const sta::MinMaxAll* mm = is_setup ? sta::MinMaxAll::max() : sta::MinMaxAll::min();
@@ -5861,7 +6301,8 @@ std::vector<PathEndSummary> OpenStaIncBackend::findPathEnds(CornerMode mode,
     sum.required_s = static_cast<float>(pe->requiredTime(sta_.get()));
     sum.slack_s = static_cast<float>(pe->slack(sta_.get()));
 
-    if (const sta::Path* path = pe->path()) {
+    // Keep the endpoint timing even if a constant-open loop has no launch pin.
+    if (const sta::Path* path = pe->path(); canExpandPath(path, sta_.get())) {
       sta::PathExpanded expanded(path, sta_.get());
       const size_t start_idx = expanded.startIndex();
       for (size_t i = start_idx; i < expanded.size(); ++i) {
@@ -5891,6 +6332,7 @@ std::vector<SetupDataPath> OpenStaIncBackend::findSetupDataPaths(
   } else if (!canUseReadOnlyBaseline()) {
     ensureTimingUpdated(/*need_requireds=*/true);
   }
+  if (!attached_) return out;
 
   auto hashClockName = [](const sta::Clock* clk) -> uint32_t {
     if (!clk) return 0u;
@@ -5946,7 +6388,7 @@ std::vector<SetupDataPath> OpenStaIncBackend::findSetupDataPaths(
 
     const sta::Path* path = pe->path();
     const sta::Vertex* end_v = pe->vertex(sta_.get());
-    if (!path || !end_v) continue;
+    if (!end_v || !canExpandPath(path, sta_.get())) continue;
     const PinId cap_pin = lookupPinId(end_v->pin());
     if (cap_pin == kInvalidId || !design_.isPinAlive(cap_pin) || design_.pinIsIoPort(cap_pin)) {
       continue;
@@ -6029,8 +6471,9 @@ void OpenStaIncBackend::ensureRequiredsReady() const {
 
 std::vector<PinId> OpenStaIncBackend::allEndpointPins() const {
   std::vector<PinId> out;
-  if (!attached_ || !sta_) return out;
+  if (!syncIfTopologyStale()) return out;
   ensureRequiredsReady();
+  if (!attached_) return out;
   const sta::VertexSet& ep_set = sta_->endpoints();
   out.reserve(ep_set.size());
   std::unordered_set<PinId> seen;
@@ -6047,9 +6490,10 @@ std::vector<PinId> OpenStaIncBackend::allEndpointPins() const {
 
 std::vector<TimingFaninArc> OpenStaIncBackend::pinFaninArcs(PinId pin, CornerMode mode) const {
   std::vector<TimingFaninArc> out;
-  if (!attached_ || !sta_ || !sta_->graph() || !sta_->search()) return out;
+  if (!syncIfTopologyStale() || !sta_->graph() || !sta_->search()) return out;
   if (!canUseReadOnlyBaseline()) {
     ensureTimingUpdated(/*need_requireds=*/false);
+    if (!attached_ || !sta_) return out;
   }
   sta::Vertex* v = pinVertex(pin);
   if (!v) return out;
@@ -6148,28 +6592,33 @@ uint32_t OpenStaIncBackend::pinClockDomainId(PinId pin, CornerMode mode) const {
 }
 
 bool OpenStaIncBackend::isEndpointPin(PinId pin) const {
-  if (!attached_ || !sta_) return false;
+  if (!syncIfTopologyStale()) return false;
   sta::Vertex* v = pinVertex(pin);
   return v && sta_->search() && sta_->search()->isEndpoint(v);
 }
 
 bool OpenStaIncBackend::isStartpointPin(PinId pin) const {
-  if (!attached_ || !sta_ || !design_.isPinAlive(pin)) return false;
+  if (!syncIfTopologyStale() || !design_.isPinAlive(pin)) return false;
   if (design_.pinIsIoPort(pin)) {
     return design_.pinDir(pin) == PinDir::kInput && !isClockPin(pin);
   }
+  sta::Vertex* v = pinVertex(pin);
   const InstId iid = design_.pinInst(pin);
-  if (iid != kInvalidId && design_.isInstAlive(iid) &&
+  if (v && iid != kInvalidId && design_.isInstAlive(iid) &&
       isMasterSequential(design_.instMaster(iid)) &&
       design_.pinDir(pin) == PinDir::kOutput) {
-    return true;
+    // A register macro can also have independent combinational outputs.
+    sta::VertexInEdgeIterator incoming(v, sta_->graph());
+    while (incoming.hasNext()) {
+      const auto* role = incoming.next()->role();
+      if (role == sta::TimingRole::regClkToQ() || role == sta::TimingRole::latchEnToQ()) return true;
+    }
   }
-  sta::Vertex* v = pinVertex(pin);
   return v && v->isRoot() && !isClockPin(pin);
 }
 
 bool OpenStaIncBackend::isClockPin(PinId pin) const {
-  if (!attached_ || !sta_ || pin >= pin_to_sta_.size() || !pin_to_sta_[pin]) return false;
+  if (!syncIfTopologyStale() || pin >= pin_to_sta_.size() || !pin_to_sta_[pin]) return false;
   if (sta_->isClock(pin_to_sta_[pin], late_scene_->mode())) return true;
   if (early_scene_->mode() != late_scene_->mode() &&
       sta_->isClock(pin_to_sta_[pin], early_scene_->mode())) return true;
@@ -6179,7 +6628,18 @@ bool OpenStaIncBackend::isClockPin(PinId pin) const {
   return false;
 }
 
-bool OpenStaIncBackend::isClockNet(NetId net) const { return attached_ && isClockNetEffective(net); }
+bool OpenStaIncBackend::isClockPin(PinId pin, CornerMode mode) const {
+  if (!syncIfTopologyStale() || pin >= pin_to_sta_.size() || !pin_to_sta_[pin]) return false;
+  if (sta_->isClock(pin_to_sta_[pin], sceneFor(mode)->mode())) return true;
+  if (design_.pinIsIoPort(pin)) return false;
+  const auto mid = design_.instMaster(design_.pinInst(pin));
+  auto* cell = resolveMasterLibertyCell(mid, modeIdx(mode));
+  const auto* port = cell ? cell->findLibertyPort(design_.pinTermName(pin)) : nullptr;
+  if (!port) port = concrete_net_->libertyPort(pin_to_sta_[pin]);
+  return port && (port->isClock() || port->isRegClk() || port->isClockGateClock());
+}
+
+bool OpenStaIncBackend::isClockNet(NetId net) const { return syncIfTopologyStale() && isClockNetEffective(net); }
 
 // ============================================================================
 // Design / Clock Constraint Queries
@@ -6433,6 +6893,7 @@ float OpenStaIncBackend::clockCpprCredit(PinId launch_clk_pin, PinId capture_clk
                                          CornerMode mode, RiseFall rf) const {
   if (!attached_ || !sta_ || !sta_->crprEnabled()) return 0.0f;
   ensureTimingUpdated(/*need_requireds=*/false);
+  if (!attached_) return 0.0f;
   sta::Vertex* v_launch = pinVertex(launch_clk_pin);
   sta::Vertex* v_capture = pinVertex(capture_clk_pin);
   sta::Graph* graph = sta_->graph();
@@ -6490,9 +6951,6 @@ void OpenStaIncBackend::setNetRcTree(const NetRcTree& tree) {
   ensureSlotCapacities();
   if (tree.net >= net_to_sta_.size()) return;
 
-  if (!trial_stack_.empty()) {
-    materializeSpefNetIfNeeded(tree.net);
-  }
   for (auto& frame : trial_stack_) {
     if (tree.net < frame.orig_net_slots && frame.saved_rc.find(tree.net) == frame.saved_rc.end()) {
       frame.saved_rc.emplace(tree.net, captureTrialRcSnapshot(tree.net));
@@ -6523,9 +6981,6 @@ void OpenStaIncBackend::setNetRcTreeForCorner(CornerMode mode, const NetRcTree& 
 
   ensureSeparateEarlyParasitics();
 
-  if (!trial_stack_.empty()) {
-    materializeSpefNetIfNeeded(tree.net);
-  }
   for (auto& frame : trial_stack_) {
     if (tree.net < frame.orig_net_slots && frame.saved_rc.find(tree.net) == frame.saved_rc.end()) {
       frame.saved_rc.emplace(tree.net, captureTrialRcSnapshot(tree.net));
@@ -6548,9 +7003,6 @@ void OpenStaIncBackend::setNetRcTreeForCorner(CornerMode mode, const NetRcTree& 
 
 void OpenStaIncBackend::clearNetParasitics(NetId net) {
   if (!attached_ || net >= net_to_sta_.size()) return;
-  if (!trial_stack_.empty()) {
-    materializeSpefNetIfNeeded(net);
-  }
   for (auto& frame : trial_stack_) {
     if (net < frame.orig_net_slots && frame.saved_rc.find(net) == frame.saved_rc.end()) {
       frame.saved_rc.emplace(net, captureTrialRcSnapshot(net));
@@ -6572,20 +7024,34 @@ void OpenStaIncBackend::clearNetParasitics(NetId net) {
 }
 
 bool OpenStaIncBackend::hasNetRcTree(NetId net) const {
-  if (!attached_ || net >= net_to_sta_.size()) return false;
+  if (!attached_ || !design_.isNetAlive(net) || net >= net_to_sta_.size()) return false;
   if (has_rc_tree_[0][net] || has_rc_tree_[1][net] || pi_elmore_backups_[0][net] ||
       pi_elmore_backups_[1][net]) {
     return true;
   }
-  if (had_spef_loaded_ && late_parasitics_ && net_to_sta_[net]) {
-    if (late_parasitics_->findParasiticNetwork(net_to_sta_[net]) != nullptr) return true;
-    const PinId drv = design_.netDriverPin(net);
-    if (drv != kInvalidId && drv < pin_to_sta_.size() && pin_to_sta_[drv]) {
-      return late_parasitics_->findPiElmore(pin_to_sta_[drv], sta::RiseFall::rise(),
-                                            sta::MinMax::max()) != nullptr;
+  if (!had_spef_loaded_ || !net_to_sta_[net]) return false;
+  const PinId drv = design_.netDriverPin(net);
+  auto hasSpef = [&](sta::Parasitics* par, int c) {
+    if (!par || rc_dirty_[c][net]) return false;
+    if (par->findParasiticNetwork(net_to_sta_[net])) return true;
+    auto hasPi = [&](const sta::Pin* pin) {
+      for (const auto* rf : sta::RiseFall::range()) {
+        for (const auto* mm : sta::MinMax::range()) {
+          if (par->findPiElmore(pin, rf, mm)) return true;
+        }
+      }
+      return false;
+    };
+    const sta::Pin* sta_drv = (drv != kInvalidId && drv < pin_to_sta_.size()) ? pin_to_sta_[drv] : nullptr;
+    if (sta_drv && hasPi(sta_drv)) return true;
+    if (const auto* drivers = concrete_net_ ? concrete_net_->drivers(net_to_sta_[net]) : nullptr) {
+      for (const sta::Pin* pin : *drivers) {
+        if (pin && pin != sta_drv && hasPi(pin)) return true;
+      }
     }
-  }
-  return false;
+    return false;
+  };
+  return hasSpef(late_parasitics_, 0) || (split_corner_parasitics_ && hasSpef(early_parasitics_, 1));
 }
 
 }  // namespace ieco

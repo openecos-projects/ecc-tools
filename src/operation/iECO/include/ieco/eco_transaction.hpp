@@ -34,6 +34,12 @@ class EcoTransaction {
   /// Sorted unique nets affected by this active transaction, including committed
   /// children. For clients that pause callbacks, read immediately before commit.
   std::vector<NetId> affectedNets() const;
+
+  /// Nets touched by moves or structural edits, even if also touched by a master swap.
+  std::vector<NetId> nonReplaceAffectedNets() const;
+  /// Sorted unique instances with master replacements in the active frame.
+  std::vector<InstId> replacedInsts() const;
+
   void commit();
   void rollback();
 

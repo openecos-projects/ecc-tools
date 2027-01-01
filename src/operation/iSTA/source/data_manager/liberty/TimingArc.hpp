@@ -69,6 +69,7 @@ class TimingArc
   double get_input_threshold_pct_fall() const { return _input_threshold_pct_fall; }
   double get_output_threshold_pct_fall() const { return _output_threshold_pct_fall; }
   SparseEnumTable<TimingTable, TransType>& get_delay_table_map() { return _delay_table_map; }
+  const SparseEnumTable<TimingTable, TransType>& get_delay_table_map() const { return _delay_table_map; }
   SparseEnumTable<TimingTable, TransType>& get_slew_table_map() { return _slew_table_map; }
   const SparseEnumTable<TimingTable, TransType>& get_check_table_map() const { return _check_table_map; }
   SparseEnumTable<TimingTable, TransType>& get_check_table_map() { return _check_table_map; }

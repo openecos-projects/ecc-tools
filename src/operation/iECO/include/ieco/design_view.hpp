@@ -186,6 +186,14 @@ class DesignView {
   void setDontTouchInst(InstId inst, bool flag);
   void setDontTouchNet(NetId net, bool flag);
   void setDontUseMaster(MasterId master, bool flag);
+  // Manual overrides take priority over all timing backends.
+  void setMasterSequential(MasterId master, bool is_seq);
+  // Replace one owner's values by MasterId (-1 unset, 0 false, 1 true). The oldest
+  // attached backend modeling each master wins. nullptr identifies manual overrides.
+  void setMasterSequentialOverrides(const void* owner, std::span<const int8_t> overrides);
+  void clearMasterSequentialOverrides(const void* owner);
+  // Remove all manual and backend overrides, restoring the LEF clock-pin heuristic.
+  void clearMasterSequentialOverrides();
   void setClockNet(NetId net, bool flag);
 
   // Speculative trial naming isolation: while active, makeUniqueInstName / makeUniqueNetName

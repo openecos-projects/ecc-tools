@@ -1372,6 +1372,10 @@ unsigned LibArc::isClockGateCheckArc()
  */
 double LibArc::getDelayOrConstrainCheckNs(TransType trans_type, double slew, double load_or_constrain_slew)
 {
+  if (!_table_model) {
+    return 0.0;
+  }
+
   // get/set time unit of liberty and derate
   TimeUnit input_time_unit = TimeUnit::kNS;
   TimeUnit liberty_time_unit = get_owner_cell()->get_owner_lib()->get_time_unit();
@@ -1430,6 +1434,10 @@ double LibArc::getDelayOrConstrainCheckNs(TransType trans_type, double slew, dou
  */
 double LibArc::getDelaySigma(AnalysisMode mode, TransType trans_type, double slew, double load_or_constrain_slew)
 {
+  if (!_table_model) {
+    return 0.0;
+  }
+
   // get/set time unit of liberty and derate
   TimeUnit input_time_unit = TimeUnit::kNS;
   TimeUnit liberty_time_unit = get_owner_cell()->get_owner_lib()->get_time_unit();
@@ -1474,6 +1482,10 @@ double LibArc::getDelaySigma(AnalysisMode mode, TransType trans_type, double sle
  */
 double LibArc::getSlewNs(TransType trans_type, double slew, double load)
 {
+  if (!_table_model) {
+    return 0.0;
+  }
+
   if (!isDelayArc()) {
     ECCLOG.error(ecc::Loc::current(), "check arc has not output slew.");
   }
@@ -1515,6 +1527,10 @@ double LibArc::getSlewNs(TransType trans_type, double slew, double load)
  */
 double LibArc::getSlewSigma(AnalysisMode mode, TransType trans_type, double slew, double load)
 {
+  if (!_table_model) {
+    return 0.0;
+  }
+
   if (!isDelayArc()) {
     ECCLOG.error(ecc::Loc::current(), "check arc has not output slew.");
   }
@@ -1557,6 +1573,10 @@ double LibArc::getSlewSigma(AnalysisMode mode, TransType trans_type, double slew
  */
 std::unique_ptr<LibCurrentData> LibArc::getOutputCurrent(TransType trans_type, double slew, double load)
 {
+  if (!_table_model) {
+    return nullptr;
+  }
+
   if (!isDelayArc()) {
     ECCLOG.error(ecc::Loc::current(), "check arc has not output current.");
   }

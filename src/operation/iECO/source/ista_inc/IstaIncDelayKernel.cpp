@@ -3,10 +3,9 @@
 
 #include <cstring>
 
-#include "CheckDelayCalculator.hpp"
 #include "DmpCeffCalculator.hpp"
 #include "DmpDelayCalculator.hpp"
-#include "LibertyArcSelector.hpp"
+#include "EarlyDelayCoverage.hpp"
 #include "RcModelBuilder.hpp"
 #include "liberty/TimingCheckType.hpp"
 #include "sdc/ClockEdges.hpp"
@@ -304,23 +303,15 @@ CellArcPrediction IstaIncBackend::evalCellArcDirect(
     std::optional<RiseFall> forced_in_rf) const {
   CellArcPrediction pred;
   const int m = modeIdx(mode);
+  const auto lanes = cam.effectiveLanes(m);
+  if (lanes.empty()) return pred;
   const int orf = rfIdx(out_rf);
   float best_d = (mode == CornerMode::kLate) ? kNegInf : kPosInf;
   float best_s = (mode == CornerMode::kLate) ? kNegInf : kPosInf;
   bool found = false;
 
-  const auto& lanes = cam.lanes[m].empty() ? cam.lanes[0] : cam.lanes[m];
   for (const auto& lane : lanes) {
-    if (forced_in_rf && cam.is_clock_arc) {
-      const auto trigger = lane.raw_arc->get_trigger_trans_type();
-      if (trigger != ista::TransType::kNone && trigger != toIstaRf(*forced_in_rf)) continue;
-    } else if (forced_in_rf) {
-      const bool in_rise = (*forced_in_rf == RiseFall::kRise);
-      const bool out_rise = (out_rf == RiseFall::kRise);
-      if (lane.sense == ista::TimingArcSense::kPositive && in_rise != out_rise) continue;
-      if (lane.sense == ista::TimingArcSense::kNegative && in_rise == out_rise) continue;
-    }
-    if (!lane.has_delay[orf]) continue;
+    if (!lane.supportsDelay(cam.is_clock_arc[m], forced_in_rf, orf)) continue;
     const float d =
         evalIstaTableSi(lane.delay_tbl[orf], in_slew_s, cap_f, lane.time_scale, lane.cap_scale);
     const float s =
@@ -361,9 +352,11 @@ CellArcPrediction IstaIncBackend::evalCellArcModel(
 
 IstaIncBackend::DmpArcEvalResult IstaIncBackend::evalCellArcWithDmpDirect(
     const CellArcModel& cam, NetId out_net, float in_slew_s, CornerMode mode, RiseFall out_rf,
-    std::optional<RiseFall> forced_in_rf) const {
+    std::optional<RiseFall> forced_in_rf, InstId iid) const {
   DmpArcEvalResult res;
   const int m = modeIdx(mode);
+  const auto lanes = cam.effectiveLanes(m);
+  if (lanes.empty()) return res;
   const int orf = rfIdx(out_rf);
   const ista::TransType tr = toIstaRf(out_rf);
 
@@ -390,18 +383,9 @@ IstaIncBackend::DmpArcEvalResult IstaIncBackend::evalCellArcWithDmpDirect(
   bool found = false;
   bool used_dmp = false;
 
-  const auto& lanes = cam.lanes[m].empty() ? cam.lanes[0] : cam.lanes[m];
   for (const auto& lane : lanes) {
-    if (forced_in_rf && cam.is_clock_arc) {
-      const auto trigger = lane.raw_arc->get_trigger_trans_type();
-      if (trigger != ista::TransType::kNone && trigger != toIstaRf(*forced_in_rf)) continue;
-    } else if (forced_in_rf) {
-      const bool in_rise = (*forced_in_rf == RiseFall::kRise);
-      const bool out_rise = (out_rf == RiseFall::kRise);
-      if (lane.sense == ista::TimingArcSense::kPositive && in_rise != out_rise) continue;
-      if (lane.sense == ista::TimingArcSense::kNegative && in_rise == out_rise) continue;
-    }
-    if (!lane.has_delay[orf]) continue;
+    if (lane.raw_arc && !isVariantEnabled(iid, lane.raw_arc->get_when_expression())) continue;
+    if (!lane.supportsDelay(cam.is_clock_arc[m], forced_in_rf, orf)) continue;
 
     float d = kPosInf;
     float s = in_slew_s;
@@ -475,12 +459,12 @@ IstaIncBackend::DmpArcEvalResult IstaIncBackend::evalCellArcWithDmpDirect(
 IstaIncBackend::DmpArcEvalResult IstaIncBackend::evalCellArcWithDmp(
     const MasterModel& mm, const std::string& in_term, const std::string& out_term, NetId out_net,
     float in_slew_s, CornerMode mode, RiseFall out_rf,
-    std::optional<RiseFall> forced_in_rf) const {
+    std::optional<RiseFall> forced_in_rf, InstId iid) const {
   DmpArcEvalResult best;
   float best_d = (mode == CornerMode::kLate) ? kNegInf : kPosInf;
   for (const auto& cam : mm.arcs) {
     if (cam.in_term != in_term || cam.out_term != out_term) continue;
-    const auto r = evalCellArcWithDmpDirect(cam, out_net, in_slew_s, mode, out_rf, forced_in_rf);
+    const auto r = evalCellArcWithDmpDirect(cam, out_net, in_slew_s, mode, out_rf, forced_in_rf, iid);
     if (!r.valid) continue;
     if (!best.valid || (mode == CornerMode::kLate ? r.delay_s > best_d : r.delay_s < best_d)) {
       best = r;
@@ -568,7 +552,8 @@ std::pair<float, float> IstaIncBackend::evalWireReceiverResponse(
 float IstaIncBackend::evalEndpointCheckSec(
     const MasterModel& mm, const std::string& data_term, bool is_hold, bool is_async_endpoint,
     RiseFall clk_rf, RiseFall data_rf, float clk_slew_s, float data_slew_s, int corner_m,
-    std::string_view clock_term) const {
+    std::string_view clock_term, std::optional<ista::TimingCheckType> exact_type,
+    std::string_view capture_clock, InstId iid) const {
   if (!max_db) {
     return is_hold ? mm.hold_margin_s : mm.setup_margin_s;
   }
@@ -577,22 +562,24 @@ float IstaIncBackend::evalEndpointCheckSec(
     return is_hold ? mm.hold_margin_s : mm.setup_margin_s;
   }
 
-  ista::LibertyArcSelector selector(*max_db);
-  ista::CheckDelayCalculator check_calc(selector);
   const ista::TransType clk_tr = toIstaRf(clk_rf);
   const ista::TransType data_tr = toIstaRf(data_rf);
   const double cs_ns = std::max(0.0, static_cast<double>(clk_slew_s) * 1e9);
   const double ds_ns = std::max(0.0, static_cast<double>(data_slew_s) * 1e9);
 
-  auto scan_arcs = [&](const std::vector<ista::TimingCheckArc*>& arcs) -> std::optional<double> {
-    bool found = false;
-    double best_ns = -1e30;
+  ista::EarlyCheckCoverage coverage;
+  const uint8_t bit = 1u << rfIdx(data_rf);
+  double best_ns = -std::numeric_limits<double>::infinity();
+  auto scan_arcs = [&](const std::vector<ista::TimingCheckArc*>& arcs, bool from_min) {
     for (ista::TimingCheckArc* chk : arcs) {
       if (!chk || chk->get_data_port() != data_term || chk->get_clock_trans_type() != clk_tr ||
           (!clock_term.empty() && chk->get_clock_port() != clock_term)) continue;
       const auto ct = chk->get_check_type();
+      if ((exact_type || !capture_clock.empty()) && chk->captureClock() != capture_clock) continue;
       bool match = false;
-      if (!is_hold) {
+      if (exact_type) {
+        match = ct == *exact_type;
+      } else if (!is_hold) {
         match = (!is_async_endpoint && (ct == ista::TimingCheckType::kSetup ||
                                         ct == ista::TimingCheckType::kClockGatingSetup)) ||
                 (is_async_endpoint && ct == ista::TimingCheckType::kRecovery);
@@ -602,27 +589,32 @@ float IstaIncBackend::evalEndpointCheckSec(
                 (is_async_endpoint && ct == ista::TimingCheckType::kRemoval);
       }
       if (!match) continue;
-      const double val_ns =
-          check_calc.calculate(*chk, ista::AnalysisType::kMax, clk_tr, data_tr, cs_ns, ds_ns);
-      if (std::isfinite(val_ns)) {
-        best_ns = found ? std::max(best_ns, val_ns) : val_ns;
-        found = true;
+      if (chk->get_timing_arc_list().empty() && !from_min && !(coverage.covered(*chk, nullptr) & bit))
+        best_ns = std::max(best_ns, chk->get_check_time());
+      for (auto& variant : chk->get_timing_arc_list()) {
+        auto& tables = variant.get_check_table_map();
+        if (!ista::hasTimingTable(tables, data_tr) ||
+            !isVariantEnabled(iid, variant.get_when_expression())) continue;
+        if (from_min) coverage.add(*chk, variant);
+        else if (coverage.covered(*chk, &variant) & bit) continue;
+        const auto scale = variant.get_time_unit_scale();
+        const auto value = tables.at(data_tr).findValue(cs_ns * scale, ds_ns * scale) / scale;
+        if (std::isfinite(value)) best_ns = std::max(best_ns, value);
       }
     }
-    return found ? std::optional<double>(best_ns) : std::nullopt;
   };
-
-  if (corner_m == 1 && is_hold && !mm.check_arcs[1].empty()) {
-    if (auto val = scan_arcs(mm.check_arcs[1])) return static_cast<float>(*val * 1e-9);
-  }
-  if (auto val = scan_arcs(mm.check_arcs[0])) return static_cast<float>(*val * 1e-9);
+  if (corner_m == 1 && is_hold) scan_arcs(mm.check_arcs[1], true);
+  scan_arcs(mm.check_arcs[0], false);
+  if (std::isfinite(best_ns)) return static_cast<float>(best_ns * 1e-9);
   return is_hold ? mm.hold_margin_s : mm.setup_margin_s;
 }
 
 std::pair<float, float> IstaIncBackend::clockTiming(const ClockEdge& edge, int m, bool capture) const {
   float latency = edge.latency_s, slew = edge.slew_s;
   if (edge.pin < pin_states.size()) {
-    if (propagated_clock && clk_nodes[edge.pin].valid) {
+    if (propagated_clock && edge.pin < clk_nodes.size()) {
+      if (!clk_nodes[edge.pin].valid_trans[m][edge.local_rf])
+        return {std::numeric_limits<float>::quiet_NaN(), 0.0f};
       const auto& node = clk_nodes[edge.pin];
       const bool late = capture ? m == 1 : m == 0;
       latency = edge.source_s + (late ? node.arr_late : node.arr_early)[m][edge.local_rf];
@@ -679,6 +671,7 @@ void IstaIncBackend::evalEndpointRequired(PinId ep) {
       const auto tr = toIstaRf(rfAt(r));
       for (auto& lane : ps.lanes[m][r]) {
         lane.required_s = openRequired(m);
+        lane.endpoint_required_s = openRequired(m);
         const auto& tag = tags.values[lane.tag];
         const auto& from = clocks.values[tag.launch_clk_id];
         const auto start = exceptions ? fullPinName(lane.start_pin) : std::string{};
@@ -699,12 +692,14 @@ void IstaIncBackend::evalEndpointRequired(PinId ep) {
           if (candidate.fallback && !m && primary_clk_period_s <= 0) continue;
 
           const auto [latency, slew] = clockTiming(edge, m, true);
+          if (!std::isfinite(latency)) continue;
           double margin = 0;
           if (candidate.output) {
             margin = -candidate.output->get_delay() * 1e-9;
           } else if (candidate.check && mm) {
-            const float check = evalEndpointCheckSec(*mm, term, m, ps.is_async_check_endpoint,
-                rfAt(edge.local_rf), rfAt(r), slew, lane.slew_s, m, design.pinTermName(edge.pin));
+            const float check = evalEndpointCheckSec(*mm, term, m, candidate.is_async,
+                rfAt(edge.local_rf), rfAt(r), slew, lane.slew_s, m, design.pinTermName(edge.pin),
+                candidate.check_type, candidate.capture_clock, iid);
             margin = (m ? 1 : -1) * applyDerateFactor(check,
                 dataDerateFactor(m, r, ista::DerateDelay::kCheck, iid, mid));
           }
@@ -715,7 +710,7 @@ void IstaIncBackend::evalEndpointRequired(PinId ep) {
             if (has_margin) {
               const auto pair = sdc.resolve_clock_uncertainty_value(from, launch_tr, to, cap_tr, analysisAt(m));
               const double uncertainty = pair ? *pair * 1e-9 : edge.uncertainty_s;
-              const auto credit = computeClockCpprCredit(lane.launch_clk_pin, edge.pin, m, edge.local_rf);
+              const auto credit = computeClockCpprCredit(lane.launch_clk_pin, lane.launch_clk_rf, edge.pin, edge.local_rf, m);
               margin += latency + (m ? uncertainty - credit : credit - uncertainty);
             }
             if (resolved.path_delay) {
@@ -741,6 +736,7 @@ void IstaIncBackend::evalEndpointRequired(PinId ep) {
           }
           if (!std::isfinite(required)) continue;
           tighten(lane.required_s, required, m);
+          tighten(lane.endpoint_required_s, required, m);
           const float slack = m ? lane.arrival_s - float(required) : float(required) - lane.arrival_s;
           auto& summary = ps.slacks;
           summary.global[m] = std::min(summary.global[m], slack);

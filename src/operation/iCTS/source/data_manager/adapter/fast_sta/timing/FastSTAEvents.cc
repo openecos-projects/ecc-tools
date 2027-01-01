@@ -301,8 +301,12 @@ void FastStaGateBatch::Summary::flush()
 
 auto FastStaGateBatch::Summary::preserves(const Summary& floor) const -> bool
 {
-  constexpr double tolerance = 1e-5;
-  return worst >= floor.worst - tolerance && sum >= floor.sum - tolerance && endpoints >= floor.endpoints - tolerance;
+  constexpr double kWorstTolerance = 1e-5;
+  const double sum_tolerance = std::max(1e-5, 1e-6 * std::abs(floor.sum));
+  const double endpoints_tolerance = std::max(1e-5, 1e-6 * std::abs(floor.endpoints));
+  return std::isfinite(worst) && std::isfinite(sum) && std::isfinite(endpoints) && std::isfinite(floor.worst) && std::isfinite(floor.sum)
+         && std::isfinite(floor.endpoints) && worst >= floor.worst - kWorstTolerance && sum >= floor.sum - sum_tolerance
+         && endpoints >= floor.endpoints - endpoints_tolerance;
 }
 
 void FastStaGateBatch::reject(const char* why, const Group& group, Witness event, unsigned side)

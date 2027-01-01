@@ -307,6 +307,7 @@ LibertyCell ReadLiberty::readCell(idb::LibCell* lib_cell)
     timing_cell.set_leakage_power(leakage_mw / power_scale);
   }
   timing_cell.set_is_sequential(lib_cell->isSequentialCell());
+  timing_cell.set_has_state_table(lib_cell->get_state_table().has_value());
   timing_cell.set_is_clock_gating(lib_cell->isICG());
   timing_cell.set_is_macro(lib_cell->isMacroCell());
   timing_cell.set_slew_lower_threshold_pct_rise(lib_library->get_slew_lower_threshold_pct_rise());
@@ -373,7 +374,8 @@ void ReadLiberty::readPort(LibertyCell& timing_cell, idb::LibPort* lib_port)
   LibertyPort timing_cell_port;
   timing_cell_port.set_port_name(lib_port->get_port_name());
   timing_cell_port.set_declaration_index(static_cast<int32_t>(timing_cell.get_port_map().size()));
-  timing_cell_port.set_capacitance(lib_port->get_port_cap());
+  if (lib_port->has_port_cap())
+    timing_cell_port.set_capacitance(lib_port->get_port_cap());
   timing_cell_port.set_drive_resistance(lib_port->driveResistance());
   idb::LibLibrary* library = lib_port->get_ower_cell()->get_owner_lib();
   timing_cell_port.set_fanout_load(lib_port->get_fanout_load().value_or(library->get_default_fanout_load().value_or(1.0)));

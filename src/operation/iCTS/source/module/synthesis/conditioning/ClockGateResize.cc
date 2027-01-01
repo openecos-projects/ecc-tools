@@ -55,6 +55,33 @@
 
 namespace icts {
 namespace {
+constexpr std::size_t kMaxPreCp2EvaluatedGates = 128U;
+constexpr double kMaxPreCp2WallSeconds = 150.0;
+
+// Approximate load by fanout, then wire span, before any trial timing or cloning.
+auto gatePriority(const ClockPropagationArc& arc) -> detail::GatePriority
+{
+  detail::GatePriority priority{arc.inst->get_name(), 0U, 0};
+  const auto* net = arc.output_pin ? arc.output_pin->get_net() : nullptr;
+  if (!net) {
+    return priority;
+  }
+  const auto origin = arc.output_pin->get_location();
+  int xmin = origin.get_x(), xmax = xmin, ymin = origin.get_y(), ymax = ymin;
+  for (const auto* pin : net->get_loads()) {
+    if (!pin)
+      continue;
+    ++priority.fanout;
+    const auto point = pin->get_location();
+    xmin = std::min(xmin, point.get_x());
+    xmax = std::max(xmax, point.get_x());
+    ymin = std::min(ymin, point.get_y());
+    ymax = std::max(ymax, point.get_y());
+  }
+  priority.hpwl_dbu = static_cast<std::int64_t>(xmax) - xmin + ymax - ymin;
+  return priority;
+}
+
 using ResizeMasterCache = std::map<std::tuple<std::string, std::string, std::string>, std::vector<std::string>>;
 
 auto collectMember(const Design& design, const Wrapper& wrapper, const ClockPropagationArc& arc, bool gate, std::map<std::string_view, std::size_t>& rejections)
@@ -330,6 +357,22 @@ auto sinkArrivals(const FastSTA& sta, FastStaContextId context) -> SinkArrivals
 
 }  // namespace
 
+void detail::rankAndLimitGates(std::vector<GatePriority>& gates)
+{
+  std::ranges::sort(gates, [](const auto& a, const auto& b) {
+    const auto lhs = std::tie(a.fanout, a.hpwl_dbu);
+    const auto rhs = std::tie(b.fanout, b.hpwl_dbu);
+    return lhs != rhs ? lhs > rhs : a.name < b.name;
+  });
+  if (gates.size() > kMaxPreCp2EvaluatedGates)
+    gates.resize(kMaxPreCp2EvaluatedGates);
+}
+
+auto detail::gateTimeBudgetExpired(std::size_t eligible, std::size_t evaluated, double elapsed_seconds) -> bool
+{
+  return eligible > kMaxPreCp2EvaluatedGates && evaluated > 0U && elapsed_seconds >= kMaxPreCp2WallSeconds;
+}
+
 auto ClockGateResize::run(Wrapper& wrapper, FastSTA& sta, FastStaContextId source, const SdcClockData& constraints, double skew_bound_ns,
                           const std::string& clock_name, const std::string& clock_net_name, std::unique_ptr<Design>& retained, ClockLayout& layout,
                           ScopedFastStaContext& reusable_routes, ClockGateResizeBaseline* fallback, ClockPlacementCache* session_placement,
@@ -348,6 +391,8 @@ auto ClockGateResize::run(Wrapper& wrapper, FastSTA& sta, FastStaContextId sourc
     elapsed += ClockTimer::now() - start;
     return result;
   };
+  std::size_t eligible = 0U;
+  std::size_t evaluated = 0U;
   std::size_t timing_trials = 0U;
   std::size_t candidates = 0U;
   std::size_t accepted = 0U;
@@ -358,7 +403,7 @@ auto ClockGateResize::run(Wrapper& wrapper, FastSTA& sta, FastStaContextId sourc
       counts += std::string(", ") + std::string(reason) + "=" + std::to_string(count);
     }
     CTSLOG.info(Loc::current(), "Clock gate resize summary: clock=", clock_name, ", candidates=", candidates, ", accepted=", accepted,
-                ", timing_trials=", timing_trials, ", wall_s=", monitor.getElapsedSeconds(), counts);
+                ", timing_trials=", timing_trials, ", wall_s=", monitor.getElapsedSeconds(), ", eligible=", eligible, ", evaluated=", evaluated, counts);
     CTSLOG.info(Loc::current(), "Clock gate resize work: clock=", clock_name, ", placement_s=", Seconds(placement_time).count(),
                 ", legalization_search_s=", Seconds(search_time).count(), ", clone_s=", Seconds(clone_time).count(),
                 ", route_certification_s=", Seconds(route_time).count(), ", synchronization_s=", Seconds(timing_time).count());
@@ -368,13 +413,16 @@ auto ClockGateResize::run(Wrapper& wrapper, FastSTA& sta, FastStaContextId sourc
     log_summary();
     return 0U;
   }
-  std::vector<std::string> gates;
+  std::vector<detail::GatePriority> gates;
   for (const auto& arc : clock->get_propagation_arcs()) {
     if (arc.inst != nullptr && arc.origin == ClockPropagationOrigin::kTracedInput
         && (arc.kind == ClockPropagationKind::kClockGate || (arc.kind == ClockPropagationKind::kClockMux && !arc.mode_selected_mux))) {
-      gates.push_back(arc.inst->get_name());
+      gates.push_back(gatePriority(arc));
     }
   }
+
+  eligible = gates.size();
+  detail::rankAndLimitGates(gates);
 
   bool baseline_ready = timing_session.id().has_value();
   ClockPlacementCache standalone_placement;
@@ -436,7 +484,11 @@ auto ClockGateResize::run(Wrapper& wrapper, FastSTA& sta, FastStaContextId sourc
     }
   };
 
-  for (const auto& name : gates) {
+  for (const auto& priority : gates) {
+    if (detail::gateTimeBudgetExpired(eligible, evaluated, monitor.getElapsedSeconds()))
+      break;
+    ++evaluated;
+    const auto& name = priority.name;
     clock = retained->findClock(clock_name, clock_net_name);
     const auto* gate = clock->findPropagationArc(retained->findInst(name));
     if (gate == nullptr || gate->input_pin == nullptr || gate->output_pin == nullptr) {
@@ -1180,6 +1232,8 @@ auto ClockGateResize::run(Wrapper& wrapper, FastSTA& sta, FastStaContextId sourc
     }
     accepted += accepted_gate;
   }
+  if (evaluated < eligible)
+    rejections["budget_capped"] = eligible - evaluated;
   log_summary();
   return accepted;
 }

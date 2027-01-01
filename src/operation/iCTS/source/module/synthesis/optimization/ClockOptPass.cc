@@ -38,6 +38,12 @@ namespace icts::optimization {
 
 namespace {
 
+auto eligibleForPass(const ClockEvalState& clock, bool closure) -> bool
+{
+  const bool legal = clock.violations.total() == 0U;
+  return closure ? !legal : legal;
+}
+
 auto seedBatchProposals(ClockOptPassState& state, Checkpoint checkpoint, bool closure, std::size_t count, std::vector<ClockOptPassState::Proposal>& proposals,
                         std::vector<bool>& completed) -> void
 {
@@ -45,14 +51,9 @@ auto seedBatchProposals(ClockOptPassState& state, Checkpoint checkpoint, bool cl
     return;
   }
   auto& retained = state.retained.value();
-  auto& facts = state.facts.value();
-  const auto eligible = [&](const ClockEvalState& clock) {
-    const bool legal = clock.violations.total() == 0U;
-    return closure ? !legal || (clock.independent_routes && facts.routing->hasTrackPromotion()) : legal;
-  };
   for (std::size_t i = 0; i < count; ++i) {
     const auto& current = retained[i];
-    if (!eligible(current)) {
+    if (!eligibleForPass(current, closure)) {
       continue;
     }
     const bool filter = !closure && current.sharedBoundary();
@@ -377,6 +378,8 @@ auto advanceClock(ClockOptPassState& state, Checkpoint checkpoint, std::size_t c
   auto& retained = state.retained.value();
   auto& facts = state.facts.value();
   const bool closure = checkpoint == Checkpoint::kElectricalClosure;
+  if (closure && initial_violations[clock] == 0U)
+    return;
   const bool legal = retained[clock].violations.total() == 0U;
   if (handled[clock] && legal) {
     auto& retry = pending[clock];
@@ -385,7 +388,7 @@ auto advanceClock(ClockOptPassState& state, Checkpoint checkpoint, std::size_t c
       edits.physical += accepted.physical;
       edits.sizing += accepted.sizing;
     }
-    if (closure && initial_violations[clock] && retained[clock].independent_routes && facts.routing->hasTrackPromotion()) {
+    if (closure && retained[clock].independent_routes && facts.routing->hasTrackPromotion()) {
       const auto compacted = state.trial.tryClock(checkpoint, clock, 1U, {}, nullptr, ClockOptPassState::TrialScope::kCompactTrunks);
       edits.physical += compacted.physical;
       edits.sizing += compacted.sizing;
@@ -398,13 +401,7 @@ auto advanceClock(ClockOptPassState& state, Checkpoint checkpoint, std::size_t c
     }
     return;
   }
-  if (legal && closure && retained[clock].independent_routes && facts.routing->hasTrackPromotion()) {
-    const auto accepted = state.trial.tryClock(checkpoint, clock, 1U);
-    edits.physical += accepted.physical;
-    edits.sizing += accepted.sizing;
-    return;
-  }
-  if (closure == legal) {
+  if (!eligibleForPass(retained[clock], closure)) {
     return;
   }
   const auto round = runElectricalRounds(state, checkpoint, clock, closure, initial_violations, handled, edits);
@@ -448,10 +445,7 @@ auto ClockOptPassState::tryBatch(Checkpoint checkpoint, std::vector<bool>& handl
   const bool closure = checkpoint == Checkpoint::kElectricalClosure;
   const auto count = retained_states.size();
   const auto index = static_cast<unsigned>(checkpoint);
-  const auto eligible = [&](const ClockEvalState& state) {
-    const bool legal = state.violations.total() == 0U;
-    return closure ? !legal || (state.independent_routes && facts_state.routing->hasTrackPromotion()) : legal;
-  };
+  const auto eligible = [closure](const ClockEvalState& clock) { return eligibleForPass(clock, closure); };
   if (std::ranges::count_if(retained_states, eligible) < 2) {
     return {};
   }

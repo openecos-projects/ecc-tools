@@ -962,7 +962,7 @@ class LibArc : public LibObject
 
   std::unique_ptr<LibCurrentData> getOutputCurrent(TransType trans_type, double slew, double load);
 
-  double getDriveResistance() { return _table_model->driveResistance(); }
+  double getDriveResistance() { return _table_model ? _table_model->driveResistance() : 0.0; }
 
  private:
   std::string _src_port;                           //!< The liberty timing arc source port, for liberty

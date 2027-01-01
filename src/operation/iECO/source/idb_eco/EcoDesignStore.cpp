@@ -17,6 +17,7 @@ void DesignView::Impl::clearAll() {
   routing_layer_name_to_idx.clear();
   placement_blockages.clear();
   masters.clear();
+  seq_override_layers.clear();
   insts.clear();
   nets.clear();
   pins.clear();
@@ -307,7 +308,13 @@ bool DesignView::isInstDontTouch(InstId inst) const {
   return impl_->isValidInst(inst) && impl_->insts[inst].dont_touch;
 }
 bool DesignView::isInstSequential(InstId inst) const {
-  return impl_->isValidInst(inst) && impl_->insts[inst].is_sequential;
+  if (!impl_->isValidInst(inst)) return false;
+  const auto& ir = impl_->insts[inst];
+  if (impl_->isValidMaster(ir.master_id)) {
+    const int8_t lib_seq = impl_->masters[ir.master_id].lib_sequential;
+    if (lib_seq != -1) return lib_seq == 1;
+  }
+  return ir.is_sequential;
 }
 
 SizeDbu DesignView::masterSize(MasterId master) const {
@@ -467,6 +474,57 @@ void DesignView::setDontUseMaster(MasterId master, bool flag) {
   cmd.old_flag = mr.dont_use;
   impl_->pushUndo(std::move(cmd));
   mr.dont_use = flag;
+}
+
+DesignView::Impl::SeqOverrideLayer& DesignView::Impl::getOrCreateSeqOverrideLayer(const void* owner) {
+  for (auto& layer : seq_override_layers) {
+    if (layer.owner == owner) return layer;
+  }
+  seq_override_layers.push_back({owner, {}});
+  return seq_override_layers.back();
+}
+
+void DesignView::Impl::recomputeMasterSequentialOverrides() {
+  const auto manual = std::find_if(seq_override_layers.begin(), seq_override_layers.end(),
+                                   [](const auto& layer) { return layer.owner == nullptr; });
+  for (MasterId mid = 0; mid < masters.size(); ++mid) {
+    auto& value = masters[mid].lib_sequential;
+    value = -1;
+    if (manual != seq_override_layers.end() && mid < manual->values.size() && manual->values[mid] != -1) {
+      value = manual->values[mid];
+      continue;
+    }
+    for (const auto& layer : seq_override_layers) {
+      if (layer.owner && mid < layer.values.size() && layer.values[mid] != -1) {
+        value = layer.values[mid];
+        break;
+      }
+    }
+  }
+}
+
+void DesignView::setMasterSequential(MasterId master, bool is_seq) {
+  if (!impl_->isValidMaster(master)) return;
+  auto& values = impl_->getOrCreateSeqOverrideLayer(nullptr).values;
+  if (master >= values.size()) values.resize(impl_->masters.size(), -1);
+  values[master] = is_seq ? 1 : 0;
+  impl_->recomputeMasterSequentialOverrides();
+}
+
+void DesignView::setMasterSequentialOverrides(const void* owner, std::span<const int8_t> overrides) {
+  auto& values = impl_->getOrCreateSeqOverrideLayer(owner).values;
+  values.assign(overrides.begin(), overrides.end());
+  impl_->recomputeMasterSequentialOverrides();
+}
+
+void DesignView::clearMasterSequentialOverrides(const void* owner) {
+  std::erase_if(impl_->seq_override_layers, [owner](const auto& layer) { return layer.owner == owner; });
+  impl_->recomputeMasterSequentialOverrides();
+}
+
+void DesignView::clearMasterSequentialOverrides() {
+  impl_->seq_override_layers.clear();
+  impl_->recomputeMasterSequentialOverrides();
 }
 
 void DesignView::setClockNet(NetId net, bool flag) {

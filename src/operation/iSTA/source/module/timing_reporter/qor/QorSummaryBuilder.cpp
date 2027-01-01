@@ -32,6 +32,27 @@
 #include "network/Network.hpp"
 
 namespace ista {
+namespace {
+std::optional<double> singleCycleFrequency(const TimingPath& path, double period)
+{
+  const double interval = ReportPathContext::captureEdgeTime(path) - ReportPathContext::launchEdgeTime(path);
+  const double adjustment = path.get_required_time_adjustment();
+  if (!std::isfinite(period) || period <= kTimingTolerance || !std::isfinite(interval) || std::fabs(interval - period) > kTimingTolerance
+      || !std::isfinite(adjustment) || std::fabs(adjustment) > kTimingTolerance)
+    return std::nullopt;
+  const double effective_period = period - path.get_slack();
+  if (!std::isfinite(effective_period) || effective_period <= kTimingTolerance)
+    return std::nullopt;
+  return 1000.0 / effective_period;
+}
+
+void updateMinimum(std::optional<double>& minimum, std::optional<double> candidate)
+{
+  if (candidate && (!minimum || *candidate < *minimum))
+    minimum = candidate;
+}
+}  // namespace
+
 int32_t QorSummaryBuilder::getFanoutViolationNum()
 {
   const std::vector<FanoutCheck>& checks = _database.fanoutChecks();
@@ -55,23 +76,43 @@ std::vector<std::string> QorSummaryBuilder::getQorSortedGroupList(std::map<std::
 
 std::optional<double> QorSummaryBuilder::getQorFrequency(TimingPath& path)
 {
-  // Period minus slack is meaningful only for a single cycle of one clock.
+  const auto& launch_name = path.get_clock_name();
+  const auto& capture_name = path.get_capture_clock_name();
+  if (path.get_analysis_type() != AnalysisType::kMax || launch_name.empty() || capture_name.empty())
+    return std::nullopt;
+  const auto& clocks = _database.sdc().get_clock_map();
+  const auto launch = clocks.find(launch_name);
+  if (launch == clocks.end())
+    return std::nullopt;
+  const double period = launch->second.get_period();
+  if (launch_name != capture_name) {
+    // A virtual IO clock can represent the same cycle as its physical clock.
+    const auto capture = clocks.find(capture_name);
+    if (capture == clocks.end() || launch->second.isVirtual() == capture->second.isVirtual())
+      return std::nullopt;
+    const double capture_period = capture->second.get_period();
+    if (!std::isfinite(capture_period) || capture_period <= kTimingTolerance || std::fabs(period - capture_period) > kTimingTolerance)
+      return std::nullopt;
+  }
+  return singleCycleFrequency(path, period);
+}
+
+std::optional<double> QorSummaryBuilder::getQorReg2RegFrequency(TimingPath& path)
+{
   const auto& name = path.get_clock_name();
-  if (name.empty() || name != path.get_capture_clock_name() || path.get_analysis_type() != AnalysisType::kMax)
+  if (path.get_analysis_type() != AnalysisType::kMax || name.empty() || name != path.get_capture_clock_name())
     return std::nullopt;
   const auto& clocks = _database.sdc().get_clock_map();
   const auto clock = clocks.find(name);
-  if (clock == clocks.end())
+  if (clock == clocks.end() || clock->second.isVirtual())
     return std::nullopt;
-  const double period = clock->second.get_period();
-  const double interval = ReportPathContext::captureEdgeTime(path) - ReportPathContext::launchEdgeTime(path);
-  if (!std::isfinite(period) || period <= ista::kTimingTolerance || !std::isfinite(interval) || std::fabs(interval - period) > ista::kTimingTolerance
-      || std::fabs(path.get_required_time_adjustment()) > ista::kTimingTolerance)
+
+  // Exclude IO without restricting sequential cells to a single output pin.
+  ReportPathContext context(_database);
+  if (path.get_source_type() == PathSourceType::kInput || path.get_input_delay() || path.get_output_delay() || context.isPort(path.get_start_point())
+      || context.isClockSourceStartPoint(path.get_start_point()) || context.isPort(path.get_end_point()))
     return std::nullopt;
-  const double effective_period = period - path.get_slack();
-  if (!std::isfinite(effective_period) || effective_period <= ista::kTimingTolerance)
-    return std::nullopt;
-  return 1000.0 / effective_period;
+  return singleCycleFrequency(path, clock->second.get_period());
 }
 
 int32_t QorSummaryBuilder::getQorCellArea()
@@ -118,6 +159,13 @@ QorSummary QorSummaryBuilder::build(ReportPathSelector& selector)
       summary.setup_tns_map[group_name] = 0.0;
       summary.setup_nvp_map[group_name] = 0;
       summary.setup_frequency_map[group_name] = getQorFrequency(*setup_timing_path_list.front());
+      // An input path can outrank a register path at the same endpoint.
+      auto& reg2reg_frequency = summary.setup_reg2reg_frequency_map[group_name];
+      for (auto& [endpoint, paths] : timing_path_group.endpointPaths()) {
+        for (TimingPath& path : paths)
+          updateMinimum(reg2reg_frequency, getQorReg2RegFrequency(path));
+      }
+      updateMinimum(summary.summary_reg2reg_frequency_mhz, reg2reg_frequency);
       for (TimingPath* timing_path : setup_timing_path_list) {
         if (timing_path->get_slack() < 0.0) {
           summary.setup_tns_map[group_name] += timing_path->get_slack();

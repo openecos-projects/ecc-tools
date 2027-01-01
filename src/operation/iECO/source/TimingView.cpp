@@ -181,6 +181,10 @@ float TimingView::pinWorstSlack(PinId pin, CornerMode mode) const {
   return backend_ ? backend_->pinWorstSlack(pin, mode) : std::numeric_limits<float>::infinity();
 }
 
+float TimingView::endpointWorstSlack(PinId pin, CornerMode mode) const {
+  return backend_ ? backend_->endpointWorstSlack(pin, mode) : std::numeric_limits<float>::infinity();
+}
+
 PinPathTiming TimingView::pinWorstPathTiming(PinId pin, CornerMode mode) const {
   return backend_ ? backend_->pinWorstPathTiming(pin, mode) : PinPathTiming{};
 }
@@ -267,6 +271,7 @@ bool TimingView::isStartpointPin(PinId pin) const {
 }
 
 bool TimingView::isClockPin(PinId pin) const { return backend_ && backend_->isClockPin(pin); }
+bool TimingView::isClockPin(PinId pin, CornerMode mode) const { return backend_ && backend_->isClockPin(pin, mode); }
 bool TimingView::isClockNet(NetId net) const { return backend_ && backend_->isClockNet(net); }
 
 float TimingView::primaryClockPeriod() const {
@@ -323,6 +328,14 @@ bool TimingView::isMasterClockGating(MasterId master) const {
 
 bool TimingView::isMasterThreeState(MasterId master) const {
   return backend_ && backend_->isMasterThreeState(master);
+}
+
+bool TimingView::isPinThreeState(PinId pin) const {
+  return backend_ && backend_->isPinThreeState(pin);
+}
+
+bool TimingView::isMasterMacro(MasterId master) const {
+  return backend_ && backend_->isMasterMacro(master);
 }
 
 float TimingView::masterPinCap(MasterId master, std::string_view term_name, CornerMode mode,

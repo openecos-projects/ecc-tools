@@ -14,11 +14,36 @@
 //
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
+#include <limits>
+
 #include "fixture/FastSTATestModel.hh"
 #include "gtest/gtest.h"
 #include "timing/FastSTAClockPropagation.hh"
 
 namespace icts_test {
+
+TEST(FastSTADiagnosticTest, ScalesAggregateSlackToleranceButProtectsWorstPath)
+{
+  const icts::FastStaGateBatch::Summary floor{.worst = -2.0, .sum = -4000.0, .endpoints = -1000.0};
+  auto trial = floor;
+  trial.sum -= 1.79e-6;
+  trial.endpoints -= 1.79e-6;
+  EXPECT_TRUE(trial.preserves(floor));
+  trial.sum -= 0.003;
+  trial.endpoints -= 0.0009;
+  EXPECT_TRUE(trial.preserves(floor));
+  trial.worst -= 2e-5;
+  EXPECT_FALSE(trial.preserves(floor));
+  trial = floor;
+  trial.sum -= 0.0041;
+  EXPECT_FALSE(trial.preserves(floor));
+  trial = floor;
+  trial.endpoints -= 0.0011;
+  EXPECT_FALSE(trial.preserves(floor));
+  trial = floor;
+  trial.sum = std::numeric_limits<double>::infinity();
+  EXPECT_FALSE(trial.preserves(floor));
+}
 
 TEST(FastSTADiagnosticTest, ReportsIncompleteClockPin)
 {

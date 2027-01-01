@@ -36,6 +36,7 @@ class QorSummaryBuilder
   int32_t getFanoutViolationNum();
   std::vector<std::string> getQorSortedGroupList(std::map<std::string, double>& value_map);
   std::optional<double> getQorFrequency(TimingPath& timing_path);
+  std::optional<double> getQorReg2RegFrequency(TimingPath& timing_path);
   int32_t getQorCellArea();
   int32_t getQorLeafCellK();
 

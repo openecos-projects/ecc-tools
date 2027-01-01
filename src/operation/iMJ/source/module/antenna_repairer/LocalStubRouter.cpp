@@ -613,6 +613,9 @@ void LocalStubRouter::initLayersAndMetadata(idb::IdbLayout* layout,
     info.min_area = std::max<int64_t>(0, static_cast<int64_t>(r->get_area()));
 
     if (tbl && tbl->is_parallel() && tbl->get_parallel()) {
+      for (int32_t pw : tbl->get_parallel()->get_width_list()) {
+        info.max_rule_width = std::max(info.max_rule_width, pw);
+      }
       for (const auto& row : tbl->get_parallel()->get_spacing_table()) {
         for (int32_t val : row) {
           info.max_spacing = std::max(info.max_spacing, val);
@@ -625,6 +628,9 @@ void LocalStubRouter::initLayersAndMetadata(idb::IdbLayout* layout,
           continue;
         }
         info.max_spacing = std::max(info.max_spacing, item->get_min_spacing());
+        if (item->get_spacing_type() == idb::IdbLayerSpacingType::kSpacingRange) {
+          info.max_rule_width = std::max(info.max_rule_width, item->get_min_width());
+        }
         if (item->get_spacing_type() == idb::IdbLayerSpacingType::kSpacingEndOfLine || item->get_eol_width() > 0) {
           EolSpacingRule er;
           er.spacing = std::max<int32_t>(0, item->get_min_spacing());
@@ -1178,8 +1184,11 @@ std::vector<RoutingObstacleBox> LocalStubRouter::queryMergedRoutingObstacles(int
         auto pit = _owner_pg_tag.find(okey);
         if (pit != _owner_pg_tag.end()) {
           const PGPinTag& tag = pit->second;
-          if ((!exempt_pg->term_name.empty() && tag.term_name == exempt_pg->term_name) ||
-              (exempt_pg->is_power && tag.is_power) || (exempt_pg->is_ground && tag.is_ground)) {
+          const bool polarity_conflict =
+              (exempt_pg->is_power && tag.is_ground) || (exempt_pg->is_ground && tag.is_power);
+          if (!polarity_conflict &&
+              ((!exempt_pg->term_name.empty() && tag.term_name == exempt_pg->term_name) ||
+               (exempt_pg->is_power && tag.is_power) || (exempt_pg->is_ground && tag.is_ground))) {
             continue;
           }
         }
@@ -1520,8 +1529,11 @@ bool LocalStubRouter::checkCutSetValid(const std::vector<CutShapeBox>& proposed_
             auto pit = _owner_pg_tag.find(okey);
             if (pit != _owner_pg_tag.end()) {
               const PGPinTag& tag = pit->second;
-              if ((!exempt_pg->term_name.empty() && tag.term_name == exempt_pg->term_name) ||
-                  (exempt_pg->is_power && tag.is_power) || (exempt_pg->is_ground && tag.is_ground)) {
+              const bool polarity_conflict =
+                  (exempt_pg->is_power && tag.is_ground) || (exempt_pg->is_ground && tag.is_power);
+              if (!polarity_conflict &&
+                  ((!exempt_pg->term_name.empty() && tag.term_name == exempt_pg->term_name) ||
+                   (exempt_pg->is_power && tag.is_power) || (exempt_pg->is_ground && tag.is_ground))) {
                 continue;
               }
             }
@@ -1975,7 +1987,8 @@ bool LocalStubRouter::validateCandidateCell(idb::IdbNet* target_net, const Candi
     if (pg.layer_idx < 0 || pg.layer_idx >= static_cast<int>(_layers.size())) {
       continue;
     }
-    const int32_t margin = _layers[pg.layer_idx].max_spacing + 2 * _layers[pg.layer_idx].width;
+    const int32_t margin =
+        _layers[pg.layer_idx].max_spacing + std::max(2 * _layers[pg.layer_idx].width, _layers[pg.layer_idx].max_rule_width);
     const idb::IdbRect qrect(pg.rect.get_low_x() - margin, pg.rect.get_low_y() - margin,
                              pg.rect.get_high_x() + margin, pg.rect.get_high_y() + margin);
     for (const RoutingObstacleBox& fob : queryMergedRoutingObstacles(pg.layer_idx, qrect, nullptr, &pg)) {
@@ -1993,7 +2006,8 @@ bool LocalStubRouter::validateCandidateCell(idb::IdbNet* target_net, const Candi
     if (obs.layer_idx < 0 || obs.layer_idx >= static_cast<int>(_layers.size())) {
       continue;
     }
-    const int32_t margin = std::max(_layers[obs.layer_idx].max_spacing, obs.min_spacing) + 2 * _layers[obs.layer_idx].width;
+    const int32_t margin = std::max(_layers[obs.layer_idx].max_spacing, obs.min_spacing)
+                           + std::max(2 * _layers[obs.layer_idx].width, _layers[obs.layer_idx].max_rule_width);
     const idb::IdbRect qrect(obs.rect.get_low_x() - margin, obs.rect.get_low_y() - margin,
                              obs.rect.get_high_x() + margin, obs.rect.get_high_y() + margin);
     for (const RoutingObstacleBox& fob : queryMergedRoutingObstacles(obs.layer_idx, qrect, nullptr, nullptr)) {

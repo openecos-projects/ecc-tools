@@ -30,6 +30,8 @@ struct QorSummary
   std::map<std::string, double> setup_tns_map{};
   std::map<std::string, int32_t> setup_nvp_map{};
   std::map<std::string, std::optional<double>> setup_frequency_map{};
+  std::map<std::string, std::optional<double>> setup_reg2reg_frequency_map{};
+  std::optional<double> summary_reg2reg_frequency_mhz{};
   std::map<std::string, double> hold_wns_map{};
   std::map<std::string, double> hold_tns_map{};
   std::map<std::string, int32_t> hold_nvp_map{};

@@ -323,6 +323,9 @@ class TimingView {
   float pinRequired(PinId pin, CornerMode mode, RiseFall rf) const;
   float pinSlack(PinId pin, CornerMode mode, RiseFall rf) const;
   float pinWorstSlack(PinId pin, CornerMode mode) const;
+  /// Worst slack at this endpoint, excluding downstream constraints propagated through
+  /// transparent latches. Falls back to pinWorstSlack() for non-endpoint pins.
+  float endpointWorstSlack(PinId pin, CornerMode mode) const;
   PinPathTiming pinWorstPathTiming(PinId pin, CornerMode mode) const;
   float pinSlew(PinId pin, CornerMode mode, RiseFall rf) const;
   float pinMaxSlewLimit(PinId pin) const;
@@ -355,6 +358,8 @@ class TimingView {
   bool isEndpointPin(PinId pin) const;
   bool isStartpointPin(PinId pin) const;
   bool isClockPin(PinId pin) const;
+  /// Clock role in one corner, for pins that carry data in the other corner.
+  bool isClockPin(PinId pin, CornerMode mode) const;
   /// True if net is on an active SDC clock tree (DEF USE CLOCK or propagated from create_clock).
   bool isClockNet(NetId net) const;
 
@@ -375,6 +380,10 @@ class TimingView {
   bool isMasterSequential(MasterId master) const;
   bool isMasterClockGating(MasterId master) const;
   bool isMasterThreeState(MasterId master) const;
+  // True for live inout pins and Liberty three-state drivers while attached.
+  bool isPinThreeState(PinId pin) const;
+  // Liberty is_macro_cell, independent of the physical LEF class.
+  bool isMasterMacro(MasterId master) const;
   float masterPinCap(MasterId master, std::string_view term_name,
                      CornerMode mode = CornerMode::kLate,
                      RiseFall rf = RiseFall::kRise) const;

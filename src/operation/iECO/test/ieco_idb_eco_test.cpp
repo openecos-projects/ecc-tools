@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MulanPSL-2.0
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -77,11 +78,13 @@ struct TestDesignFixture {
     }
 
     auto* mlist = layout->get_cell_master_list();
-    addMaster(mlist, site, "BUFX1", 400, 1000, idb::CellMasterType::kCore,
-              {{"A", idb::IdbConnectDirection::kInput, idb::IdbConnectType::kSignal, 100, 500},
-               {"Y", idb::IdbConnectDirection::kOutput, idb::IdbConnectType::kSignal, 300, 500},
-               {"VDD", idb::IdbConnectDirection::kInOut, idb::IdbConnectType::kPower, 200, 1000},
-               {"VSS", idb::IdbConnectDirection::kInOut, idb::IdbConnectType::kGround, 200, 0}});
+    for (const char* name : {"BUFX1", "BUFX1_LVT"}) {
+      addMaster(mlist, site, name, 400, 1000, idb::CellMasterType::kCore,
+                {{"A", idb::IdbConnectDirection::kInput, idb::IdbConnectType::kSignal, 100, 500},
+                 {"Y", idb::IdbConnectDirection::kOutput, idb::IdbConnectType::kSignal, 300, 500},
+                 {"VDD", idb::IdbConnectDirection::kInOut, idb::IdbConnectType::kPower, 200, 1000},
+                 {"VSS", idb::IdbConnectDirection::kInOut, idb::IdbConnectType::kGround, 200, 0}});
+    }
     addMaster(mlist, site, "BUFX2", 800, 1000, idb::CellMasterType::kCore,
               {{"A", idb::IdbConnectDirection::kInput, idb::IdbConnectType::kSignal, 150, 500},
                {"Y", idb::IdbConnectDirection::kOutput, idb::IdbConnectType::kSignal, 650, 500},
@@ -181,6 +184,51 @@ struct TestDesignFixture {
   }
 };
 
+void checkTransactionJournal(ieco::DesignView& dv) {
+  const auto driver = dv.findInst("u_drv");
+  const auto gate = dv.findInst("u_g1");
+  const auto lvt = dv.findMaster("BUFX1_LVT");
+  const auto mid = dv.findNet("n_mid");
+  std::vector<ieco::NetId> moved{dv.findNet("n_in1"), mid, dv.findNet("n_cone1")};
+  std::sort(moved.begin(), moved.end());
+
+  ieco::EcoTransaction outer(dv);
+  check(dv.replaceMaster(driver, lvt), "VT swap failed");
+  check(outer.nonReplaceAffectedNets().empty() && outer.replacedInsts() == std::vector{driver},
+        "pure VT swap must report only its instance");
+  {
+    ieco::EcoTransaction inner(dv);
+    check(dv.moveInst(gate, {4400, 1000}, ieco::Orient::kN), "nested move failed");
+    check(inner.nonReplaceAffectedNets() == moved && inner.replacedInsts().empty(),
+          "pure move must report only its incident nets");
+    check(outer.nonReplaceAffectedNets().empty() && outer.replacedInsts().empty(),
+          "inactive parent frame must be hidden");
+    inner.commit();
+  }
+  auto all = moved;
+  all.push_back(dv.findNet("n_in0"));
+  std::sort(all.begin(), all.end());
+  check(outer.affectedNets() == all && outer.nonReplaceAffectedNets() == moved && outer.replacedInsts() == std::vector{driver},
+        "mixed frame must retain shared n_mid and exclude swap-only n_in0 from moved nets");
+
+  const auto output = dv.findInst("u_out_buf");
+  check(dv.replaceMaster(output, lvt) && dv.replaceMaster(driver, dv.findMaster("BUFX1")), "repeat swap failed");
+  std::vector<ieco::InstId> swapped{output, driver};
+  std::sort(swapped.begin(), swapped.end());
+  check(outer.replacedInsts() == swapped, "replacement IDs must be sorted and unique");
+  outer.rollback();
+  check(outer.nonReplaceAffectedNets().empty() && outer.replacedInsts().empty(), "closed frame must be empty");
+
+  ieco::EcoTransaction structural(dv);
+  const auto temporary = dv.createNet("temporary");
+  const auto input = dv.findInstPin(driver, "A");
+  check(dv.disconnectPin(input) && dv.connectPin(input, temporary) && dv.disconnectPin(input) && dv.destroyNet(temporary),
+        "temporary reconnect failed");
+  dv.setClockNet(mid, true);
+  check(structural.nonReplaceAffectedNets() == structural.affectedNets() && structural.replacedInsts().empty(),
+        "structural edits must include disconnected, destroyed and clock nets");
+}
+
 struct OrientTrackingListener final : ieco::DesignEventListener {
   struct MoveEvent {
     ieco::InstId inst;
@@ -206,6 +254,51 @@ int main() {
   check(dv.aliveInstCount() == 7 && dv.aliveNetCount() == 7, "initial counts mismatch");
   check(dv.rows().size() == 6 && dv.siteWidthDbu() == 200 && dv.rowHeightDbu() == 1000,
         "row metadata mismatch");
+
+  checkTransactionJournal(dv);
+
+  // Neither another driver nor a bidirectional pin can be moved behind a buffer.
+  {
+    ieco::EcoTransaction tx(dv);
+    const auto net = dv.findNet("n_mid");
+    const auto driver = dv.netDriverPin(net);
+    const auto second = dv.findInstPin(dv.findInst("u_g3"), "Y");
+    const auto pad = dv.findInstPin(dv.findInst("u_pad"), "PAD");
+    check(dv.connectPin(second, net) && dv.disconnectPin(pad) && dv.connectPin(pad, net), "create multi-driver net");
+    check(dv.netDriverPin(net) == driver && dv.pinDir(second) == ieco::PinDir::kOutput &&
+              dv.pinDir(pad) == ieco::PinDir::kInout, "unexpected driver or pin directions");
+    const auto before = dv.computeStructureHash();
+    for (auto invalid : {second, pad}) {
+      const ieco::PinId loads[] = {dv.findInstPin(dv.findInst("u_g1"), "A"), invalid};
+      const auto result = dv.insertBuffer(net, loads, dv.findMaster("BUFX1"));
+      check(result.status == ieco::BufferInsertionStatus::kInvalidLoad && dv.computeStructureHash() == before,
+            "invalid load must reject the whole insertion without editing the net");
+    }
+    tx.rollback();
+  }
+
+  {
+    ieco::EcoTransaction tx(dv);
+    check(dv.disconnectPin(dv.netDriverPin(dv.findNet("n_cone2"))), "disconnect buffer input driver");
+    const auto before = dv.computeStructureHash();
+    check(!dv.removeBuffer(dv.findInst("u_out_buf")) && dv.computeStructureHash() == before,
+          "removeBuffer must reject an undriven input without edits");
+    tx.rollback();
+  }
+
+  for (const auto* net_name : {"n_cone2", "n_out"}) {
+    for (bool bidirectional : {false, true}) {
+      ieco::EcoTransaction tx(dv);
+      const auto extra = bidirectional ? dv.findInstPin(dv.findInst("u_pad"), "PAD")
+                                       : dv.findInstPin(dv.findInst("u_g3"), "Y");
+      if (bidirectional) check(dv.disconnectPin(extra), "disconnect pad");
+      check(dv.connectPin(extra, dv.findNet(net_name)), "connect unsafe pin to buffer net");
+      const auto before = dv.computeStructureHash();
+      check(!dv.removeBuffer(dv.findInst("u_out_buf")) && dv.computeStructureHash() == before,
+            "removeBuffer must reject multi-driver and INOUT nets without edits");
+      tx.rollback();
+    }
+  }
 
   // 1. Pad-only / INOUT dont_touch auto-marking
   const uint32_t pad_marked = dv.markExternalPadOnlyNetsDontTouch();
