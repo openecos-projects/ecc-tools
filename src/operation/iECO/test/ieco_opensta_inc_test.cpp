@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MulanPSL-2.0
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -1008,6 +1009,195 @@ void checkMissingCornerMasters(const fs::path& work_dir, ieco::DesignView& dv,
   check(dv.isDontUseMaster(dv.findMaster("TBUFX1")), "min-only dont_use reaches DesignView");
   tv.detach();
   ieco::test::checkLefClassification(dv, tv, check);
+}
+
+void testTransparentLatchLoopAndBorrowClassification(const fs::path& work_dir) {
+  const auto cells = work_dir / "latch.lef";
+  const auto lib = work_dir / "latch.lib";
+  const auto def = work_dir / "latch.def";
+  const auto sdc = work_dir / "latch.sdc";
+  std::string lef = kCellLef;
+  lef.insert(lef.rfind("END LIBRARY"), R"LEF(
+MACRO LATCHX1
+  CLASS CORE ; ORIGIN 0 0 ; SIZE 1.600 BY 1.000 ; SYMMETRY X Y ; SITE core ;
+  PIN D DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.05 0.4 0.15 0.6 ; END END D
+  PIN G DIRECTION INPUT ; USE CLOCK ; PORT LAYER M1 ; RECT 0.40 0.4 0.50 0.6 ; END END G
+  PIN Q DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 1.40 0.4 1.50 0.6 ; END END Q
+END LATCHX1
+)LEF");
+  writeText(cells, lef);
+  std::string liberty = makeLiberty("latch_lib", 0.70, 25.0, 1.0);
+  liberty.insert(liberty.rfind('}'), R"LIB(
+  cell (LATCHX1) {
+    area : 1.60;
+    latch (IQ, IQN) { enable : "G"; data_in : "D"; }
+    pin (G) { direction : input; clock : true; capacitance : 0.006; }
+    pin (D) {
+      direction : input; capacitance : 0.004;
+      timing () { related_pin : "G"; timing_type : setup_falling;
+        rise_constraint (scalar) { values ("10"); }
+        fall_constraint (scalar) { values ("10"); }
+      }
+      timing () { related_pin : "G"; timing_type : hold_falling;
+        rise_constraint (scalar) { values ("5"); }
+        fall_constraint (scalar) { values ("5"); }
+      }
+    }
+    pin (Q) {
+      direction : output; function : "IQ";
+      timing () { related_pin : "G"; timing_type : rising_edge;
+        cell_rise (scalar) { values ("10"); }
+        cell_fall (scalar) { values ("10"); }
+        rise_transition (scalar) { values ("20"); }
+        fall_transition (scalar) { values ("20"); }
+      }
+      timing () { related_pin : "D"; timing_type : combinational; timing_sense : positive_unate;
+        cell_rise (scalar) { values ("15"); }
+        cell_fall (scalar) { values ("15"); }
+        rise_transition (scalar) { values ("20"); }
+        fall_transition (scalar) { values ("20"); }
+      }
+    }
+  }
+)LIB");
+  writeText(lib, liberty);
+  writeText(def, R"DEF(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN latch_top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 20000 10000 ) ;
+ROW ROW_0 core 1000 1000 N DO 80 BY 1 STEP 200 0 ;
+COMPONENTS 5 ;
+  - L LATCHX1 + PLACED ( 2000 1000 ) N ;
+  - U_FB BUFX1 + PLACED ( 4000 1000 ) N ;
+  - FF_FB DFFX1 + PLACED ( 6000 1000 ) N ;
+  - L_IN LATCHX1 + PLACED ( 8000 1000 ) N ;
+  - FF_IN DFFX1 + PLACED ( 10000 1000 ) N ;
+END COMPONENTS
+PINS 2 ;
+  - clk + NET clk + DIRECTION INPUT + USE CLOCK + PLACED ( 0 1000 ) N ;
+  - din + NET din + DIRECTION INPUT + USE SIGNAL + PLACED ( 0 2000 ) N ;
+END PINS
+NETS 7 ;
+  - clk ( PIN clk ) ( L G ) ( L_IN G ) ( FF_FB CK ) ( FF_IN CK ) + USE CLOCK ;
+  - feedback ( L Q ) ( U_FB A ) ( FF_FB D ) ;
+  - loop ( U_FB Y ) ( L D ) ;
+  - din ( PIN din ) ( L_IN D ) ;
+  - data ( L_IN Q ) ( FF_IN D ) ;
+  - q_fb ( FF_FB Q ) ;
+  - q_in ( FF_IN Q ) ;
+END NETS
+END DESIGN
+)DEF");
+  idb::IdbBuilder builder;
+  std::vector<std::string> lefs{(work_dir / "tech.lef").string(), cells.string()};
+  builder.buildLef(lefs);
+  builder.buildDef(def.string());
+  ieco::EcoSession session;
+  auto& dv = session.design();
+  auto& tv = session.timing();
+  check(dv.attach(builder.get_def_service()->get_design(), builder.get_def_service()->get_layout()),
+        "latch fixture design attachment");
+  ieco::OpenStaAttachConfig cfg;
+  cfg.max_lib_paths = {lib.string()};
+  cfg.sdc_path = sdc.string();
+  cfg.thread_count = 1;
+
+  const auto late = ieco::CornerMode::kLate;
+  const auto loop_d = dv.findInstPin(dv.findInst("L"), "D");
+  const auto loop_q = dv.findInstPin(dv.findInst("L"), "Q");
+  const auto fb_d = dv.findInstPin(dv.findInst("FF_FB"), "D");
+  const auto input_d = dv.findInstPin(dv.findInst("L_IN"), "D");
+  const auto input_q = dv.findInstPin(dv.findInst("L_IN"), "Q");
+  const auto ff_d = dv.findInstPin(dv.findInst("FF_IN"), "D");
+  const auto din = dv.netDriverPin(dv.findNet("din"));
+  for (bool open : {false, true}) {
+    std::string constraints = R"SDC(
+create_clock -name clk -period 100 [get_ports clk]
+set_input_delay -clock clk 22 [get_ports din]
+)SDC";
+    if (open) {
+      // The open loop has no clock launch. A reference pin schedules the seed
+      // at L/D, and zero loop delay lets arrivals converge with cyclic prevPaths.
+      constraints += R"SDC(
+set_case_analysis 1 [get_pins {L/G L_IN/G}]
+set_assigned_delay -cell -from [get_pins L/D] -to [get_pins L/Q] 0
+set_assigned_delay -cell -from [get_pins U_FB/A] -to [get_pins U_FB/Y] 0
+set_input_delay -clock clk -reference_pin [get_pins FF_IN/CK] 30 [get_pins L/D]
+)SDC";
+    }
+    writeText(sdc, constraints);
+    check(tv.attachFromOpenSta(cfg), "latch fixture timing attachment");
+    const auto t0 = std::chrono::steady_clock::now();
+    tv.updateIncremental();
+    const auto details = tv.globalMetricsDetailed();
+    const auto groups = tv.groupMetrics();
+    const auto feedback_endpoint = open ? fb_d : loop_d;
+    const auto slack = tv.endpointWorstSlack(feedback_endpoint, late);
+    const auto tagged = tv.collectTaggedChecks({}, /*include_all_endpoints=*/true);
+    const auto ends = tv.findPathEnds(late, 8);
+    const auto paths = tv.findSetupDataPaths(8, /*include_non_violating=*/true);
+    check(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(500),
+          "transparent latch timing queries took too long");
+
+    check(details.valid && groups.valid && tagged.complete, "incomplete latch timing results");
+    check(groups.reg2reg.measured_setup_endpoints == (open ? 1u : 3u) &&
+              groups.io.measured_setup_endpoints == 1u,
+          "latch endpoint counts must distinguish register and input launches");
+    check(std::isfinite(slack) && std::abs(slack - details.raw_reg2reg_setup_wns) < 1e-13f,
+          "feedback endpoint slack must determine the reg2reg WNS");
+
+    auto checkGroup = [&](ieco::PinId pin, std::string_view prefix) {
+      bool found = false;
+      for (const auto& tc : tagged.entries) {
+        if (tc.pin != pin || tc.corner != late || tc.coverage != ieco::CheckCoverage::kFinite) continue;
+        check(tc.group.starts_with(prefix), "wrong latch timing group at pin " +
+                  std::to_string(pin) + ": " + tc.group);
+        found = true;
+      }
+      check(found, "missing latch timing check at pin " + std::to_string(pin));
+    };
+    auto endpoint = [&](ieco::PinId pin) -> const ieco::PathEndSummary& {
+      const auto it = std::ranges::find(ends, pin, &ieco::PathEndSummary::endpoint_pin);
+      check(it != ends.end(), "missing latch path endpoint " + std::to_string(pin));
+      return *it;
+    };
+
+    checkGroup(fb_d, "reg2reg:");
+    checkGroup(ff_d, open ? "in2reg:" : "reg2reg:");
+    check(std::abs(endpoint(ff_d).arrival_s - 37e-12f) < 1e-13f,
+          "22 ps input plus 15 ps D->Q must reach FF_IN/D");
+    if (open) {
+      check(endpoint(ff_d).path_pins == std::vector<ieco::PinId>{din, input_d, input_q, ff_d},
+            "constant-open latch must retain the full input path");
+      check(endpoint(fb_d).path_pins.empty() && std::abs(endpoint(fb_d).arrival_s - 30e-12f) < 1e-13f,
+            "constant-open loop must retain endpoint timing without inventing a launch pin");
+    } else {
+      checkGroup(loop_d, "reg2reg:");
+      checkGroup(input_d, "in2reg:");
+      check(endpoint(input_d).path_pins == std::vector<ieco::PinId>{din, input_d} &&
+                endpoint(ff_d).path_pins == std::vector<ieco::PinId>{input_q, ff_d},
+            "borrowing latch must split the input and register paths at D and Q");
+      // The feedback delay exceeds the transparent window. Borrowing saturates
+      // at 50 ps - 10 ps setup, so Q arrives at 40 + 15 ps instead of G->Q's 10 ps.
+      check(slack < 0 && std::abs(endpoint(fb_d).arrival_s - 55e-12f) < 1e-13f &&
+                endpoint(loop_d).path_pins == std::vector<ieco::PinId>{
+                    loop_q, dv.findInstPin(dv.findInst("U_FB"), "A"),
+                    dv.findInstPin(dv.findInst("U_FB"), "Y"), loop_d},
+            "clocked feedback must borrow through D->Q and expand from L/Q");
+    }
+
+    check(paths.size() == (open ? 1u : 2u), "only setup paths with a launch pin can be expanded");
+    auto checkSetupPath = [&](ieco::PinId launch, ieco::PinId capture) {
+      const auto it = std::ranges::find(paths, capture, &ieco::SetupDataPath::capture_data_pin);
+      check(it != paths.end() && it->launch_data_pin == launch,
+            "missing or incorrect latch setup path to pin " + std::to_string(capture));
+    };
+    checkSetupPath(open ? din : input_q, ff_d);
+    if (!open) checkSetupPath(loop_q, fb_d);
+    tv.detach();
+  }
 }
 
 void testPinThreeStateAndSequentialSync(const fs::path& work_dir) {
@@ -6773,6 +6963,7 @@ set_output_delay -clock clk 10.0 [get_ports dout]
     }
     sess_opensta.flushAllAndDetach();
     sess_ista.flushAllAndDetach();
+    testTransparentLatchLoopAndBorrowClassification(work_dir);
     testPinThreeStateAndSequentialSync(work_dir);
     testOpaqueEtmCorners(work_dir);
     testLinkAndCornerChecks(work_dir);

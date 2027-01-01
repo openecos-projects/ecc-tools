@@ -16,6 +16,7 @@
 #include <tcl.h>
 
 #include "search/Genclks.hh"
+#include "search/Latches.hh"
 #include "search/Levelize.hh"
 #include "search/Sim.hh"
 #include "search/Tag.hh"
@@ -103,6 +104,74 @@ OpenStaIncBackend::ScopedStaTcl::ScopedStaTcl(sta::Sta* target) : lock(staGlobal
 OpenStaIncBackend::ScopedStaTcl::~ScopedStaTcl() { sta::Sta::setSta(prev_sta); }
 
 namespace {
+
+// Advance the slow pointer every other step of the caller's prevPath walk.
+// A meeting means the caller has already visited the full tail and cycle.
+struct PrevPathCycleGuard {
+  const sta::Path* slow;
+  size_t steps = 0;
+
+  bool reachedCycle(const sta::Path* cur) {
+    ++steps;
+    if ((steps & 1u) == 0u && slow && !slow->isNull()) slow = slow->prevPath();
+    return cur == slow;
+  }
+};
+
+bool isClockedLatchArc(const sta::Path* cur, const sta::TimingRole* role,
+                       const sta::StaState* st) {
+  if (!role || !role->isLatchDtoQ()) return false;
+  const sta::Edge* edge = cur->prevEdge(st);
+  return st->latches() && edge && st->latches()->isLatchDtoQ(edge, cur->mode(st));
+}
+
+bool isIoLaunchPath(const sta::Path* p, const sta::StaState* st) {
+  if (!p || p->isNull() || !st) return false;
+  const sta::Path* cur = p;
+  const sta::Path* start = p;
+  PrevPathCycleGuard guard{p};
+  while (cur) {
+    start = cur;
+    const sta::Path* prev = cur->prevPath();
+    if (!prev || prev->isNull() || prev->isClock(st)) break;
+
+    // PathExpanded starts at a borrowing latch's Q, but traces through an open latch.
+    if (const sta::TimingArc* arc = cur->prevArc(st)) {
+      const sta::TimingRole* role = arc->role();
+      if (role == sta::TimingRole::regClkToQ() || role == sta::TimingRole::latchEnToQ() ||
+          isClockedLatchArc(cur, role, st)) {
+        return false;
+      }
+    }
+    cur = prev;
+    if (guard.reachedCycle(cur)) return false;
+  }
+  if (!start || start->isNull()) return false;
+  if (const sta::Tag* t = start->tag(st); t && t->inputDelay() != nullptr) return true;
+  const sta::Pin* spin = start->pin(st);
+  return spin != nullptr && st->network() && st->network()->isTopLevelPort(spin);
+}
+
+// PathExpanded stops at a clocked D->Q before the first launch boundary.
+// After a register or enable arc it keeps walking the clock path to its root.
+bool canExpandPath(const sta::Path* path, const sta::StaState* st) {
+  if (!path || path->isNull()) return false;
+  PrevPathCycleGuard guard{path};
+  bool found_start = false;
+  while (const sta::Path* prev = path->prevPath()) {
+    if (prev->isNull()) return false;
+    if (!found_start) {
+      const sta::TimingArc* arc = path->prevArc(st);
+      if (!arc || !arc->role()) return false;
+      const sta::TimingRole* role = arc->role();
+      if (isClockedLatchArc(path, role, st)) return true;
+      found_start = role == sta::TimingRole::regClkToQ() || role == sta::TimingRole::latchEnToQ();
+    }
+    path = prev;
+    if (guard.reachedCycle(path)) return false;
+  }
+  return true;
+}
 
 std::string quoteTclWord(std::string_view word) {
   std::string out;
@@ -1469,6 +1538,7 @@ void OpenStaIncBackend::rebuildGenclkProtectionCache() {
           for (const sta::RiseFall* rf : sta::RiseFall::range()) {
             for (const sta::MinMax* mm : sta::MinMax::range()) {
               const sta::Path* p = genclks->srcPath(clk, gp, rf, mm);
+              PrevPathCycleGuard guard{p};
               while (p && !p->isNull()) {
                 if (sta::Vertex* pv = p->vertex(sta_.get())) {
                   genclk_cache_.vertices.insert(pv);
@@ -1477,6 +1547,7 @@ void OpenStaIncBackend::rebuildGenclkProtectionCache() {
                   }
                 }
                 p = p->prevPath();
+                if (guard.reachedCycle(p)) break;
               }
             }
           }
@@ -2107,27 +2178,9 @@ TaggedSnapshot OpenStaIncBackend::collectTaggedChecks(std::span<const PinId> pin
   const sta::MinMaxAll* mm_all = sta::MinMaxAll::all();
   const sta::Search* srch = sta_->search();
 
-  auto isIoLaunchPath = [&](const sta::Path* p) -> bool {
-    if (!p || !sta_) return false;
-    const sta::Path* cur = p;
-    const sta::Path* start = cur;
-    while (cur) {
-      start = cur;
-      const sta::Path* prev = cur->prevPath();
-      if (!prev || prev->isClock(sta_.get())) break;
-      cur = prev;
-    }
-    if (!start) return false;
-    if (const sta::Tag* t = start->tag(sta_.get())) {
-      if (t->inputDelay() != nullptr) return true;
-    }
-    const sta::Pin* spin = start->pin(sta_.get());
-    return spin != nullptr && sta_->network() && sta_->network()->isTopLevelPort(spin);
-  };
-
   auto classifyGroup = [&](PinId pid, sta::PathEnd* pe, const std::string& lclk,
                            const std::string& cclk) -> std::string {
-    const bool io_launch = isIoLaunchPath(pe->path());
+    const bool io_launch = isIoLaunchPath(pe->path(), sta_.get());
     const bool io_cap =
         design_.pinIsIoPort(pid) || pe->type() == sta::PathEnd::Type::output_delay;
     const InstId inst = design_.pinInst(pid);
@@ -2411,21 +2464,7 @@ void OpenStaIncBackend::recomputeGlobalMetrics(MeasuredEndpointPins* measured) {
           : st(s), setup_sc(ss), hold_sc_ptr(hs) {}
       sta::PathEndVisitor* copy() const override { return new EndSlackCollector(*this); }
       bool isIoLaunch(const sta::Path* p) const {
-        if (!p || !st) return false;
-        const sta::Path* cur = p;
-        const sta::Path* start = cur;
-        while (cur) {
-          start = cur;
-          const sta::Path* prev = cur->prevPath();
-          if (!prev || prev->isClock(st)) break;
-          cur = prev;
-        }
-        if (!start) return false;
-        if (const sta::Tag* t = start->tag(st)) {
-          if (t->inputDelay() != nullptr) return true;
-        }
-        const sta::Pin* spin = start->pin(st);
-        return spin != nullptr && st->network() && st->network()->isTopLevelPort(spin);
+        return isIoLaunchPath(p, st);
       }
       uint8_t classifyPathGroup(sta::PathEnd* path_end) const {
         const auto ptype = path_end->type();
@@ -6229,7 +6268,8 @@ std::vector<PathEndSummary> OpenStaIncBackend::findPathEnds(CornerMode mode,
     sum.required_s = static_cast<float>(pe->requiredTime(sta_.get()));
     sum.slack_s = static_cast<float>(pe->slack(sta_.get()));
 
-    if (const sta::Path* path = pe->path()) {
+    // Keep the endpoint timing even if a constant-open loop has no launch pin.
+    if (const sta::Path* path = pe->path(); canExpandPath(path, sta_.get())) {
       sta::PathExpanded expanded(path, sta_.get());
       const size_t start_idx = expanded.startIndex();
       for (size_t i = start_idx; i < expanded.size(); ++i) {
@@ -6315,7 +6355,7 @@ std::vector<SetupDataPath> OpenStaIncBackend::findSetupDataPaths(
 
     const sta::Path* path = pe->path();
     const sta::Vertex* end_v = pe->vertex(sta_.get());
-    if (!path || !end_v) continue;
+    if (!end_v || !canExpandPath(path, sta_.get())) continue;
     const PinId cap_pin = lookupPinId(end_v->pin());
     if (cap_pin == kInvalidId || !design_.isPinAlive(cap_pin) || design_.pinIsIoPort(cap_pin)) {
       continue;
