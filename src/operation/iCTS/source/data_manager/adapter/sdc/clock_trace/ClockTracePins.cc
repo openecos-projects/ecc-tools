@@ -85,6 +85,18 @@ auto AppendUniquePin(std::vector<idb::IdbPin*>& pins, std::unordered_set<idb::Id
   pins.push_back(pin);
 }
 
+auto IsPowerOrGroundPin(idb::IdbPin* pin) -> bool
+{
+  if (pin == nullptr) {
+    return false;
+  }
+  if (pin->is_special_net_pin()) {
+    return true;
+  }
+  auto* term = pin->get_term();
+  return term != nullptr && (term->is_power() || term->is_ground() || term->is_pdn());
+}
+
 }  // namespace
 
 auto CollectNetPins(idb::IdbNet* net) -> IdbNetPins
@@ -142,7 +154,7 @@ auto CollectNetPins(idb::IdbNet* net) -> IdbNetPins
 auto IsInputLike(idb::IdbPin* pin) -> bool
 {
   auto* term = pin == nullptr ? nullptr : pin->get_term();
-  if (term == nullptr) {
+  if (term == nullptr || IsPowerOrGroundPin(pin)) {
     return false;
   }
   return term->get_direction() == idb::IdbConnectDirection::kInput || term->get_direction() == idb::IdbConnectDirection::kInOut;
@@ -151,7 +163,7 @@ auto IsInputLike(idb::IdbPin* pin) -> bool
 auto IsOutputLike(idb::IdbPin* pin) -> bool
 {
   auto* term = pin == nullptr ? nullptr : pin->get_term();
-  if (term == nullptr) {
+  if (term == nullptr || IsPowerOrGroundPin(pin)) {
     return false;
   }
   return term->get_direction() == idb::IdbConnectDirection::kOutput || term->get_direction() == idb::IdbConnectDirection::kOutputTriState
