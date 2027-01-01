@@ -26,6 +26,7 @@
 #include "Monitor.hpp"
 #include "RTHeader.hpp"
 #include "RTInterface.hpp"
+#include "ReplayCapture.h"
 #include "Utility.hpp"
 
 namespace irt {
@@ -34,6 +35,7 @@ namespace irt {
 
 void DataManager::initInst()
 {
+  ecc::replay::invalidateRoutingCache();
   if (_dm_instance == nullptr) {
     _dm_instance = new DataManager();
   }
@@ -49,6 +51,7 @@ DataManager& DataManager::getInst()
 
 void DataManager::destroyInst()
 {
+  ecc::replay::invalidateRoutingCache();
   if (_dm_instance != nullptr) {
     delete _dm_instance;
     _dm_instance = nullptr;
@@ -619,8 +622,15 @@ size_t DataManager::getNetDetailedShapeCount(const Segment<LayerCoord>& segment)
   return count;
 }
 
+#ifdef IRT_REPLAY_TEST_COUNTERS
+thread_local size_t replay_shape_expansions = 0;
+#endif
+
 void DataManager::getNetDetailedShapeList(int32_t net_idx, const Segment<LayerCoord>& segment, std::vector<NetShape>& shapes)
 {
+#ifdef IRT_REPLAY_TEST_COUNTERS
+  ++replay_shape_expansions;
+#endif
   shapes.clear();
   const auto& first = segment.get_first();
   const auto& second = segment.get_second();

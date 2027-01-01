@@ -208,6 +208,7 @@ class RTInterface
   static void importTrackAxis(RoutingLayer& layer, idb::IdbLayerRouting& source, idb::IdbTrackGridList* records);
   static void backfillTrackAxis(RoutingLayer& layer, idb::IdbLayerRouting& source, idb::IdbTrackGridList& records);
   friend class GlobalRouter;
+  friend struct GlobalRouterTestAccess;
   friend class DetailedRouter;
   friend struct DRRefinementImpl;
   static void saveDRCheckpoint(const std::filesystem::path& directory, DRCheckpointStage stage, DRModelResult& result, DRCheckpointMetadata metadata,
