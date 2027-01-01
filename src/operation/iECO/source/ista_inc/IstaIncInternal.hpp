@@ -472,6 +472,9 @@ struct IstaIncBackend final : public ITimingBackend, public DesignEventListener 
   TimingGroupMetrics groupMetrics() const override;
   MeasuredEndpointPins measuredEndpointPins() const override;
   TrialTimingResult evaluateTrialScopeDetailed(uint64_t scope_id, TrialAccuracy accuracy) override;
+  TrialAccuracy lastTrialScopeAccuracy() const override { return last_trial_accuracy; }
+  TrialEvalStats trialEvalStats() const override { return trial_eval_stats; }
+  void resetTrialEvalStats() override { trial_eval_stats = {}; }
   PinPathTiming pinWorstPathTiming(PinId pin, CornerMode mode) const override;
   void rebuildAllDrvSets() override;
   const PathLane* worstLane(PinId pin, int mode, int rf = -1) const;
@@ -639,6 +642,9 @@ struct IstaIncBackend final : public ITimingBackend, public DesignEventListener 
   uint64_t beginTrialScopeImpl(std::span<const InstId> seed_insts);
   TimingMetrics evaluateTrialScopeImpl(uint64_t scope_id);
   void endTrialScopeImpl(uint64_t scope_id);
+
+  TrialAccuracy last_trial_accuracy = TrialAccuracy::kLocalProjection;
+  mutable TrialEvalStats trial_eval_stats{};
 };
 
 }  // namespace ieco

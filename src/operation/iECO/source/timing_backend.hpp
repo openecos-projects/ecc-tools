@@ -56,6 +56,9 @@ class ITimingBackend {
   }
   virtual void commitTrialScope(uint64_t /*scope_id*/) {}
   virtual void endTrialScope(uint64_t scope_id) = 0;
+  virtual TrialAccuracy lastTrialScopeAccuracy() const { return TrialAccuracy::kLocalProjection; }
+  virtual TrialEvalStats trialEvalStats() const { return {}; }
+  virtual void resetTrialEvalStats() {}
 
   // --- Pin & Global Timing Queries ---
   virtual TimingMetrics globalMetrics() const = 0;

@@ -182,6 +182,8 @@ void OpenStaIncBackend::clearInternalState() {
   rollback_baseline_valid_ = false;
   prev_paths_cleared_ = false;
   ensured_dcalc_max_level_ = -1;
+  last_trial_accuracy_ = TrialAccuracy::kLocalProjection;
+  trial_eval_stats_ = {};
   cached_metrics_ = {};
   cached_group_metrics_ = {};
   primary_clk_period_s_ = 0.0f;
@@ -1749,6 +1751,7 @@ void OpenStaIncBackend::refreshNetDrvViol(NetId nid) {
 }
 
 void OpenStaIncBackend::rebuildDrvViolSets() {
+  ++trial_eval_stats_.drv_full_rebuilds;
   slew_viol_pins_.clear();
   cap_viol_nets_.clear();
   fo_viol_nets_.clear();
@@ -2645,6 +2648,7 @@ void OpenStaIncBackend::recomputeGlobalMetrics(MeasuredEndpointPins* measured) {
 
 void OpenStaIncBackend::runIncrementalUpdateImpl(bool need_requireds) {
   if (!attached_ || !sta_) return;
+  ++trial_eval_stats_.full_sync_updates;
 
   // Capture dirty sets & pre-sync slot count before clearing so we can update DRV caches
   // incrementally in O(|touched|) without scanning 100k+ untouched pins!
@@ -2927,14 +2931,24 @@ bool OpenStaIncBackend::recomputeVertexCheckEdgeDelays(sta::Vertex* ep_v) {
 }
 
 bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out_metrics) {
-  if (!sta_ || !concrete_net_ || !late_scene_ || !rollback_baseline_valid_) return false;
-  if (propagated_clock_ || (has_generated_clocks_ && genclk_cache_.any_propagated_genclk)) {
+  auto failLocal = [&](uint64_t& bucket) -> bool {
+    ++bucket;
+    return false;
+  };
+  if (!sta_ || !concrete_net_ || !late_scene_ || !rollback_baseline_valid_) {
+    return failLocal(trial_eval_stats_.fb_baseline);
+  }
+  const bool any_propagated_clk =
+      propagated_clock_ || (has_generated_clocks_ && genclk_cache_.any_propagated_genclk);
+  if (any_propagated_clk) {
     for (const auto& [nid, snap] : frame.saved_rc) {
-      if (propagated_clock_ && isClockNetEffective(nid)) return false;
+      if (propagated_clock_ && isClockNetEffective(nid)) {
+        return failLocal(trial_eval_stats_.fb_clock);
+      }
       if (has_generated_clocks_ && genclk_cache_.valid && genclk_cache_.any_propagated_genclk &&
           nid < net_to_sta_.size() && net_to_sta_[nid] &&
           genclk_cache_.prop_src_nets.count(net_to_sta_[nid]) > 0) {
-        return false;
+        return failLocal(trial_eval_stats_.fb_clock);
       }
     }
   }
@@ -2945,8 +2959,12 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
   sta::Sdc* sdc_late = late_scene_->sdc();
   sta::Scene* early_sc = early_scene_ ? early_scene_ : late_scene_;
   sta::Sdc* sdc_early = early_sc ? early_sc->sdc() : sdc_late;
-  if (!graph || !gdc || !search || !mode || !sdc_late || !sdc_early) return false;
-  if (!search->requiredsExist() || !search->evalPred()) return false;
+  if (!graph || !gdc || !search || !mode || !sdc_late || !sdc_early) {
+    return failLocal(trial_eval_stats_.fb_baseline);
+  }
+  if (!search->requiredsExist() || !search->evalPred()) {
+    return failLocal(trial_eval_stats_.fb_baseline);
+  }
   ++frame.eval_count;
 
   // Snapshot untouched CK->Q delays of any sequential/memory drivers in touched_insts/touched_nets
@@ -2981,7 +2999,9 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
   // sta_->updateTiming(false) on speculative topology trials!
   if (frame.had_structural_mutation && frame.structural_preamble_dirty) {
     sta_->ensureLevelized();
-    if (!sta_->levelize() || !sta_->levelize()->levelized()) return false;
+    if (!sta_->levelize() || !sta_->levelize()->levelized()) {
+      return failLocal(trial_eval_stats_.fb_baseline);
+    }
     mode->clkNetwork()->ensureClkNetwork();
     mode->sim()->ensureConstantsPropagated();
     mode->sdc()->searchPreamble();
@@ -2993,12 +3013,15 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
     sta_->updateGeneratedClks();
     const int cur_max_lv = static_cast<int>(sta_->levelize()->maxLevel());
     if (cur_max_lv > ensured_dcalc_max_level_) {
+      ++trial_eval_stats_.dcalc_level_resizes;
       sta_->findDelays(static_cast<sta::Level>(-1));
       ensured_dcalc_max_level_ = cur_max_lv;
     }
     frame.structural_preamble_dirty = false;
   } else if (frame.had_structural_mutation) {
-    if (!sta_->levelize() || !sta_->levelize()->levelized()) return false;
+    if (!sta_->levelize() || !sta_->levelize()->levelized()) {
+      return failLocal(trial_eval_stats_.fb_baseline);
+    }
   }
 
   const sta::DcalcAPIndex ap_late = late_scene_->dcalcAnalysisPtIndex(sta::MinMax::max());
@@ -3286,7 +3309,9 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
   for (PinId ep_pid : slew_changed_eps) {
     if (sta::Vertex* lv = pinVertex(ep_pid)) {
       snapCheckEdges(lv);
-      if (!recomputeVertexCheckEdgeDelays(lv)) return false;
+      if (!recomputeVertexCheckEdgeDelays(lv)) {
+        return failLocal(trial_eval_stats_.fb_check_edge);
+      }
       frame.seq_check_endpoint_pins.push_back(ep_pid);
     }
   }
@@ -3300,7 +3325,9 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
       sta::Vertex* lv = pinVertex(pid);
       if (lv && search->isEndpoint(lv) && slew_changed_ep_set.insert(pid).second) {
         snapCheckEdges(lv);
-        if (!recomputeVertexCheckEdgeDelays(lv)) return false;
+        if (!recomputeVertexCheckEdgeDelays(lv)) {
+          return failLocal(trial_eval_stats_.fb_check_edge);
+        }
         frame.seq_check_endpoint_pins.push_back(pid);
       }
     }
@@ -3407,6 +3434,8 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
   bool any_envelope_mismatch = false;
   bool any_single_seq_delta = false;
   float min_single_early_delta = 0.0f;
+  auto& seq_reach = scratch.seq_reach;
+  seq_reach.assign(n_lv, 0);
   for (size_t i = 0; i < n_lv; ++i) {
     sta::Vertex* v = local_verts[i];
     // Single-pass fused VertexPathIterator reading arrivals, requireds, and worst-path slack
@@ -3480,7 +3509,9 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
     const sta::Pin* vpin = v->pin();
     if (sdc_late != sdc_early &&
         (sdc_late->hasInputDelay(vpin) != sdc_early->hasInputDelay(vpin) ||
-         sdc_late->isLeafPinClock(vpin) != sdc_early->isLeafPinClock(vpin))) return false;
+         sdc_late->isLeafPinClock(vpin) != sdc_early->isLeafPinClock(vpin))) {
+      return failLocal(trial_eval_stats_.fb_clock);
+    }
     if (v->isRoot() || concrete_net_->isTopLevelPort(vpin) || sdc_late->hasInputDelay(vpin) ||
         sdc_late->isLeafPinClock(vpin) || v->isRegClk()) {
       new_arr[i] = base_arr[i];
@@ -3492,6 +3523,7 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
     CornerRf seq_delta{};
     if (trySeqLaunchDelta(v, seq_delta)) {
       any_single_seq_delta = true;
+      seq_reach[i] = 1;
       min_single_early_delta =
           std::min({min_single_early_delta, seq_delta[1][0], seq_delta[1][1]});
       for (int c = 0; c < 2; ++c) {
@@ -3512,12 +3544,12 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
       if (!from_v) continue;
       const bool active = traversable(from_v, edge, v, mode);
       if (mode != early_sc->mode() && active != traversable(from_v, edge, v, early_sc->mode())) {
-        return false;
+        return failLocal(trial_eval_stats_.fb_clock);
       }
       if (!active) continue;
       const bool is_reg_clk = (role->genericRole() == sta::TimingRole::regClkToQ());
       if (!role->isWire() && role != sta::TimingRole::combinational() && !is_reg_clk) {
-        return false;  // Bail out to full OpenSTA for latches/macros/special timing roles
+        return failLocal(trial_eval_stats_.fb_seq_macro);  // Bail out to full OpenSTA for latches/macros/special timing roles
       }
       if (is_reg_clk) {
         // Recomputing a sequential launch after rewiring requires OpenSTA's
@@ -3525,17 +3557,24 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
         // clock arrival at CK and propagate it to Q as data.
         if (frame.had_structural_mutation) {
           frame.requires_full_timing = true;
-          return false;
+          return failLocal(trial_eval_stats_.fb_seq_macro);
         }
         const sta::LibertyPort* lp = concrete_net_->libertyPort(from_v->pin());
-        if (!lp || !lp->libertyCell() || lp->libertyCell()->isMacro()) return false;
+        if (!lp || !lp->libertyCell() || lp->libertyCell()->isMacro()) {
+          return failLocal(trial_eval_stats_.fb_seq_macro);
+        }
       }
       const sta::TimingArcSet* aset = edge->timingArcSet();
       if (!aset) continue;
 
       auto fit = v_to_idx.find(from_v);
       const CornerRf& fa = (fit != v_to_idx.end()) ? new_arr[fit->second] : getExtEntryArr(from_v);
-      if (fit != v_to_idx.end() && fit->second >= i) return false;  // Non-topological cycle
+      if (fit != v_to_idx.end()) {
+        if (fit->second >= i) {
+          return failLocal(trial_eval_stats_.fb_cycle_exc);  // Non-topological cycle
+        }
+        if (seq_reach[fit->second]) seq_reach[i] = 1;
+      }
 
       for (const sta::TimingArc* arc : aset->arcs()) {
         if (!arc || !arc->fromEdge() || !arc->toEdge()) continue;
@@ -3620,7 +3659,7 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
       if (sdc_late != sdc_early &&
           (sdc_late->hasInputDelay(vpin) != sdc_early->hasInputDelay(vpin) ||
            sdc_late->isLeafPinClock(vpin) != sdc_early->isLeafPinClock(vpin))) {
-        return false;
+        return failLocal(trial_eval_stats_.fb_clock);
       }
       if (v->isRoot() || concrete_net_->isTopLevelPort(vpin) || sdc_late->hasInputDelay(vpin) ||
           sdc_late->isLeafPinClock(vpin) || v->isRegClk()) {
@@ -3638,26 +3677,28 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
           if (!from_v) continue;
           const bool active = traversable(from_v, edge, v, mode);
           if (mode != early_sc->mode() && active != traversable(from_v, edge, v, early_sc->mode())) {
-            return false;
+            return failLocal(trial_eval_stats_.fb_clock);
           }
           if (!active) continue;
           const bool is_reg_clk = (role->genericRole() == sta::TimingRole::regClkToQ());
           if (!role->isWire() && role != sta::TimingRole::combinational() && !is_reg_clk) {
-            return false;
+            return failLocal(trial_eval_stats_.fb_seq_macro);
           }
           if (is_reg_clk) {
             if (frame.had_structural_mutation) {
               frame.requires_full_timing = true;
-              return false;
+              return failLocal(trial_eval_stats_.fb_seq_macro);
             }
             const sta::LibertyPort* lp = concrete_net_->libertyPort(from_v->pin());
-            if (!lp || !lp->libertyCell() || lp->libertyCell()->isMacro()) return false;
+            if (!lp || !lp->libertyCell() || lp->libertyCell()->isMacro()) {
+              return failLocal(trial_eval_stats_.fb_seq_macro);
+            }
           }
           if (!edge->timingArcSet()) continue;
           auto fit = v_to_idx.find(from_v);
           int fidx = -1;
           if (fit != v_to_idx.end()) {
-            if (fit->second >= i) return false;
+            if (fit->second >= i) return failLocal(trial_eval_stats_.fb_cycle_exc);
             fidx = static_cast<int>(fit->second);
           } else {
             auto [eit, inserted] =
@@ -3679,7 +3720,7 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
         if (!to_v) continue;
         const bool active = traversable(v, edge, to_v, mode);
         if (mode != early_sc->mode() && active != traversable(v, edge, to_v, early_sc->mode())) {
-          return false;
+          return failLocal(trial_eval_stats_.fb_clock);
         }
         if (!active) continue;
         auto tit = v_to_idx.find(to_v);
@@ -3746,10 +3787,10 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
       return true;
     };
     for (sta::Vertex* v : local_verts) {
-      if (!collectFromV(v)) return false;
+      if (!collectFromV(v)) return failLocal(trial_eval_stats_.fb_cycle_exc);
     }
     for (sta::Vertex* u : ext_entries) {
-      if (!collectFromV(u)) return false;
+      if (!collectFromV(u)) return failLocal(trial_eval_stats_.fb_cycle_exc);
     }
 
     auto findKeyIdx = [&](int c, const sta::Tag* tag) -> int {
@@ -3896,9 +3937,9 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
             if (!std::isfinite(a) || !std::isfinite(rq)) continue;
             const float env = is_late ? (rq - a) : (a - rq);
             const float ws = k_base_slk[c][idx].rf[r];
-            if (!std::isfinite(ws)) return false;
+            if (!std::isfinite(ws)) return failLocal(trial_eval_stats_.fb_bias);
             const float bias = ws - env;
-            if (std::abs(bias) > 150e-12f) return false;
+            if (std::abs(bias) > 150e-12f) return failLocal(trial_eval_stats_.fb_bias);
             k_bias[c][idx].rf[r] = bias;
           }
         }
@@ -3937,7 +3978,7 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
               break;
             }
           }
-          if (!any_fanin_has) return false;
+          if (!any_fanin_has) return failLocal(trial_eval_stats_.fb_cycle_exc);
         }
       }
 
@@ -4005,7 +4046,9 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
             }
             if (!any_key_req) {
               const PinId pid = lookupPinId(v->pin());
-              if (pid != kInvalidId && pid >= frame.orig_pin_slots) return false;
+              if (pid != kInvalidId && pid >= frame.orig_pin_slots) {
+                return failLocal(trial_eval_stats_.fb_new_exit);
+              }
             }
           }
           RfPair rq = is_exit_t[rev] ? k_base_req[c][idx] : RfPair{{req_init, req_init}};
@@ -4045,11 +4088,24 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
 
     bool any_seq_delta = false;
     float min_early_seq_delta = 0.0f;
+    seq_reach.assign(n_lv, 0);
     for (size_t i = 0; i < n_lv; ++i) {
       if (is_seq_delta[i]) {
         any_seq_delta = true;
+        seq_reach[i] = 1;
         min_early_seq_delta =
             std::min({min_early_seq_delta, seq_deltas[i][1][0], seq_deltas[i][1][1]});
+        continue;
+      }
+      if (is_start[i]) continue;
+      const size_t ie_beg = in_edge_off[i];
+      const size_t ie_end = in_edge_off[i + 1];
+      for (size_t e = ie_beg; e < ie_end; ++e) {
+        const int fidx = in_edges_flat[e].from_idx;
+        if (fidx >= 0 && seq_reach[static_cast<size_t>(fidx)]) {
+          seq_reach[i] = 1;
+          break;
+        }
       }
     }
     float min_exit_hold = kPosInf;
@@ -4107,8 +4163,10 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
         frame.local_pin_worst[pid] = pin_w;
       }
       if (!is_exit_t[i]) continue;
-      if (std::isfinite(base_h)) min_exit_hold = std::min(min_exit_hold, base_h);
-      if (std::isfinite(new_h)) min_exit_hold = std::min(min_exit_hold, new_h);
+      if (seq_reach[i]) {
+        if (std::isfinite(base_h)) min_exit_hold = std::min(min_exit_hold, base_h);
+        if (std::isfinite(new_h)) min_exit_hold = std::min(min_exit_hold, new_h);
+      }
       if (std::isfinite(new_s) && new_s < proj.setup_wns) proj.setup_wns = new_s;
       if (std::isfinite(new_h) && new_h < proj.hold_wns) proj.hold_wns = new_h;
       if (search->isEndpoint(v)) {
@@ -4122,10 +4180,10 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
         }
       }
     }
-    if (frame.had_structural_mutation && any_seq_delta &&
+    if (any_propagated_clk && frame.had_structural_mutation && any_seq_delta &&
         min_exit_hold < (-min_early_seq_delta) + 6e-12f) {
       frame.requires_full_timing = true;
-      return false;
+      return failLocal(trial_eval_stats_.fb_seq_hold);
     }
     out_metrics = proj;
     return true;
@@ -4148,7 +4206,7 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
       if (!to_v) continue;
       const bool active = traversable(v, edge, to_v, mode);
       if (mode != early_sc->mode() && active != traversable(v, edge, to_v, early_sc->mode())) {
-        return false;
+        return failLocal(trial_eval_stats_.fb_clock);
       }
       if (!active) continue;
       auto tit = v_to_idx.find(to_v);
@@ -4166,7 +4224,7 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
           !std::isfinite(base_req[rev][0][1])) {
         const PinId pid = lookupPinId(v->pin());
         if (pid != kInvalidId && pid >= frame.orig_pin_slots) {
-          return false;
+          return failLocal(trial_eval_stats_.fb_new_exit);
         }
       }
     }
@@ -4234,8 +4292,10 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
         base_h = std::min(base_h, base_arr[i][1][r] - base_req[i][1][r]);
       }
     }
-    if (std::isfinite(base_h)) min_single_exit_hold = std::min(min_single_exit_hold, base_h);
-    if (std::isfinite(new_h)) min_single_exit_hold = std::min(min_single_exit_hold, new_h);
+    if (seq_reach[i]) {
+      if (std::isfinite(base_h)) min_single_exit_hold = std::min(min_single_exit_hold, base_h);
+      if (std::isfinite(new_h)) min_single_exit_hold = std::min(min_single_exit_hold, new_h);
+    }
     if (std::isfinite(new_s) && new_s < proj.setup_wns) proj.setup_wns = new_s;
     if (std::isfinite(new_h) && new_h < proj.hold_wns) proj.hold_wns = new_h;
     if (search->isEndpoint(v)) {
@@ -4247,10 +4307,10 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
       }
     }
   }
-  if (frame.had_structural_mutation && any_single_seq_delta &&
+  if (any_propagated_clk && frame.had_structural_mutation && any_single_seq_delta &&
       min_single_exit_hold < (-min_single_early_delta) + 6e-12f) {
     frame.requires_full_timing = true;
-    return false;
+    return failLocal(trial_eval_stats_.fb_seq_hold);
   }
 
   out_metrics = proj;
@@ -4268,6 +4328,7 @@ uint64_t OpenStaIncBackend::beginTrialScope(std::span<const InstId> seed_insts) 
   // calls to sta_->updateTiming() or sta_->findRequireds()!
   if (!canUseReadOnlyBaseline()) {
     if (metrics_dirty_ || requireds_dirty_ || !sta_->search()->requiredsExist()) {
+      ++trial_eval_stats_.begin_scope_syncs;
       runIncrementalUpdateImpl(/*need_requireds=*/true);
     }
     if (drv_sets_dirty_) {
@@ -4448,6 +4509,9 @@ TrialTimingResult OpenStaIncBackend::evaluateTrialScopeDetailed(uint64_t scope_i
     frame.used_local_eval = evaluateTrialLocal(frame, local_proj);
     force_full = frame.requires_full_timing;
   } else {
+    if (accuracy != TrialAccuracy::kFullIncremental) {
+      ++trial_eval_stats_.fb_baseline;
+    }
     frame.used_local_eval = false;
   }
 
@@ -4628,6 +4692,8 @@ TrialTimingResult OpenStaIncBackend::evaluateTrialScopeDetailed(uint64_t scope_i
     out.raw_hold_wns = cached_metrics_.hold_wns;
     out.measured_setup_endpoints = cached_measured_setup_endpoints_;
     out.measured_hold_endpoints = cached_measured_hold_endpoints_;
+    last_trial_accuracy_ = out.actual_accuracy;
+    ++trial_eval_stats_.local_trials;
     return out;
   }
   recomputeGlobalMetrics();
@@ -4644,6 +4710,12 @@ TrialTimingResult OpenStaIncBackend::evaluateTrialScopeDetailed(uint64_t scope_i
   out.measured_setup_endpoints = cached_measured_setup_endpoints_;
   out.measured_hold_endpoints = cached_measured_hold_endpoints_;
   out.valid = (sta_->endpoints().empty() || cached_measured_setup_endpoints_ > 0);
+  last_trial_accuracy_ = out.actual_accuracy;
+  if (accuracy == TrialAccuracy::kFullIncremental) {
+    ++trial_eval_stats_.explicit_full_trials;
+  } else {
+    ++trial_eval_stats_.fallback_full_trials;
+  }
   return out;
 }
 
@@ -5035,6 +5107,7 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
         if (sta_->levelize() && sta_->levelize()->levelized()) {
           const int cur_max_lv = static_cast<int>(sta_->levelize()->maxLevel());
           if (cur_max_lv > ensured_dcalc_max_level_) {
+            ++trial_eval_stats_.dcalc_level_resizes;
             sta_->findDelays(static_cast<sta::Level>(-1));
             ensured_dcalc_max_level_ = cur_max_lv;
           }

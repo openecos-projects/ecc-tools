@@ -23,11 +23,15 @@ TimingView::TrialScope::~TrialScope() {
 }
 
 TimingMetrics TimingView::TrialScope::evaluateTrial() {
-  return timing_.evaluateTrialScope(scope_id_);
+  const TimingMetrics m = timing_.evaluateTrialScope(scope_id_);
+  last_accuracy_ = timing_.lastTrialScopeAccuracy();
+  return m;
 }
 
 TrialTimingResult TimingView::TrialScope::evaluateTrialDetailed(TrialAccuracy accuracy) {
-  return timing_.evaluateTrialScopeDetailed(scope_id_, accuracy);
+  const TrialTimingResult res = timing_.evaluateTrialScopeDetailed(scope_id_, accuracy);
+  last_accuracy_ = res.actual_accuracy;
+  return res;
 }
 
 void TimingView::TrialScope::commit() {
@@ -143,6 +147,18 @@ TimingMetrics TimingView::evaluateTrialScope(uint64_t scope_id) {
 TrialTimingResult TimingView::evaluateTrialScopeDetailed(uint64_t scope_id,
                                                          TrialAccuracy accuracy) {
   return backend_ ? backend_->evaluateTrialScopeDetailed(scope_id, accuracy) : TrialTimingResult{};
+}
+
+TrialAccuracy TimingView::lastTrialScopeAccuracy() const {
+  return backend_ ? backend_->lastTrialScopeAccuracy() : TrialAccuracy::kLocalProjection;
+}
+
+TrialEvalStats TimingView::trialEvalStats() const {
+  return backend_ ? backend_->trialEvalStats() : TrialEvalStats{};
+}
+
+void TimingView::resetTrialEvalStats() {
+  if (backend_) backend_->resetTrialEvalStats();
 }
 
 void TimingView::commitTrialScope(uint64_t scope_id) {

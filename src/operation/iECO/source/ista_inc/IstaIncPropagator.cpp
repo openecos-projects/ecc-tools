@@ -1241,7 +1241,11 @@ TrialTimingResult IstaIncBackend::evaluateTrialScopeDetailed(uint64_t scope_id, 
   if (accuracy == TrialAccuracy::kLocalProjection && !frame.requires_full) {
     frame.used_local_eval = true;
     cached_metrics = evaluateTrialScopeImpl(scope_id);
-    if (!frame.requires_full) return globalMetricsDetailed();
+    if (!frame.requires_full) {
+      last_trial_accuracy = TrialAccuracy::kLocalProjection;
+      ++trial_eval_stats.local_trials;
+      return globalMetricsDetailed();
+    }
   }
   // A previous projection may already have changed the forward frontier.
   // Reset those values before testing convergence in the real incremental pass.
@@ -1252,7 +1256,14 @@ TrialTimingResult IstaIncBackend::evaluateTrialScopeDetailed(uint64_t scope_id, 
   }
   frame.requires_full = true;
   metrics_dirty = true;
+  ++trial_eval_stats.full_sync_updates;
   runIncrementalUpdate();
+  last_trial_accuracy = TrialAccuracy::kFullIncremental;
+  if (accuracy == TrialAccuracy::kFullIncremental) {
+    ++trial_eval_stats.explicit_full_trials;
+  } else {
+    ++trial_eval_stats.fallback_full_trials;
+  }
   return cached_detail;
 }
 

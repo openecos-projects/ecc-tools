@@ -828,6 +828,56 @@ int main() {
             "restoring clock mode after launch test must preserve the original timing");
     }
 
+    // TrialEvalStats & TrialScope::lastActualAccuracy telemetry contract
+    {
+      tv.updateIncremental();
+      tv.resetTrialEvalStats();
+      {
+        ieco::ScopedCallbackPause pause(sess_opensta.eventBus());
+        ieco::EcoTransaction tx(dv);
+        ieco::TimingView::TrialScope scope(tv, std::span<const ieco::InstId>(&u_b1, 1));
+        check(dv.replaceMaster(u_b1, m_b2), "stats trial #1 replaceMaster");
+        (void)scope.evaluateTrial();
+        check(scope.lastActualAccuracy() == ieco::TrialAccuracy::kLocalProjection,
+              "stats trial #1 must stay kLocalProjection");
+        tx.rollback();
+      }
+      {
+        ieco::ScopedCallbackPause pause(sess_opensta.eventBus());
+        ieco::EcoTransaction tx(dv);
+        ieco::TimingView::TrialScope scope(tv, std::span<const ieco::InstId>(&u_b1, 1));
+        check(dv.replaceMaster(u_b1, m_b2), "stats trial #2 replaceMaster");
+        (void)scope.evaluateTrial();
+        check(scope.lastActualAccuracy() == ieco::TrialAccuracy::kLocalProjection,
+              "stats trial #2 must stay kLocalProjection");
+        tx.rollback();
+      }
+      const auto st_local = tv.trialEvalStats();
+      check(st_local.local_trials == 2u && st_local.explicit_full_trials == 0u &&
+                st_local.fallback_full_trials == 0u && st_local.begin_scope_syncs == 0u &&
+                st_local.drv_full_rebuilds == 0u,
+            "consecutive rolled-back local trials must have 0 full trials, 0 scope syncs, 0 DRV rebuilds");
+      {
+        ieco::ScopedCallbackPause pause(sess_opensta.eventBus());
+        ieco::EcoTransaction tx(dv);
+        ieco::TimingView::TrialScope scope(tv, std::span<const ieco::InstId>(&u_b1, 1));
+        check(dv.replaceMaster(u_b1, m_b2), "stats trial #3 replaceMaster");
+        const auto full_r = scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
+        check(full_r.actual_accuracy == ieco::TrialAccuracy::kFullIncremental &&
+                  scope.lastActualAccuracy() == ieco::TrialAccuracy::kFullIncremental,
+              "explicit full trial must report kFullIncremental");
+        tx.rollback();
+      }
+      const auto st_full = tv.trialEvalStats();
+      check(st_full.local_trials == 2u && st_full.explicit_full_trials == 1u &&
+                st_full.fallback_full_trials == 0u,
+            "explicit full trial must increment explicit_full_trials only");
+      tv.updateIncremental();
+      const auto st_sync = tv.trialEvalStats();
+      check(st_sync.full_sync_updates == st_full.full_sync_updates + 1u,
+            "updateIncremental must increment full_sync_updates");
+    }
+
     // Structural insertBuffer inside paused-EventBus TrialScope: rollback then commit
     {
       const float arr_pre = tv.pinArrival(ff2_d, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
@@ -1269,6 +1319,7 @@ set_multicycle_path -setup 2 -from [get_clocks alt_clk] -to [get_clocks core_clk
         scfg.propagate_all_clocks = true;
         check(tv.attachFromOpenSta(scfg), "seq CK->Q trial attach failed");
         tv.updateIncremental();
+        tv.resetTrialEvalStats();
         const auto seq_base = tv.globalMetrics();
         {
           ieco::ScopedCallbackPause pause(sess_opensta.eventBus());
@@ -1279,8 +1330,14 @@ set_multicycle_path -setup 2 -from [get_clocks alt_clk] -to [get_clocks core_clk
           tv.markDirtyNet(qnet);
           tv.markDirtyNet(ins.output_net);
           const auto fast_m = scope.evaluateTrial();
+          const auto fast_acc = scope.lastActualAccuracy();
           const auto full_m = scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
           const float tol = hold_tight ? 1e-13f : 3e-12f;
+          check(fast_acc == (hold_tight ? ieco::TrialAccuracy::kFullIncremental
+                                        : ieco::TrialAccuracy::kLocalProjection),
+                hold_tight
+                    ? "hold-tight propagated-clock seq CK->Q trial must fall back to full OpenSTA"
+                    : "hold-slack propagated-clock seq CK->Q trial must stay on kLocalProjection");
           check(std::abs(fast_m.setup_wns - full_m.metrics.setup_wns) < tol &&
                     std::abs(fast_m.hold_wns - full_m.metrics.hold_wns) < tol,
                 hold_tight
@@ -1288,10 +1345,63 @@ set_multicycle_path -setup 2 -from [get_clocks alt_clk] -to [get_clocks core_clk
                     : "hold-slack sequential CK->Q delta-launch trial must match full OpenSTA");
           tx.rollback();
         }
+        const auto seq_st = tv.trialEvalStats();
+        if (hold_tight) {
+          check(seq_st.fallback_full_trials == 1u && seq_st.fb_seq_hold == 1u,
+                "hold-tight propagated-clock seq CK->Q fallback must attribute to fb_seq_hold");
+        } else {
+          check(seq_st.local_trials == 1u && seq_st.fallback_full_trials == 0u &&
+                    seq_st.fb_seq_hold == 0u,
+                "hold-slack propagated-clock seq CK->Q trial must not hit fb_seq_hold");
+        }
         const auto seq_after = tv.globalMetrics();
         check(std::abs(seq_after.setup_wns - seq_base.setup_wns) < 1e-13f &&
                   std::abs(seq_after.hold_wns - seq_base.hold_wns) < 1e-13f,
               "seq CK->Q trial rollback must leave zero timing drift");
+      }
+
+      // (b-2) Pre-CTS ideal-clock (propagate_all_clocks=false) hold-tight sequential CK->Q
+      //       structural trials must stay on kLocalProjection with zero fb_seq_hold fallbacks
+      //       and zero begin_scope_syncs across consecutive rolled-back trials!
+      {
+        const auto seq_tight_sdc = work_dir / "seq_hold_tight.sdc";
+        auto prects_cfg = ocfg;
+        prects_cfg.sdc_path = seq_tight_sdc.string();
+        prects_cfg.propagate_all_clocks = false;
+        check(tv.attachFromOpenSta(prects_cfg), "pre-CTS hold-tight seq CK->Q attach failed");
+        tv.updateIncremental();
+        tv.resetTrialEvalStats();
+        const auto prects_base = tv.globalMetrics();
+        check(prects_base.hold_wns < -10e-12f,
+              "pre-CTS hold-tight fixture must have negative baseline hold WNS");
+        for (int iter = 0; iter < 2; ++iter) {
+          ieco::ScopedCallbackPause pause(sess_opensta.eventBus());
+          ieco::EcoTransaction tx(dv);
+          ieco::TimingView::TrialScope scope(tv, std::span<const ieco::InstId>(&ff1, 1));
+          const auto ins = dv.insertBuffer(qnet, std::span<const ieco::PinId>(&b1_in, 1), m_b1);
+          check(ins.ok(), "pre-CTS seq CK->Q trial insertBuffer failed");
+          tv.markDirtyNet(qnet);
+          tv.markDirtyNet(ins.output_net);
+          const auto fast_m = scope.evaluateTrial();
+          check(scope.lastActualAccuracy() == ieco::TrialAccuracy::kLocalProjection,
+                "pre-CTS ideal-clock seq CK->Q trial must stay on kLocalProjection");
+          if (iter == 1) {
+            // Verify accuracy against full OpenSTA on the second trial (after clean local rollback).
+            const auto full_m = scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
+            check(std::abs(fast_m.setup_wns - full_m.metrics.setup_wns) < 3e-12f &&
+                      std::abs(fast_m.hold_wns - full_m.metrics.hold_wns) < 3e-12f,
+                  "pre-CTS local seq CK->Q projection must match full OpenSTA");
+          }
+          tx.rollback();
+        }
+        const auto prects_st = tv.trialEvalStats();
+        check(prects_st.local_trials == 2u && prects_st.fallback_full_trials == 0u &&
+                  prects_st.fb_seq_hold == 0u && prects_st.begin_scope_syncs == 0u,
+              "pre-CTS hold-tight seq CK->Q trials must avoid fb_seq_hold and scope_syncs");
+        const auto prects_after = tv.globalMetrics();
+        check(std::abs(prects_after.setup_wns - prects_base.setup_wns) < 1e-13f &&
+                  std::abs(prects_after.hold_wns - prects_base.hold_wns) < 1e-13f,
+              "pre-CTS seq CK->Q local rollback must leave zero timing drift");
       }
 
       // (c) Speculative DRV creation inside TrialScope must reflect and roll back cleanly
@@ -5417,6 +5527,7 @@ set_output_delay -clock clk 10.0 [get_ports dout]
         }
       }
     }
+
     sess_opensta.flushAllAndDetach();
     sess_ista.flushAllAndDetach();
     fs::remove_all(work_dir);

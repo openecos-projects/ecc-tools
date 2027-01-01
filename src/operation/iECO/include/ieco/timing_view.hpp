@@ -148,6 +148,24 @@ struct TrialTimingResult {
   uint32_t measured_hold_endpoints = 0;
 };
 
+struct TrialEvalStats {
+  uint64_t local_trials = 0;          ///< Requested local, stayed in kLocalProjection
+  uint64_t explicit_full_trials = 0;  ///< Caller explicitly requested kFullIncremental
+  uint64_t fallback_full_trials = 0;  ///< Requested local, backend fell back to kFullIncremental
+  uint64_t full_sync_updates = 0;     ///< Authoritative incremental timing updates
+  uint64_t begin_scope_syncs = 0;     ///< Baseline syncs triggered inside beginTrialScope()
+  uint64_t drv_full_rebuilds = 0;     ///< Full-chip DRV violation-set rebuilds
+  uint64_t dcalc_level_resizes = 0;   ///< Full-level delay-calc resizes in local trial/rollback
+  uint64_t fb_baseline = 0;           ///< Fallback: baseline/levelize/prior-requires_full
+  uint64_t fb_clock = 0;              ///< Fallback: propagated/generated clock or dual-SDC mismatch
+  uint64_t fb_check_edge = 0;         ///< Fallback: endpoint check-edge recompute failure
+  uint64_t fb_seq_macro = 0;          ///< Fallback: latch/macro/special role or seq launch
+  uint64_t fb_cycle_exc = 0;          ///< Fallback: cycle, >24 tag keys, or -through exception
+  uint64_t fb_bias = 0;               ///< Fallback: non-finite slack or |bias| > threshold
+  uint64_t fb_new_exit = 0;           ///< Fallback: new structural vertex exited local_verts
+  uint64_t fb_seq_hold = 0;           ///< Fallback: seq launch early delta hold guard
+};
+
 struct DataPathArc {
   PinId from = kInvalidId;
   PinId to = kInvalidId;
@@ -305,6 +323,7 @@ class TimingView {
     TimingMetrics evaluateTrial();
     TrialTimingResult evaluateTrialDetailed(
         TrialAccuracy accuracy = TrialAccuracy::kLocalProjection);
+    TrialAccuracy lastActualAccuracy() const { return last_accuracy_; }
     /// Explicitly mark this TrialScope as committed so endTrialScope preserves
     /// trial-only parasitic/timing updates even without an accompanying DesignView diff.
     void commit();
@@ -312,7 +331,11 @@ class TimingView {
    private:
     TimingView& timing_;
     uint64_t scope_id_ = 0;
+    TrialAccuracy last_accuracy_ = TrialAccuracy::kLocalProjection;
   };
+
+  TrialEvalStats trialEvalStats() const;
+  void resetTrialEvalStats();
 
   // --- Pin & Global Timing Queries (SI seconds / Farads / Ohms) ---
   TimingMetrics globalMetrics() const;
@@ -416,6 +439,7 @@ class TimingView {
   TimingMetrics evaluateTrialScope(uint64_t scope_id);
   TrialTimingResult evaluateTrialScopeDetailed(
       uint64_t scope_id, TrialAccuracy accuracy = TrialAccuracy::kLocalProjection);
+  TrialAccuracy lastTrialScopeAccuracy() const;
   void commitTrialScope(uint64_t scope_id);
   void endTrialScope(uint64_t scope_id);
 

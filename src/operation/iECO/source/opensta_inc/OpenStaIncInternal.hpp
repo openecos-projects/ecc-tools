@@ -135,6 +135,9 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
                                                TrialAccuracy accuracy) override;
   void commitTrialScope(uint64_t scope_id) override;
   void endTrialScope(uint64_t scope_id) override;
+  TrialAccuracy lastTrialScopeAccuracy() const override { return last_trial_accuracy_; }
+  TrialEvalStats trialEvalStats() const override { return trial_eval_stats_; }
+  void resetTrialEvalStats() override { trial_eval_stats_ = {}; }
 
   // --- Pin & Global Timing Queries ---
   TimingMetrics globalMetrics() const override;
@@ -380,6 +383,7 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
     std::array<std::vector<LocalTagKey>, 2> keys;
     std::vector<uint8_t> is_start;
     std::vector<uint8_t> is_seq_delta;
+    std::vector<uint8_t> seq_reach;
     std::vector<CornerRf> seq_deltas;
     std::vector<uint8_t> is_exit_t;
     std::vector<size_t> in_edge_off;
@@ -523,6 +527,8 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
   bool rollback_baseline_valid_ = false;
   bool prev_paths_cleared_ = false;
   int ensured_dcalc_max_level_ = -1;
+  TrialAccuracy last_trial_accuracy_ = TrialAccuracy::kLocalProjection;
+  mutable TrialEvalStats trial_eval_stats_{};
   struct CachedEndpointSlacks {
     sta::Vertex* v = nullptr;
     uint8_t cap_kind = 0;  // 0=reg, 1=icg, 2=io
