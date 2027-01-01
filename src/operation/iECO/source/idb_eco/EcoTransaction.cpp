@@ -59,6 +59,52 @@ std::vector<NetId> EcoTransaction::affectedNets() const {
   return nets;
 }
 
+std::vector<NetId> EcoTransaction::nonReplaceAffectedNets() const {
+  std::vector<NetId> nets;
+  const auto& stack = design_.impl_->tx_stack;
+  if (!active_ || stack.empty() || stack.back().tx_id != tx_id_) return nets;
+  using Kind = DesignView::Impl::UndoKind;
+  for (const auto& cmd : stack.back().cmds) {
+    switch (cmd.kind) {
+      case Kind::kMoveInst:
+        if (design_.isInstAlive(cmd.id)) {
+          for (PinId pin : design_.instPins(cmd.id)) {
+            const NetId net = design_.pinNet(pin);
+            if (net != kInvalidId) nets.push_back(net);
+          }
+        }
+        break;
+      case Kind::kConnectPin:
+      case Kind::kDisconnectPin:
+        // The journal keeps both sides of a reconnect even after deletion.
+        nets.push_back(cmd.aux_id);
+        break;
+      case Kind::kCreateNet:
+      case Kind::kDestroyNet:
+      case Kind::kSetClockNet:
+        nets.push_back(cmd.id);
+        break;
+      default:
+        break;
+    }
+  }
+  std::sort(nets.begin(), nets.end());
+  nets.erase(std::unique(nets.begin(), nets.end()), nets.end());
+  return nets;
+}
+
+std::vector<InstId> EcoTransaction::replacedInsts() const {
+  std::vector<InstId> insts;
+  const auto& stack = design_.impl_->tx_stack;
+  if (!active_ || stack.empty() || stack.back().tx_id != tx_id_) return insts;
+  for (const auto& cmd : stack.back().cmds) {
+    if (cmd.kind == DesignView::Impl::UndoKind::kReplaceMaster) insts.push_back(cmd.id);
+  }
+  std::sort(insts.begin(), insts.end());
+  insts.erase(std::unique(insts.begin(), insts.end()), insts.end());
+  return insts;
+}
+
 void EcoTransaction::commit() {
   if (!active_) return;
   design_.commitTransaction(tx_id_);

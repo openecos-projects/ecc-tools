@@ -238,6 +238,7 @@ void DieBuilder::buildFloorplan()
     const int32_t grid = std::max(1, database.get_manufacture_grid());
     const int32_t lx = alignUpChecked(left, grid), ly = alignUpChecked(bottom, grid);
     const bool multi = in_core_macros.size() > 1;
+    const bool dense_multi_macro = multi && area > 0.0 && total_macro_body_um2 / area > 0.35;
     const int64_t initial_width = core_width, initial_height = core_height;
     if (multi) {
       // Evaluate the actual available length after snapping the lower corner.
@@ -248,6 +249,7 @@ void DieBuilder::buildFloorplan()
     while (!in_core_macros.empty()) {
       double halo_um = std::max(0.0, config.macro_placement_halo);
       double spacing_um = 0.0;
+      double pin_halo_ref_um = 0.0;
       mp::ArrayChannels channels;
       if (multi) {
         Core trial;
@@ -258,6 +260,12 @@ void DieBuilder::buildFloorplan()
         mp::configureMacroSpacing(opts, plan, config);
         halo_um = std::max(opts.halo_um, opts.edge_inset_um);
         spacing_um = opts.spacing_um;
+        opts.spacing_explicit = config.macro_spacing_micron >= 0;
+        if (dense_multi_macro) {
+          pin_halo_ref_um = plan.pin_halo_ref_um;
+          if (!opts.spacing_explicit)
+            spacing_um = std::max(spacing_um, plan.nonpin_halo_um + pin_halo_ref_um);
+        }
         opts.buffer_reach_um = mp::resolveBufferReach(config, plan);
         if (opts.buffer_reach_um && (in_core_macros.size() > 4 || std::max(max_macro_w_um, max_macro_h_um) > *opts.buffer_reach_um)) {
           const auto access = mp::buildBufferAccessContext(database, config, plan, mp::minPGChannelWidth(database, config), &trial);
@@ -277,15 +285,18 @@ void DieBuilder::buildFloorplan()
       const bool single_fits = init_core_w_um + kEps >= min_single_w_um && init_core_h_um + kEps >= min_single_h_um;
       const bool multi_fits = !multi || shelfExtent(init_core_w_um, false) <= init_core_h_um + kEps
                               || shelfExtent(init_core_h_um, true) <= init_core_w_um + kEps;
-      if (single_fits && multi_fits) {
-        break;
-      }
+      const bool reserve_pin_area = dense_multi_macro && (pin_halo_ref_um > 0.0 || config.macro_adaptive_halo_spacing);
+      const double pin_halo_um = std::max(halo_um, pin_halo_ref_um);
       double macro_halo_area_um2 = 0.0;
       for (const auto& [mw, mh] : in_core_macros) {
-        macro_halo_area_um2 += (mw + 2.0 * halo_um) * (mh + 2.0 * halo_um);
+        macro_halo_area_um2 += reserve_pin_area ? (mw + halo_um + pin_halo_um) * (mh + halo_um + pin_halo_um)
+                                                : (mw + 2.0 * halo_um) * (mh + 2.0 * halo_um);
       }
       const double stdcell_area_um2 = std::max(0.0, database.get_cell_area() - total_macro_body_um2);
       const double eff_area = std::max(area, macro_halo_area_um2 + stdcell_area_um2 / utilization);
+      if (single_fits && multi_fits && (!reserve_pin_area || init_core_w_um * init_core_h_um + kEps >= eff_area)) {
+        break;
+      }
       double adj_w = w;
       double adj_h = h;
       if (min_single_w_um > adj_w && min_single_h_um <= adj_h) {

@@ -16,6 +16,7 @@
 // ***************************************************************************************
 #include <bit>
 
+#include "Logger.hpp"
 #include "MPPlacementUtil.hpp"
 
 namespace ifp::mp {
@@ -1048,10 +1049,12 @@ DrcAwareResult ArrayPerimeter::place(bool allow_unbuffered)
 DrcAwareResult placeDrcAware(const Macros& macros, const DrcAwareOptions& opts)
 {
   validatePlacementInputs(macros, opts);
-  std::vector<double> spacings{opts.spacing_um};
+  const bool protect_pins = !opts.spacing_explicit && opts.pin_halo_um > kEps;
+  const double min_spacing_floor = protect_pins ? std::max(opts.pin_halo_um, 2.0 * std::max(0.0, opts.halo_um)) : 0.0;
+  std::vector<double> spacings{std::max(opts.spacing_um, min_spacing_floor)};
   if (!opts.spacing_explicit) {
-    for (double next : {0.75 * opts.spacing_um, 2 * opts.halo_um, opts.halo_um, 0.0}) {
-      if (next >= 0 && next < spacings.back()) {
+    for (double next : {0.75 * opts.spacing_um, 2 * opts.halo_um, opts.halo_um, min_spacing_floor}) {
+      if (next >= min_spacing_floor && next < spacings.back()) {
         spacings.push_back(next);
       }
     }
@@ -1082,22 +1085,38 @@ DrcAwareResult placeDrcAware(const Macros& macros, const DrcAwareOptions& opts)
     }
   }
 
-  auto trial = opts;
-  // Prefer perimeter or corner layouts at any permitted spacing over shelf placement.
-  for (bool shelf : {false, true}) {
-    for (double spacing : spacings) {
-      if (!shelf && inset_trial) {
-        inset_trial->spacing_um = spacing;
+  auto trySpacings = [&](const std::vector<double>& candidates) -> std::optional<DrcAwareResult> {
+    auto trial = opts;
+    // Prefer perimeter or corner layouts at any permitted spacing over shelf placement.
+    for (bool shelf : {false, true}) {
+      for (double spacing : candidates) {
+        if (!shelf && inset_trial) {
+          inset_trial->spacing_um = spacing;
+          try {
+            return ArrayPerimeter(clamped_macros, *inset_trial).place(/*allow_unbuffered=*/false);
+          } catch (const InfeasiblePlacement&) {
+          }
+        }
+        trial.spacing_um = spacing;
         try {
-          return ArrayPerimeter(clamped_macros, *inset_trial).place(/*allow_unbuffered=*/false);
+          return shelf ? placeShelf(macros, trial) : ArrayPerimeter(macros, trial).place();
         } catch (const InfeasiblePlacement&) {
+          continue;
         }
       }
-      trial.spacing_um = spacing;
-      try {
-        return shelf ? placeShelf(macros, trial) : ArrayPerimeter(macros, trial).place();
-      } catch (const InfeasiblePlacement&) {
-        continue;
+    }
+    return std::nullopt;
+  };
+  if (auto result = trySpacings(spacings)) {
+    return std::move(*result);
+  }
+  if (protect_pins) {
+    const double fallback = std::max(opts.halo_um, opts.row_height_um);
+    FPLOG.warn(Loc::current(), "Core is too tight for the pin-escape spacing floor of ", min_spacing_floor,
+               " um. Minimum fallback spacing is ", fallback, " um.");
+    if (fallback < min_spacing_floor) {
+      if (auto result = trySpacings({fallback})) {
+        return std::move(*result);
       }
     }
   }

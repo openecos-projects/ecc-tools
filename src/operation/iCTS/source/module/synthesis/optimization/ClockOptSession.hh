@@ -7,6 +7,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -204,6 +205,18 @@ struct ClockOptPassState
 {
   using Proposal = ClockOptProposal;
   using TrialScope = ClockTrialScope;
+  struct Progress
+  {
+    EditCounts edits;
+    std::vector<bool> optimized;
+    std::unordered_set<std::string> balancing;
+    decltype(ClockOptEnv::placement) placement;
+    std::map<ClockOptKey, std::vector<ClockGateHoldCheck>> gate_checks;
+    std::vector<decltype(FastStaGateBatch::State::retained)> floors;
+    std::vector<std::uint64_t> negative_keys;
+    std::optional<decltype(ClockOptContext::path_limits)> pre_resize_paths;
+    std::size_t resized_before = 0U;
+  };
   struct DelayRetry
   {
     std::vector<ClockTreeEdit> journal;
@@ -240,6 +253,11 @@ struct ClockOptPassState
                    std::vector<ClockPathBudget>&, std::span<const Proposal> = {}) -> EditCounts;
   auto tryBatch(Checkpoint, std::vector<bool>&, std::vector<DelayRetry>&) -> EditCounts;
   auto refineAccess(Checkpoint, std::size_t, std::size_t) -> EditCounts;
+  auto saveCheckpoint(unsigned pass, std::vector<ClockCheckpoint>& history, std::vector<Progress>& progress) const -> bool;
+  auto advanceWithCheckpoint(Checkpoint checkpoint, std::vector<ClockCheckpoint>& history, std::vector<Progress>& progress) -> EditCounts;
+  auto runPreCp2WithCheckpoint(std::vector<ClockCheckpoint>& history, std::vector<Progress>& progress, std::vector<ClockOptKey>& resized_clocks,
+                               const std::function<std::optional<OptimizationSummary>()>& resize) -> std::optional<OptimizationSummary>;
+  auto restoreProgress(std::vector<Progress>& progress, std::vector<ClockOptKey>* resized_clocks = nullptr) -> bool;
   auto advance(Checkpoint) -> EditCounts;
 };
 

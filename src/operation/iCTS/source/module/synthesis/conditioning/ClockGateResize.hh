@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -61,6 +62,20 @@ struct ClockGateHoldCheck
   FastStaGateResizeTarget target;
   std::map<std::string, double> minimum_slack_ns;
 };
+
+namespace detail {
+
+struct GatePriority
+{
+  std::string name;
+  std::size_t fanout;
+  std::int64_t hpwl_dbu;
+};
+
+void rankAndLimitGates(std::vector<GatePriority>& gates);
+auto gateTimeBudgetExpired(std::size_t eligible, std::size_t evaluated, double elapsed_seconds) -> bool;
+
+}  // namespace detail
 
 class ClockGateResize
 {

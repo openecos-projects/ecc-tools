@@ -15,6 +15,7 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 // SPDX-License-Identifier: MulanPSL-2.0
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <set>
@@ -48,6 +49,37 @@ auto MakeReceipt(const std::string& gate) -> ClockGateResizeReceipt
 }
 
 }  // namespace
+
+TEST(ClockGateResizeSurgicalTest, RanksByLoadAndSpanBeforeApplyingDeterministicBudget)
+{
+  std::vector<detail::GatePriority> gates{{"gate_b", 2, 10}, {"gate_a", 2, 10}, {"long", 2, 100}};
+  detail::rankAndLimitGates(gates);
+  ASSERT_EQ(gates.size(), 3U);
+  EXPECT_EQ(gates[0].name, "long");
+  EXPECT_EQ(gates[1].name, "gate_a");
+  EXPECT_EQ(gates[2].name, "gate_b");
+
+  for (std::size_t i = 3; i < 128; ++i)
+    gates.push_back({"high_" + std::to_string(i), i, 1});
+  detail::rankAndLimitGates(gates);
+  ASSERT_EQ(gates.size(), 128U);
+  EXPECT_EQ(gates.back().name, "gate_b");
+  EXPECT_FALSE(detail::gateTimeBudgetExpired(128, 127, 1000.0));
+
+  gates.push_back({"highest", 500, 1});
+  gates.push_back({"low", 1, 1000});
+  auto reversed = gates;
+  std::ranges::reverse(reversed);
+  detail::rankAndLimitGates(gates);
+  detail::rankAndLimitGates(reversed);
+  ASSERT_EQ(gates.size(), 128U);
+  EXPECT_EQ(gates.front().name, "highest");
+  EXPECT_EQ(gates.back().name, "gate_a");
+  EXPECT_TRUE(std::ranges::equal(gates, reversed, {}, &detail::GatePriority::name, &detail::GatePriority::name));
+  EXPECT_FALSE(detail::gateTimeBudgetExpired(130, 0, 151.0));
+  EXPECT_FALSE(detail::gateTimeBudgetExpired(130, 1, 149.9));
+  EXPECT_TRUE(detail::gateTimeBudgetExpired(130, 1, 150.0));
+}
 
 TEST(ClockGateResizeSurgicalTest, CountsUniqueRestoredGateNamesAcrossDuplicateReceipts)
 {

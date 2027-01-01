@@ -706,6 +706,88 @@ void testDieUtilPlacedBounds()
   FPMP.placeMacros();
 }
 
+void testDenseSramPinChannels()
+{
+  PlacementFixture fixture(240000, 240000, 200);
+  auto& db = FPDM.getDatabase();
+  auto& config = FPDM.getConfig();
+  config.die_mode = DieMode::kDieUtil;
+  config.die_site_name = "SITE";
+  config.die_utilization = 0.8;
+  config.die_aspect_ratio = 1;
+  config.macro_adaptive_halo_spacing = true;
+  db.set_manufacture_grid(5);
+  db.set_cell_area(44000);  // Nine 60 x 60 SRAMs plus 11600 um^2 of logic.
+  auto& master = addMaster(db, "SRAM", 60000, 60000, true);
+  master.set_signal_pin_count(112);
+  master.get_signal_pin_shapes().emplace_back().set_rect(29500, 0, 30500, 500);
+  addMaster(db, "LOGIC", 116000, 100000);
+  addCell(db, "logic", "LOGIC");
+  Macros macros;
+  for (int i = 0; i < 9; ++i) {
+    auto& item = macros.emplace_back();
+    item.name = "bank" + std::to_string(i);
+    item.master_name = "SRAM";
+    item.w = item.h = 60;
+    item.pin_side = "bottom";
+    item.pin_count = 112;
+    addCell(db, item.name, item.master_name);
+  }
+  DieBuilder::initInst();
+  FPDB.build();
+  DieBuilder::destroyInst();
+  const auto& core = db.get_core();
+  const auto plan = deriveAdaptiveHaloAndSpacing(db, config);
+  const double pitch = 60 + plan.nonpin_halo_um + plan.pin_halo_ref_um;
+  const double required = 9 * pitch * pitch + 11600 / config.die_utilization;
+  check(plan.pin_halo_ref_um > plan.nonpin_halo_um && required > db.get_cell_area() / config.die_utilization,
+        "Dense SRAM fixture must need extra pin escape area");
+  check(core.get_width() / 1000.0 * (core.get_height() / 1000.0) + kEps >= required,
+        "Dense die_util core must reserve pin halos and standard cell area even when the bodies fit");
+  DrcAwareOptions opts;
+  configureMacroSpacing(opts, plan, config);
+  opts.core_um = {core.get_ll_x() / 1000.0, core.get_ll_y() / 1000.0, core.get_ur_x() / 1000.0, core.get_ur_y() / 1000.0};
+  opts.grid = {1000, 5};
+  opts.site_width_um = 0.2;
+  const auto placed = placeDrcAware(macros, opts);
+  check(placed.macros.size() == 9 && placed.used_spacing_um >= plan.pin_halo_ref_um
+            && checkGeometry(placed.macros, opts.core_um, placed.used_spacing_um),
+        "All nine SRAMs must fit with real pin escape channels");
+}
+
+void testPinEscapeSpacingFloor()
+{
+  PlacementFixture fixture(90000, 40000, 200);
+  Macros macros(2);
+  for (int i = 0; i < 2; ++i) {
+    macros[i].name = "bank" + std::to_string(i);
+    macros[i].master_name = "SRAM";
+    macros[i].w = macros[i].h = 40;
+  }
+  DrcAwareOptions opts;
+  opts.core_um = {0, 0, 90, 40};
+  opts.grid = {1000, 5};
+  opts.site_width_um = 0.2;
+  opts.row_height_um = 1.4;
+  opts.spacing_um = 16;
+  opts.pin_halo_um = 10;
+  opts.halo_um = 3;
+  check(placeDrcAware(macros, opts).used_spacing_um == 10, "Try the pin escape floor before reducing clearance");
+  opts.core_um[2] = 83;
+  check(placeDrcAware(macros, opts).used_spacing_um == 3, "Tight core must retain the fallback halo");
+  opts.core_um[2] = 80;
+  bool infeasible = false;
+  try {
+    placeDrcAware(macros, opts);
+  } catch (const InfeasiblePlacement&) {
+    infeasible = true;
+  }
+  check(infeasible, "Adaptive spacing must never collapse to zero");
+  opts.spacing_explicit = true;
+  opts.spacing_um = 0;
+  check(placeDrcAware(macros, opts).used_spacing_um == 0, "Honor an explicitly requested zero spacing");
+}
+
 void testDieUtilMacroCoreFit()
 {
   auto buildAndCheck = [](double cell_area_um2, double util, double aspect, double halo_um,
@@ -894,6 +976,8 @@ int main()
     ifp::mp::testBufferAccessUnfoldingFlow();
     ifp::mp::testMacroSymmetry();
     ifp::mp::testDieUtilMacroCoreFit();
+    ifp::mp::testDenseSramPinChannels();
+    ifp::mp::testPinEscapeSpacingFloor();
     ifp::mp::testDieUtilPlacedBounds();
     ifp::mp::testArrayChannels(false, false);
     ifp::mp::testArrayChannels(false, true);
