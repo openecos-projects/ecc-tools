@@ -28,6 +28,7 @@
 #include <array>
 #include <cctype>
 #include <cmath>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -476,6 +477,12 @@ auto findClockCellOutput(const FastStaContext& context, FastStaNodeId input_id, 
   if (const auto direct = context.clock_cell_output_by_input.find(input_id); direct != context.clock_cell_output_by_input.end()) {
     return direct->second.empty() ? kInvalidFastStaNodeId : direct->second.front();
   }
+  // Only the pre-bound input may use the implicit arc. Other inputs need an
+  // explicit enabled arc in the same clock domain.
+  const auto primary = context.buffer_input_node_id_by_inst.find(input_node.instName());
+  if (primary != context.buffer_input_node_id_by_inst.end() && primary->second != input_id) {
+    return kInvalidFastStaNodeId;
+  }
   if (const auto fallback = context.buffer_output_node_id_by_inst.find(input_node.instName()); fallback != context.buffer_output_node_id_by_inst.end()) {
     return fallback->second;
   }
@@ -594,7 +601,7 @@ auto copyCompleteSourceClockArcs(FastStaContext& context, const FastStaContext& 
   }
 }
 auto seedClockSourceNode(FastStaContext& context, const DeclaredClocks& declared_clock, std::vector<bool>& clock_sources, std::vector<bool>& reached,
-                         std::queue<FastStaNodeId>& ready, FastStaNodeId node_id) -> void
+                         FastStaNodeId node_id) -> void
 {
   clock_sources.at(node_id) = true;
   auto& node = context.editClockDomainNode(node_id);
@@ -605,7 +612,6 @@ auto seedClockSourceNode(FastStaContext& context, const DeclaredClocks& declared
   if (!declaredClock(declared_clock, node_id).empty()) {
     node.kind = FastStaNodeKind::kSource;
   }
-  ready.push(node_id);
   reached.at(node_id) = true;
 }
 auto reachClockNode(FastStaContext& context, const DeclaredClocks& declared_clock, const std::vector<bool>& clock_sources, std::vector<bool>& reached,
@@ -622,9 +628,77 @@ auto reachClockNode(FastStaContext& context, const DeclaredClocks& declared_cloc
     ready.push(node_id);
   }
 }
+
+struct DeferredClockArc
+{
+  std::string clock_name;
+  std::string node_name;
+  FastStaNodeId node_id;
+  FastStaPointIndex arc_index;
+  auto operator<=>(const DeferredClockArc&) const = default;
+};
+
+struct ClockWork
+{
+  std::queue<FastStaNodeId> ready;
+  // Unique by input and arc, ordered for deterministic fallback if the traced input stays unreachable.
+  std::map<DeferredClockArc, FastStaNodeId> deferred_reconvergent;
+};
+
+auto connectClockCellArc(FastStaContext& context, const DeclaredClocks& declared_clock, const std::vector<bool>& clock_sources, std::vector<bool>& reached,
+                         ClockWork& work, const FastStaTimingArc& arc, FastStaNodeId primary_id) -> void
+{
+  auto& node = context.editClockDomainNode(arc.from_node_id);
+  auto& output = context.editClockDomainNode(arc.to_node_id);
+  node.kind = FastStaNodeKind::kBufferInput;
+  output.kind = FastStaNodeKind::kBufferOutput;
+  if (primary_id == arc.from_node_id) {
+    context.buffer_input_node_id_by_inst[output.instName()] = primary_id;
+    context.buffer_output_node_id_by_inst[output.instName()] = arc.to_node_id;
+    output.editSide().clock_from_port = context.symbol(arc.from_port);
+    output.editSide().clock_to_port = context.symbol(arc.to_port);
+  } else {
+    const auto& from = output.side().clock_from_port.empty() ? context.nodes.at(primary_id).portName() : output.side().clock_from_port;
+    const auto& to = output.side().clock_to_port.empty() ? context.symbol(arc.to_port) : output.side().clock_to_port;
+    recordClockCellArc(context, primary_id, arc.to_node_id, from, to, output.clock_edge_triggered, output.clock_trigger_transition);
+  }
+  recordClockCellArc(context, arc.from_node_id, arc.to_node_id, context.symbol(arc.from_port), context.symbol(arc.to_port), false, FastStaTransition::kRise);
+  reachClockNode(context, declared_clock, clock_sources, reached, work.ready, arc.to_node_id, node.side().clock_name);
+}
+
+auto promoteDeferredClockArcs(FastStaContext& context, const DeclaredClocks& declared_clock, const std::vector<bool>& clock_sources,
+                              std::vector<bool>& reached, ClockWork& work, bool allow_unreached) -> void
+{
+  std::string fallback_clock;
+  std::erase_if(work.deferred_reconvergent, [&](const auto& pending) {
+    const auto& [entry, existing_id] = pending;
+    const auto& arc = context.logicGraph().arcs.at(entry.arc_index);
+    const auto& clock = context.nodes.at(entry.node_id).side().clock_name;
+    const auto& output = context.nodes.at(arc.to_node_id);
+    if (clock_sources.at(arc.to_node_id) || (!output.side().clock_name.empty() && output.side().clock_name != clock)) {
+      return true;
+    }
+    auto primary = context.buffer_input_node_id_by_inst.at(output.instName());
+    if (primary == existing_id && !reached.at(existing_id)) {
+      // Let each fallback clock reach downstream MUXes before starting the next one.
+      if (!allow_unreached || (!fallback_clock.empty() && fallback_clock != clock)) {
+        return false;
+      }
+      fallback_clock = clock;
+      context.editClockDomainNode(existing_id).kind = FastStaNodeKind::kSink;
+      primary = entry.node_id;
+    }
+    const auto& primary_clock = context.nodes.at(primary).side().clock_name;
+    if (!primary_clock.empty() && primary_clock == clock) {
+      connectClockCellArc(context, declared_clock, clock_sources, reached, work, arc, primary);
+    }
+    return true;
+  });
+}
+
 auto propagateClockCellArcs(FastStaContext& context, const DeclaredClocks& declared_clock, const ClockAdjacency& cell_arcs,
-                            const std::vector<bool>& clock_sources, std::vector<bool>& reached, std::queue<FastStaNodeId>& ready, FastStaNodeId node_id,
-                            FastStaNode& node) -> void
+                            const std::vector<bool>& clock_sources, std::vector<bool>& reached, ClockWork& work, FastStaNodeId node_id,
+                            const FastStaNode& node) -> void
 {
   for (const auto arc_index : cell_arcs.at(node_id)) {
     const auto& arc = context.logicGraph().arcs.at(arc_index);
@@ -641,9 +715,10 @@ auto propagateClockCellArcs(FastStaContext& context, const DeclaredClocks& decla
       if (model.clock_gate.has_value()) {
         return true;
       }
-      const auto active = std::ranges::any_of(model.timing_arcs, [&](const auto& variant) -> bool {
+      const auto variant_enabled = [&](const auto& variant) -> bool {
         return variant.from_port == from_port && variant.to_port == to_port && FastStaCondition::evaluate(variant.when, lookup) != FastStaLogicValue::kZero;
-      });
+      };
+      const bool active = model.timing_arcs.empty() ? variant_enabled(model.timing_arc) : std::ranges::any_of(model.timing_arcs, variant_enabled);
       if (!active) {
         return false;
       }
@@ -657,46 +732,37 @@ auto propagateClockCellArcs(FastStaContext& context, const DeclaredClocks& decla
       const auto existing_output = context.buffer_output_node_id_by_inst.find(output.instName());
       const bool valid_existing = existing->second < context.nodes.size() && existing_output != context.buffer_output_node_id_by_inst.end()
                                   && existing_output->second == arc.to_node_id;
-      const auto& existing_input = valid_existing ? context.nodes.at(existing->second) : node;
+      if (!valid_existing || model.clock_gate.has_value() || output.clock_edge_triggered) {
+        continue;
+      }
+      const auto& existing_input = context.nodes.at(existing->second);
       const auto& primary_from = output.side().clock_from_port.empty() ? existing_input.portName() : output.side().clock_from_port;
       const auto& primary_to = output.side().clock_to_port.empty() ? context.symbol(arc.to_port) : output.side().clock_to_port;
-      const bool primary_enabled = valid_existing && arc_enabled(primary_from, primary_to);
-      if (!valid_existing || primary_enabled || model.clock_gate.has_value() || output.clock_edge_triggered) {
-        const bool same_clock_reconvergent = valid_existing && !model.clock_gate.has_value() && !output.clock_edge_triggered && !node.side().clock_name.empty()
-                                             && (output.side().clock_name.empty() || output.side().clock_name == node.side().clock_name)
-                                             && (existing_input.side().clock_name.empty() || existing_input.side().clock_name == node.side().clock_name)
-                                             && context.symbol(arc.from_port) != existing_input.portName();
-        if (!same_clock_reconvergent) {
-          // The clock tree already decided which input this instance takes the clock from,
-          // from the trace's own propagation arc: a clock gate, an IO pad, or a stage whose
-          // select is not pinned. A second clock-capable input is the other side of that
-          // same stage, not a second clock entering it.
+      if (arc_enabled(primary_from, primary_to)) {
+        if (node.side().clock_name.empty() || (!output.side().clock_name.empty() && output.side().clock_name != node.side().clock_name)
+            || context.symbol(arc.from_port) == existing_input.portName()) {
           continue;
         }
-        recordClockCellArc(context, existing->second, arc.to_node_id, primary_from, primary_to, output.clock_edge_triggered, output.clock_trigger_transition);
-        recordClockCellArc(context, node_id, arc.to_node_id, context.symbol(arc.from_port), context.symbol(arc.to_port), false, FastStaTransition::kRise);
-        node.kind = FastStaNodeKind::kBufferInput;
-        reachClockNode(context, declared_clock, clock_sources, reached, ready, arc.to_node_id, node.side().clock_name);
+        // An unvisited pre-bound input may belong to a later clock group.
+        const auto& primary_clock = existing_input.side().clock_name;
+        if (primary_clock.empty()) {
+          work.deferred_reconvergent.try_emplace(DeferredClockArc{node.side().clock_name, node.name(), node_id, arc_index}, existing->second);
+        } else if (primary_clock == node.side().clock_name) {
+          connectClockCellArc(context, declared_clock, clock_sources, reached, work, arc, existing->second);
+        }
         continue;
       }
       if (!context.clock_cell_output_by_input.contains(existing->second) && context.nodes.at(existing->second).kind == FastStaNodeKind::kBufferInput) {
         context.editClockDomainNode(existing->second).kind = FastStaNodeKind::kSink;
       }
     }
-    node.kind = FastStaNodeKind::kBufferInput;
-    auto& edited_output = context.editClockDomainNode(arc.to_node_id);
-    edited_output.kind = FastStaNodeKind::kBufferOutput;
-    context.buffer_input_node_id_by_inst[output.instName()] = node_id;
-    context.buffer_output_node_id_by_inst[output.instName()] = arc.to_node_id;
-    edited_output.editSide().clock_from_port = context.symbol(arc.from_port);
-    edited_output.editSide().clock_to_port = context.symbol(arc.to_port);
-    recordClockCellArc(context, node_id, arc.to_node_id, context.symbol(arc.from_port), context.symbol(arc.to_port), false, FastStaTransition::kRise);
-    reachClockNode(context, declared_clock, clock_sources, reached, ready, arc.to_node_id, node.side().clock_name);
+    connectClockCellArc(context, declared_clock, clock_sources, reached, work, arc, node_id);
   }
 }
 auto propagateClockGraph(FastStaContext& context, const DeclaredClocks& declared_clock, const ClockAdjacency& cell_arcs, const ClockAdjacency& launch_arcs,
-                         const std::vector<bool>& clock_sources, std::vector<bool>& reached, std::queue<FastStaNodeId>& ready) -> std::optional<std::string>
+                         const std::vector<bool>& clock_sources, std::vector<bool>& reached, ClockWork& work) -> std::optional<std::string>
 {
+  auto& ready = work.ready;
   while (!ready.empty()) {
     const auto node_id = ready.front();
     ready.pop();
@@ -711,7 +777,7 @@ auto propagateClockGraph(FastStaContext& context, const DeclaredClocks& declared
         reachClockNode(context, declared_clock, clock_sources, reached, ready, load_id, node.side().clock_name);
       }
     }
-    propagateClockCellArcs(context, declared_clock, cell_arcs, clock_sources, reached, ready, node_id, node);
+    propagateClockCellArcs(context, declared_clock, cell_arcs, clock_sources, reached, work, node_id, node);
     for (const auto launch_index : launch_arcs.at(node_id)) {
       const auto& launch = context.logicGraph().launches.at(launch_index);
       if (declaredClock(declared_clock, launch.output_node_id).empty() || clock_sources.at(launch.output_node_id)) {
@@ -734,7 +800,8 @@ auto propagateClockGraph(FastStaContext& context, const DeclaredClocks& declared
                          launch.clock_transition);
       reachClockNode(context, declared_clock, clock_sources, reached, ready, launch.output_node_id, node.side().clock_name);
     }
-    if (node.kind == FastStaNodeKind::kBufferInput) {
+    // An implicit pre-bound arc must not bypass case analysis on a modeled cell.
+    if (node.kind == FastStaNodeKind::kBufferInput && (cell_arcs.at(node_id).empty() || context.clock_cell_output_by_input.contains(node_id))) {
       const auto output_id = findClockCellOutput(context, node_id, node);
       if (output_id < context.nodes.size() && !clock_sources.at(output_id)) {
         reachClockNode(context, declared_clock, clock_sources, reached, ready, output_id, node.side().clock_name);
@@ -1113,42 +1180,83 @@ auto resolveClockDomains(FastStaContext& context, const FastStaContext* complete
       }
     }
   });
-  std::queue<FastStaNodeId> ready;
   std::vector<bool> clock_sources(context.nodes.size(), false);
   std::vector<bool> reached(context.nodes.size(), false);
   for (const auto node_id : context.clock_source_node_ids) {
-    seedClockSourceNode(context, declared_clock, clock_sources, reached, ready, node_id);
+    seedClockSourceNode(context, declared_clock, clock_sources, reached, node_id);
   }
   if (complete_source != nullptr && context.logicGraph().arcs.empty()) {
     copyCompleteSourceClockArcs(context, *complete_source);
   }
-  if (auto error = propagateClockGraph(context, declared_clock, cell_arcs, launch_arcs, clock_sources, reached, ready); error.has_value()) {
+
+  ClockWork work;
+  const auto drain = [&](bool allow_unreached) -> std::optional<std::string> {
+    do {
+      if (auto error = propagateClockGraph(context, declared_clock, cell_arcs, launch_arcs, clock_sources, reached, work)) {
+        return error;
+      }
+      promoteDeferredClockArcs(context, declared_clock, clock_sources, reached, work, allow_unreached);
+    } while (!work.ready.empty() || (allow_unreached && !work.deferred_reconvergent.empty()));
+    return std::nullopt;
+  };
+
+  // Keep the public source index sorted by ID for binary search. Clock ownership
+  // at an unselected MUX must depend only on names, independent of buffer depth.
+  const auto propagate_groups = [&](const std::vector<FastStaNodeId>& sources) -> std::optional<std::string> {
+    std::map<std::string, std::vector<FastStaNodeId>> groups;
+    for (const auto id : sources) {
+      groups[context.nodes.at(id).side().clock_name].push_back(id);
+    }
+    for (auto& [clock, ids] : groups) {
+      std::ranges::sort(ids, {}, [&](FastStaNodeId id) { return std::pair{context.nodes.at(id).name(), id}; });
+      for (const auto id : ids) {
+        work.ready.push(id);
+      }
+      if (auto error = drain(false)) {
+        return error;
+      }
+    }
+    return std::nullopt;
+  };
+  if (auto error = propagate_groups(context.clock_source_node_ids)) {
     return error;
   }
-  std::vector<FastStaNodeId> promoted_generated_sources;
-  for (const auto& declaration : context.constraints.clocks) {
-    if (declaration.kind != SdcClockDecl::Kind::kGenerated) {
-      continue;
+  const auto promoteUnreachedGeneratedSources = [&](bool skip_deferred_outputs) -> std::optional<std::string> {
+    std::unordered_set<FastStaNodeId> deferred_outputs;
+    if (skip_deferred_outputs) {
+      for (const auto& entry : work.deferred_reconvergent | std::views::keys) {
+        deferred_outputs.insert(context.logicGraph().arcs.at(entry.arc_index).to_node_id);
+      }
     }
-    for (const auto& [node_id, name] : declared_clock) {
-      if (name != declaration.clock_name || reached.at(node_id)) {
+    std::vector<FastStaNodeId> promoted;
+    // Primary targets were seeded above. Only generated targets can still be unreached.
+    for (const auto node_id : declared_clock | std::views::keys) {
+      if (reached.at(node_id) || deferred_outputs.contains(node_id)) {
         continue;
       }
-      // A generated clock whose target is separated from its master by a black
-      // box has no physical clock path to that target. Seed the declared target
-      // itself so downstream physical clock tree nodes retain the generated
-      // clock identity and timing.
-      seedClockSourceNode(context, declared_clock, clock_sources, reached, ready, node_id);
+      seedClockSourceNode(context, declared_clock, clock_sources, reached, node_id);
       context.clock_source_node_ids.push_back(node_id);
-      promoted_generated_sources.push_back(node_id);
+      promoted.push_back(node_id);
     }
-  }
-  if (!promoted_generated_sources.empty()) {
+    if (promoted.empty()) {
+      return std::nullopt;
+    }
     std::ranges::sort(context.clock_source_node_ids);
     context.clock_source_node_ids.erase(std::ranges::unique(context.clock_source_node_ids).begin(), context.clock_source_node_ids.end());
-    if (auto error = propagateClockGraph(context, declared_clock, cell_arcs, launch_arcs, clock_sources, reached, ready); error.has_value()) {
+    return propagate_groups(promoted);
+  };
+  // A black-box source may drive a pre-bound input. Give it priority, but keep
+  // deferred outputs open until their physical input arcs have been resolved.
+  if (auto error = promoteUnreachedGeneratedSources(true)) {
+    return error;
+  }
+  if (!work.deferred_reconvergent.empty()) {
+    if (auto error = drain(true)) {
       return error;
     }
+  }
+  if (auto error = promoteUnreachedGeneratedSources(false)) {
+    return error;
   }
   for (auto& [output_id, arcs] : context.clock_cell_inputs_by_output) {
     if (arcs.size() <= 1U || output_id >= context.nodes.size()) {

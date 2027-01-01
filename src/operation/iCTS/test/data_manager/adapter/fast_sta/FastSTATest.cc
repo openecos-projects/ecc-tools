@@ -1511,6 +1511,215 @@ TEST(FastSTATest, PowerUpdateAcceptsExplicitZeroPowerData)
   EXPECT_DOUBLE_EQ(context.power.leakage_power_w, 0.0);
 }
 
+auto MakeMultiClockMux(unsigned depth_a, unsigned depth_b, bool prebound = false) -> icts::FastStaContext
+{
+  using Kind = icts::FastStaNodeKind;
+  constexpr auto none = icts::kInvalidFastStaNetId;
+  icts::FastStaContext context;
+  // Keep the original endpoint IDs fixed and give clk_b the lower source ID.
+  context.nodes = {
+      MakeNode(Kind::kSource, "clk_b", "", "clk_b", "", {}, 0, none, {}),
+      MakeNode(Kind::kSource, "clk_a", "", "clk_a", "", {}, 0, none, {}),
+      MakeNode(Kind::kSink, "mux/A", "mux", "A", "MUX", {}, 0.2, none, {}),
+      MakeNode(prebound ? Kind::kBufferInput : Kind::kSink, "mux/B", "mux", "B", "MUX", {}, 0.2, none, {}),
+      MakeNode(Kind::kBufferOutput, "mux/Y", "mux", "Y", "MUX", {}, 0, none, {}),
+      MakeNode(Kind::kSink, "sink/CK", "sink", "CK", "", {}, 0.1, none, {}),
+      MakeNode(Kind::kSink, "sink/D", "sink", "D", "", {}, 0.1, none, {}),
+  };
+  for (const auto id : {0U, 1U}) {
+    context.nodes.at(id).top_level = true;
+    auto& clock = context.constraints.clocks.emplace_back();
+    clock.clock_name = context.nodes.at(id).name();
+    clock.targets = {{icts::SdcObjectKind::kPort, clock.clock_name}};
+    clock.period_ns = 10.0;
+    clock.period_resolved = clock.waveform_resolved = true;
+    clock.waveform_ns = {0.0, 5.0};
+  }
+  context.constraints.clock_groups.emplace_back().groups = {{"clk_a"}, {"clk_b"}};
+  if (prebound) {
+    context.buffer_input_node_id_by_inst["mux"] = 3U;
+    context.buffer_output_node_id_by_inst["mux"] = 4U;
+  }
+  auto buffer = MakeReferenceBufferCell();
+  buffer.timing_arc.positive_unate = true;
+  buffer.timing_arcs = {buffer.timing_arc};
+  context.liberty_cell_by_master["BUF_X1"] = buffer;
+  auto mux = buffer;
+  mux.cell_master = "MUX";
+  mux.timing_arcs.push_back(buffer.timing_arc);
+  mux.timing_arcs.back().from_port = "B";
+  context.liberty_cell_by_master["MUX"] = mux;
+  context.nodes.at(4U).setLogicFunction("(A * !S) + (B * S)");
+  const auto arc = [&](icts::FastStaNodeId from, icts::FastStaNodeId to) {
+    const auto& input = context.nodes.at(from);
+    context.editLogicGraph().arcs.push_back({.from_node_id = icts::FastStaPointIndexOf(from),
+                                             .to_node_id = icts::FastStaPointIndexOf(to),
+                                             .cell_master = context.intern(input.cellMaster()),
+                                             .from_port = context.intern(input.pinName()),
+                                             .to_port = context.intern("Y"),
+                                             .positive_unate = true});
+  };
+  const auto wire = [&](icts::FastStaNodeId from, icts::FastStaNodeId to) {
+    context.nodes.at(from).output_net_ids.push_back(context.nets.size());
+    context.nodes.at(to).incoming_net_id = context.nets.size();
+    context.nets.push_back(MakeNet("net_" + std::to_string(from), from, {to}, 1.0));
+  };
+  const auto path = [&](icts::FastStaNodeId source, unsigned depth, icts::FastStaNodeId input) {
+    for (unsigned i = 0; i < depth; ++i) {
+      const auto id = context.nodes.size();
+      const auto name = "buf_" + std::to_string(id);
+      context.nodes.push_back(MakeNode(Kind::kSink, name + "/A", name, "A", "BUF_X1", {}, 0.2, none, {}));
+      context.nodes.push_back(MakeNode(Kind::kBufferOutput, name + "/Y", name, "Y", "BUF_X1", {}, 0, none, {}));
+      wire(source, id);
+      arc(id, id + 1);
+      source = id + 1;
+    }
+    wire(source, input);
+    arc(input, 4U);
+  };
+  path(1U, depth_a, 2U);
+  path(0U, depth_b, 3U);
+  wire(4U, 5U);
+  for (auto& node : context.nodes) {
+    node.setPortName(node.pinName());
+    node.domain = icts::FastStaNodeDomain::kLogic;
+  }
+  return context;
+}
+
+TEST(FastSTATest, UnownedMultiClockMuxDomainIsInvariantAcrossBufferDepthChanges)
+{
+  using Phase = icts::FastStaGateBatch::Phase;
+  icts::FastStaGateBatch batch;
+  for (const auto& [phase, a, b] : {std::tuple{Phase::kInput, 0U, 0U}, std::tuple{Phase::kReference, 2U, 0U}, std::tuple{Phase::kTrial, 0U, 2U}}) {
+    SCOPED_TRACE(::testing::Message() << "depths " << a << "/" << b);
+    auto context = MakeMultiClockMux(a, b);
+    const auto error = icts::FastStaConstraints::prepare(context);
+    ASSERT_FALSE(error) << error.value_or("");
+    EXPECT_EQ(context.clock_source_node_ids, (std::vector<icts::FastStaNodeId>{0U, 1U}));
+    EXPECT_EQ(context.buffer_input_node_id_by_inst.at("mux"), 2U);
+    EXPECT_EQ(context.nodes.at(4U).side().clock_name, "clk_a");
+    EXPECT_EQ(context.nodes.at(5U).side().clock_name, "clk_a");
+
+    // Only events on the original pins participate. A domain flip exempts
+    // the clk_a launch and loses the setup key between gate batch phases.
+    batch.begin(phase, 7U);
+    const icts::FastStaTimingCheck check{.data_node_id = 6U, .clock_node_id = 5U};
+    const icts::FastStaTimingPoint capture{.clock = &context.nodes.at(check.clock_node_id).side().clock_name};
+    for (const auto source : {0U, 1U}) {
+      const icts::FastStaTimingPoint launch{.clock = &context.nodes.at(source).side().clock_name};
+      const auto rule = icts::FastStaEvents::rule(context, check, icts::FastStaTransition::kRise, launch, capture);
+      EXPECT_EQ(rule.exempt, source == 0U);
+      if (!rule.exempt) {
+        const icts::FastStaGateBatch::Group group{launch.clockName(), capture.clockName(), icts::FastStaLaunchRole::kRegister, check.kind, false, false, false, 0};
+        batch.observe(group, check.data_node_id, check.clock_node_id + 1U, 0U, 0.5, 0.5, 0.5, 0.0, rule.status, source);
+      }
+    }
+    ASSERT_TRUE(batch.finish()) << batch.reason;
+    EXPECT_EQ(batch.count, 1U);
+    EXPECT_TRUE(batch.reason.empty()) << batch.reason;
+  }
+}
+
+TEST(FastSTATest, PreboundMultiClockMuxDoesNotLeakEarlierCanonicalClock)
+{
+  auto context = MakeMultiClockMux(0U, 2U, true);
+  const auto error = icts::FastStaConstraints::prepare(context);
+  ASSERT_FALSE(error) << error.value_or("");
+  EXPECT_EQ(context.nodes.at(2U).side().clock_name, "clk_a");
+  EXPECT_EQ(context.nodes.at(4U).side().clock_name, "clk_b");
+  EXPECT_EQ(context.nodes.at(5U).side().clock_name, "clk_b");
+  EXPECT_FALSE(context.clock_cell_output_by_input.contains(2U));
+  const auto& inputs = context.clock_cell_inputs_by_output.at(4U);
+  ASSERT_EQ(inputs.size(), 1U);
+  EXPECT_EQ(inputs.front().input_node_id, 3U);
+}
+
+TEST(FastSTATest, CaseDisabledPreboundMuxInputDoesNotPropagateToSink)
+{
+  auto context = MakeMultiClockMux(0U, 0U);
+  context.nodes.at(2U).kind = icts::FastStaNodeKind::kBufferInput;
+  context.buffer_input_node_id_by_inst["mux"] = 2U;
+  context.buffer_output_node_id_by_inst["mux"] = 4U;
+  context.nodes.push_back(MakeNode(icts::FastStaNodeKind::kSink, "mux/S", "mux", "S", "MUX", {}, 0, icts::kInvalidFastStaNetId, {}));
+  context.constraints.case_analyses = {{.value = icts::SdcCaseValue::kOne, .objects = {{icts::SdcObjectKind::kPin, "mux/S"}}}};
+
+  const auto error = icts::FastStaConstraints::prepare(context);
+  ASSERT_FALSE(error) << error.value_or("");
+  EXPECT_EQ(context.nodes.at(2U).side().clock_name, "clk_a");
+  EXPECT_FALSE(context.clock_cell_output_by_input.contains(2U));
+  EXPECT_EQ(context.buffer_input_node_id_by_inst.at("mux"), 3U);
+  EXPECT_EQ(context.nodes.at(4U).side().clock_name, "clk_b");
+  EXPECT_EQ(context.nodes.at(5U).side().clock_name, "clk_b");
+}
+
+TEST(FastSTATest, PromotedGeneratedClocksRespectCanonicalOrderAndPreboundInputs)
+{
+  for (const bool prebound : {false, true}) {
+    auto context = MakeMultiClockMux(2U, 0U, prebound);
+    auto& clocks = context.constraints.clocks;
+    auto master = clocks.front();
+    master.clock_name = "master";
+    master.targets = {{icts::SdcObjectKind::kPort, "master"}};
+    const auto master_id = context.nodes.size();
+    context.nodes.push_back(MakeNode(icts::FastStaNodeKind::kSource, "master", "", "master", "", {}, 0, icts::kInvalidFastStaNetId, {}));
+    context.nodes.back().top_level = true;
+    // Leave the generated targets disconnected from the master, as at a PLL boundary.
+    for (auto& clock : clocks) {
+      if (prebound && clock.clock_name == "clk_a") {
+        continue;
+      }
+      clock.kind = icts::SdcClockDecl::Kind::kGenerated;
+      clock.generated_sources = master.targets;
+      clock.period_resolved = clock.waveform_resolved = false;
+    }
+    clocks.push_back(master);
+    const auto error = icts::FastStaConstraints::prepare(context);
+    ASSERT_FALSE(error) << error.value_or("");
+    EXPECT_EQ(context.clock_source_node_ids, (std::vector<icts::FastStaNodeId>{0U, 1U, master_id}));
+    EXPECT_EQ(context.nodes.at(5U).side().clock_name, prebound ? "clk_b" : "clk_a");
+  }
+}
+
+TEST(FastSTATest, DeferredMuxInputRejoinsSameClockOrReplacesUnreachableBinding)
+{
+  for (const bool reachable : {true, false}) {
+    auto context = MakeMultiClockMux(0U, 2U, true);
+    auto& clocks = context.constraints.clocks;
+    if (reachable) {
+      clocks.back().targets.push_back(clocks.front().targets.front());
+    }
+    clocks.erase(clocks.begin());
+    context.constraints.clock_groups.clear();
+    const auto error = icts::FastStaConstraints::prepare(context);
+    ASSERT_FALSE(error) << error.value_or("");
+    EXPECT_EQ(context.nodes.at(5U).side().clock_name, "clk_a");
+    EXPECT_EQ(context.buffer_input_node_id_by_inst.at("mux"), reachable ? 3U : 2U);
+    EXPECT_EQ(context.clock_cell_inputs_by_output.at(4U).size(), reachable ? 2U : 1U);
+    EXPECT_TRUE(context.clock_cell_output_by_input.contains(2U));
+  }
+}
+
+TEST(FastSTATest, GeneratedClockOnDeferredMuxOutputKeepsPhysicalInputArc)
+{
+  auto context = MakeMultiClockMux(0U, 0U, true);
+  // Replace clk_b with a generated clock at Y, leaving the pre-bound B unreachable.
+  context.constraints.clock_groups.clear();
+  context.constraints.clocks.front() = {.kind = icts::SdcClockDecl::Kind::kGenerated,
+                                        .clock_name = "clk_mux",
+                                        .targets = {{icts::SdcObjectKind::kPin, "mux/Y"}},
+                                        .generated_sources = {{icts::SdcObjectKind::kPort, "clk_a"}}};
+
+  const auto error = icts::FastStaConstraints::prepare(context);
+  ASSERT_FALSE(error) << error.value_or("");
+  EXPECT_EQ(context.clock_source_node_ids, (std::vector<icts::FastStaNodeId>{1U}));
+  EXPECT_EQ(context.buffer_input_node_id_by_inst.at("mux"), 2U);
+  ASSERT_TRUE(context.clock_cell_output_by_input.contains(2U));
+  EXPECT_EQ(context.clock_cell_output_by_input.at(2U), (icts::FastStaClockOutputIds{4U}));
+  EXPECT_EQ(context.nodes.at(4U).side().clock_name, "clk_mux");
+  EXPECT_EQ(context.nodes.at(5U).side().clock_name, "clk_mux");
+}
+
 TEST(FastSTATest, ReconvergentSameClockMuxPropagatesBothUnpinnedInputsAndBlocksCaseDisabledInput)
 {
   auto make_inv_cell = []() -> icts::FastStaLibertyCell {

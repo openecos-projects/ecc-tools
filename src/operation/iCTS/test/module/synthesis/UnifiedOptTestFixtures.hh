@@ -50,7 +50,7 @@ using namespace icts::optimization;
 constexpr double kTolerance = 1e-6;
 constexpr std::array kTransitions{FastStaTransition::kRise, FastStaTransition::kFall};
 
-auto makeMaster(std::string name, double area, double delay, double cap = 0.010) -> DriverMaster
+inline auto makeMaster(std::string name, double area, double delay, double cap = 0.010) -> DriverMaster
 {
   FastStaLibertyCell cell{
       .cell_master = std::move(name),
@@ -81,7 +81,7 @@ auto makeMaster(std::string name, double area, double delay, double cap = 0.010)
                        .symmetry_y = true}};
 }
 
-auto placement() -> CellPlacementEnvironment
+inline auto placement() -> CellPlacementEnvironment
 {
   return {.core = {0, 0, 22000, 200},
           .rows = {{.name = "row",
@@ -100,7 +100,7 @@ auto placement() -> CellPlacementEnvironment
           .input_instance_names = {}};
 }
 
-auto signal(double arrival) -> Signal
+inline auto signal(double arrival) -> Signal
 {
   return {.arrival = {arrival, arrival, arrival, arrival}, .slew = {0.05, 0.05, 0.05, 0.05}, .falling = {false, true, false, true}, .valid = 15U};
 }
@@ -301,6 +301,8 @@ END DESIGN
   enum class Scenario
   {
     kSizing,
+    kSharedBufferPolarity,
+    kSharedBufferOmittedSense,
     kBatchRejected,
     kRepairRetained,
     kRepairEqualDrv,
@@ -322,6 +324,11 @@ END DESIGN
       ASSERT_LT(offset, next_cell);
       models.replace(offset, old_text.size(), new_text);
     };
+    if (scenario == Scenario::kSharedBufferPolarity || scenario == Scenario::kSharedBufferOmittedSense) {
+      replace_after(cap_lib, "cell(CAPTIGHTBUF)", R"(function : "A";)", R"(function : "!A";)");
+      replace_after(cap_lib, "cell(CAPTIGHTBUF)", "timing_sense : positive_unate;",
+                    scenario == Scenario::kSharedBufferOmittedSense ? "" : "timing_sense : negative_unate;");
+    }
     if (repair || reject_batch) {
       // The fast intermediate master is within the editor's slew limit
       // and outside the materialized slew limit.
@@ -387,8 +394,10 @@ END DESIGN
     const bool repair = scenario == Scenario::kRepairRetained || scenario == Scenario::kRepairEqualDrv || scenario == Scenario::kRepairPartial
                         || scenario == Scenario::kRepairRejected || cascade;
     const bool refine = scenario == Scenario::kRefinement;
-    const bool tighten_materialized_slew = scenario != Scenario::kSizing;
-    std::vector<const char*> masters = repair || reject_batch ? std::vector{"GOODBUF", "CAPTIGHTBUF", "CAPLOOSEBUF"} : std::vector{"GOODBUF", "CAPLOOSEBUF"};
+    const bool shared_buffer = scenario == Scenario::kSharedBufferPolarity || scenario == Scenario::kSharedBufferOmittedSense;
+    const bool tighten_materialized_slew = scenario != Scenario::kSizing && !shared_buffer;
+    const bool include_intermediate = repair || reject_batch || shared_buffer;
+    std::vector<const char*> masters = include_intermediate ? std::vector{"GOODBUF", "CAPTIGHTBUF", "CAPLOOSEBUF"} : std::vector{"GOODBUF", "CAPLOOSEBUF"};
     if (cascade) {
       masters.push_back("CAPFINALBUF");
     }

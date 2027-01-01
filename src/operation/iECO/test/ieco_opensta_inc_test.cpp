@@ -471,6 +471,72 @@ set_load 0.010 [get_ports {dout[*]}]
 set_multicycle_path -setup 2 -from [get_pins u_core/u_ff1/CK] -to [get_pins u_core/u_ff2/D]
 )SDC";
 
+void testOpaqueEtmCorners(const fs::path& work_dir) {
+  using namespace ieco::test;
+  const auto lef = work_dir / "macro.lef", def = work_dir / "macro.def", sdc = work_dir / "macro.sdc";
+  const auto max = work_dir / "macro.lib", min = work_dir / "macro_min.lib";
+  writeText(lef, checkCoverageLef(R"LEF(MACRO ETM
+  CLASS CORE ; SIZE 1 BY 1 ; SITE core ;
+  PIN CK DIRECTION INPUT ; USE CLOCK ; PORT LAYER M1 ; RECT 0.1 0.1 0.2 0.2 ; END END CK
+  PIN data_in_5 DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.3 0.1 0.4 0.2 ; END END data_in_5
+  PIN data_in_6 DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.5 0.1 0.6 0.2 ; END END data_in_6
+  PIN Q DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.7 0.1 0.8 0.2 ; END END Q
+END ETM
+)LEF"));
+  writeText(def, kCheckCoverageDef);
+  writeText(sdc, kCheckCoverageSdc);
+  idb::IdbBuilder builder;
+  std::vector<std::string> lefs{(work_dir / "tech.lef").string(), lef.string()};
+  builder.buildLef(lefs);
+  builder.buildDef(def.string());
+  ieco::EcoSession session;
+  auto& dv = session.design();
+  auto& tv = session.timing();
+  check(dv.attach(builder.get_def_service()->get_design(), builder.get_def_service()->get_layout()), "attach ETM design");
+  const auto mid = dv.findMaster("ETM");
+  const auto setup = checkConstraints("setup_rising"), hold = checkConstraints("hold_rising");
+  const auto launch = checkTimingArc("CK", "rising_edge");
+  const auto pulse = R"LIB(      timing () { related_pin : "CK"; timing_type : min_pulse_width;
+        rise_constraint (scalar) { values ("10"); }
+        fall_constraint (scalar) { values ("10"); }
+      }
+)LIB";
+  auto cell = [](const std::string& d5, const std::string& d6, const std::string& propagation,
+                 const std::string& width = "", bool macro = true) {
+    std::string text = "  cell (ETM) {\n";
+    if (macro) text += "    is_macro_cell : true;\n";
+    return text + "    pin (CK) { direction : input; clock : true;\n" + width + "    }\n" +
+           "    pin (data_in_5) { direction : input;\n" + d5 + "    }\n" +
+           "    pin (data_in_6) { direction : input;\n" + d6 + "    }\n" +
+           "    pin (Q) { direction : output;\n" + propagation + "    }\n  }\n";
+  };
+  auto attach = [&](const std::string& late, const std::string& early, bool overlay = false) {
+    writeText(max, checkCoverageLib("macro_max", false, CheckCoverage::kBoth, 20, late));
+    writeText(min, checkCoverageLib("macro_min", false, CheckCoverage::kBoth, 20, early));
+    ieco::OpenStaAttachConfig cfg;
+    cfg.sdc_path = sdc.string();
+    cfg.link_lib_paths = cfg.max_lib_paths = {max.string()};
+    if (overlay) cfg.min_lib_paths.push_back(max.string());
+    cfg.min_lib_paths.push_back(min.string());
+    return tv.attachFromOpenSta(cfg);
+  };
+  const auto late = cell("", setup, launch);
+  const auto early = cell("", "      capacitance : 0.02;\n" + hold, launch);
+  check(attach(late, early) && tv.hasDualCorner() && tv.isMasterMacro(mid) && tv.isMasterSequential(mid),
+        "accept split setup/hold ETM models");
+  const auto cap = tv.masterPinCap(mid, "data_in_6", ieco::CornerMode::kEarly);
+  check(cap > 0 && attach(late, early, true) && tv.masterPinCap(mid, "data_in_6", ieco::CornerMode::kEarly) == cap &&
+            tv.masterPinCap(mid, "data_in_6", ieco::CornerMode::kLate) != cap,
+        "last min library overrides the base ETM");
+  check(attach(late, cell(setup, "", launch)), "accept corner-specific ETM setup pins");
+  check(!attach(late, cell("", setup, checkTimingArc("CK", "rising_edge", 20, false))),
+        "reject ETM with a missing falling output transition");
+  check(!attach(late, cell("", setup, launch, pulse)), "reject different ETM pulse width coverage");
+  check(!attach(cell("", setup, ""), cell("", "", "")), "reject check-only ETM losing all sequential checks");
+  check(!attach(cell("", setup + hold, launch, "", false), cell("", setup, launch, "", false)),
+        "reject non-macro missing hold");
+}
+
 void testLinkAndCornerChecks(const fs::path& work_dir) {
   using namespace ieco::test;
   const auto lef = work_dir / "checks.lef", def = work_dir / "checks.def", sdc = work_dir / "checks.sdc";
@@ -6708,6 +6774,7 @@ set_output_delay -clock clk 10.0 [get_ports dout]
     sess_opensta.flushAllAndDetach();
     sess_ista.flushAllAndDetach();
     testPinThreeStateAndSequentialSync(work_dir);
+    testOpaqueEtmCorners(work_dir);
     testLinkAndCornerChecks(work_dir);
     fs::remove_all(work_dir);
     std::cout << "ieco_opensta_inc_test PASSED\n";

@@ -59,7 +59,7 @@ class FastStaLiberty
 
   // Read the receiving waveform convention without requiring a driver arc.
   static auto extractReceiverCell(Wrapper& wrapper, const std::string& cell_master) -> std::optional<FastStaLibertyCell>;
-  static auto extractBufferCell(Wrapper& wrapper, const std::string& cell_master, std::string_view* diagnostic = nullptr) -> std::optional<FastStaLibertyCell>;
+  static auto extractBufferCell(const Wrapper& wrapper, const std::string& cell_master, std::string_view* diagnostic = nullptr) -> std::optional<FastStaLibertyCell>;
   static auto extractCellArc(Wrapper& wrapper, const std::string& cell_master, const std::string& input_port, const std::string& output_port)
       -> std::optional<FastStaLibertyCell>;
   static auto extractLaunchArc(Wrapper& wrapper, const std::string& cell_master, const std::string& clock_port, const std::string& output_port,

@@ -46,6 +46,7 @@ target_link_libraries(
   icts_source_toolkit_logger
   icts_source_toolkit_monitor
   icts_source_toolkit_utility
+  liberty
 )
 
 target_include_directories(icts_source_module_synthesis_optimization PUBLIC ${ICTS_MODULE})

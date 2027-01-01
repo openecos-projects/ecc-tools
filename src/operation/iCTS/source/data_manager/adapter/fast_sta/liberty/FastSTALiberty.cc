@@ -326,7 +326,7 @@ auto applyWaveformConvention(FastStaLibertyCell& cell, idb::LibLibrary& library)
     cell.slew_derate_from_library = derate;
 }
 
-auto extractCellArcFromLibCell(Wrapper& wrapper, idb::LibCell* lib_cell, idb::LibPort* input_override = nullptr, idb::LibPort* output_override = nullptr,
+auto extractCellArcFromLibCell(const Wrapper& wrapper, idb::LibCell* lib_cell, idb::LibPort* input_override = nullptr, idb::LibPort* output_override = nullptr,
                                std::optional<idb::LibArc::TimingType> timing_type = std::nullopt) -> std::optional<FastStaLibertyCell>
 {
   if (lib_cell == nullptr) {
@@ -531,7 +531,7 @@ auto FastStaReceiverCellCache::get(Wrapper& wrapper, const std::string& cell_mas
   return entry->second ? &*entry->second : nullptr;
 }
 
-auto FastStaLiberty::extractBufferCell(Wrapper& wrapper, const std::string& cell_master, std::string_view* diagnostic) -> std::optional<FastStaLibertyCell>
+auto FastStaLiberty::extractBufferCell(const Wrapper& wrapper, const std::string& cell_master, std::string_view* diagnostic) -> std::optional<FastStaLibertyCell>
 {
   auto* lib_cell = wrapper.findLibertyCell(cell_master);
   if (lib_cell != nullptr) {

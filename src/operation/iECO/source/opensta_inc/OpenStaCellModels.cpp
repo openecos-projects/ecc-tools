@@ -296,11 +296,19 @@ std::vector<std::string> collectPropagationArcSignature(const sta::LibertyCell* 
   return entries;
 }
 
-std::vector<std::string> collectTimingCheckSignature(const sta::LibertyCell* cell, std::string_view corner_tag = "") {
+bool isSequentialCheckRole(const sta::TimingRole* role) {
+  return role == sta::TimingRole::setup() || role == sta::TimingRole::hold() ||
+         role == sta::TimingRole::recovery() || role == sta::TimingRole::removal() ||
+         role == sta::TimingRole::latchSetup() || role == sta::TimingRole::latchHold();
+}
+
+std::vector<std::string> collectTimingCheckSignature(const sta::LibertyCell* cell, std::string_view corner_tag = "",
+                                                     bool include_sequential_checks = true) {
   std::vector<std::string> checks;
   if (!cell) return checks;
   for (const auto* set : cell->timingArcSets()) {
     if (!set || !set->role() || !set->role()->isTimingCheck() || !set->from() || !set->to()) continue;
+    if (!include_sequential_checks && isSequentialCheckRole(set->role())) continue;
     // sdfCond() aliases sdfCondStart() for checks. Preserve both endpoints.
     appendArcSignature(checks, cell, set, corner_tag);
   }
@@ -476,13 +484,13 @@ bool evalFuncExprBool(const sta::FuncExpr* expr,
 bool hasSequentialTimingCheck(const sta::LibertyCell* cell) {
   // Width, period and other non-sequential checks also occur on ordinary buffers.
   for (const auto* set : cell->timingArcSets()) {
-    if (!set) continue;
-    const auto* role = set->role();
-    if (role == sta::TimingRole::setup() || role == sta::TimingRole::hold() ||
-        role == sta::TimingRole::recovery() || role == sta::TimingRole::removal() ||
-        role == sta::TimingRole::latchSetup() || role == sta::TimingRole::latchHold()) return true;
+    if (set && isSequentialCheckRole(set->role())) return true;
   }
   return false;
+}
+
+bool isOpaqueEtmMacro(const sta::LibertyCell* cell) {
+  return cell && cell->isMacro() && !cell->hasSequentials() && !cell->statetable() && !cell->isClockGate();
 }
 
 bool isSequentialLibertyCell(const sta::LibertyCell* cell) {
@@ -715,7 +723,12 @@ void OpenStaIncBackend::syncMasterMetadataToDesign() {
 }
 
 bool OpenStaIncBackend::isLinkCellCompatible(const sta::LibertyCell* link_cell, const sta::LibertyCell* corner_cell) {
-  if (!sta::equivCells(link_cell, corner_cell) ||
+  if (!link_cell || !corner_cell) return false;
+  // Opaque ETMs may split or prune sequential checks by corner. equivCells
+  // compares all arcs for functionless cells, so compare the arc classes separately.
+  const bool include_sequential_checks = !isOpaqueEtmMacro(link_cell);
+  if (!sta::equivCellPorts(link_cell, corner_cell) || !sta::equivCellFuncs(link_cell, corner_cell) ||
+      !sta::equivCellSequentials(link_cell, corner_cell) ||
       hasThreeStateSemantics(link_cell) != hasThreeStateSemantics(corner_cell) ||
       collectThreeStateSignature(link_cell) != collectThreeStateSignature(corner_cell) ||
       isSequentialLibertyCell(link_cell) != isSequentialLibertyCell(corner_cell) ||
@@ -723,7 +736,8 @@ bool OpenStaIncBackend::isLinkCellCompatible(const sta::LibertyCell* link_cell, 
       link_cell->isClockGate() != corner_cell->isClockGate() ||
       link_cell->isMacro() != corner_cell->isMacro() ||
       collectSequentialModelSignature(link_cell) != collectSequentialModelSignature(corner_cell) ||
-      collectTimingCheckSignature(link_cell) != collectTimingCheckSignature(corner_cell) ||
+      collectTimingCheckSignature(link_cell, "", include_sequential_checks) !=
+          collectTimingCheckSignature(corner_cell, "", include_sequential_checks) ||
       collectPropagationArcSignature(link_cell) != collectPropagationArcSignature(corner_cell)) return false;
   return !link_cell->isClockGate() || buildIcgEquivSignature(link_cell) == buildIcgEquivSignature(corner_cell);
 }
@@ -766,7 +780,10 @@ void OpenStaIncBackend::buildMasterCaches() {
     // A network-wide lookup can find a cell in any loaded library, including min.
     const auto scene_cell = [mname](sta::Scene* scene, const sta::MinMax* mode) -> sta::LibertyCell* {
       if (!scene) return nullptr;
-      for (auto* lib : scene->libertyLibraries(mode)) {
+      // LibertyLibrary::makeSceneMap lets the last definition win.
+      const auto& libs = scene->libertyLibraries(mode);
+      for (auto it = libs.rbegin(); it != libs.rend(); ++it) {
+        auto* lib = *it;
         if (!lib) continue;
         if (auto* cell = lib->findLibertyCell(mname)) return cell;
       }

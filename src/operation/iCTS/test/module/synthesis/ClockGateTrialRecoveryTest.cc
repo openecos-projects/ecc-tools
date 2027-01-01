@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "UnifiedOptTestFixtures.hh"
 #include "design/Design.hh"
 #include "gtest/gtest.h"
 #include "synthesis/optimization/ClockOptSession.hh"
@@ -45,6 +46,53 @@ auto MakeReceipt(const std::string& gate) -> ClockGateResizeReceipt
   ClockGateResizeReceipt receipt;
   receipt.gate = gate;
   return receipt;
+}
+
+using unified_opt_test_fixtures::OptimizationCheckpointTest;
+
+void VerifySharedClockBufferUpgrade(Design& design, ClockLayout& layout)
+{
+  auto& wrapper = CTSDM.getWrapper();
+  auto* inverter = wrapper.findLibertyCell("CAPTIGHTBUF");
+  ASSERT_TRUE(inverter && inverter->isInverter());
+  ASSERT_GT(wrapper.queryCellOutPinCapTableAxisMax("CAPTIGHTBUF"), wrapper.queryCellOutPinCapTableAxisMax("GOODBUF"));
+  ASSERT_GT(wrapper.queryCellAreaUm2("CAPTIGHTBUF"), wrapper.queryCellAreaUm2("GOODBUF"));
+
+  // A setup loss at sink shares the buffer with the resized neighbor heavy.
+  auto receipt = MakeReceipt("heavy");
+  receipt.resized_instances = {"heavy"};
+  DesignClockGraphTestAccess::recordResize(design, std::move(receipt));
+  FastStaGateBatch batch;
+  batch.phase = FastStaGateBatch::Phase::kTrial;
+  batch.failed_clock_pins = {"sink/CLK"};
+  std::get<3>(batch.rejected) = FastStaTimingCheckKind::kSetup;
+  ClockPlacementCache cache;
+  const std::array<std::string, 2> candidates{"CAPTIGHTBUF", "CAPLOOSEBUF"};
+  unsigned captures = 0;
+  ASSERT_TRUE(RunClockGateTrial(design, layout, CTSDM.getDesign(), wrapper, &cache, nullptr, candidates, batch, [&] { return ++captures == 2; }));
+  EXPECT_EQ(design.findInst("buffer")->get_cell_master(), "CAPLOOSEBUF");
+}
+
+TEST_F(OptimizationCheckpointTest, SharedClockBufferUpgradeSkipsLargerInverter)
+{
+  ASSERT_NO_FATAL_FAILURE(initialize(Scenario::kSharedBufferPolarity));
+  const auto model = FastStaLiberty::extractBufferCell(CTSDM.getWrapper(), "CAPTIGHTBUF");
+  ASSERT_TRUE(model && model->timing_arc.negative_unate);
+  std::unique_ptr<Design> design;
+  ClockLayout layout;
+  ASSERT_NO_FATAL_FAILURE(prepare(design, layout));
+  VerifySharedClockBufferUpgrade(*design, layout);
+}
+
+TEST_F(OptimizationCheckpointTest, SharedClockBufferUpgradeSkipsInverterWithOmittedTimingSense)
+{
+  ASSERT_NO_FATAL_FAILURE(initialize(Scenario::kSharedBufferOmittedSense));
+  const auto model = FastStaLiberty::extractBufferCell(CTSDM.getWrapper(), "CAPTIGHTBUF");
+  ASSERT_TRUE(model && model->timing_arc.positive_unate);
+  std::unique_ptr<Design> design;
+  ClockLayout layout;
+  ASSERT_NO_FATAL_FAILURE(prepare(design, layout));
+  VerifySharedClockBufferUpgrade(*design, layout);
 }
 
 class ClockPassTest : public ::testing::Test
