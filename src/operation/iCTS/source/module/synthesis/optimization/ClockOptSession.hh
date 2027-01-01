@@ -2,6 +2,17 @@
 // Copyright (c) 2023-2025 Peng Cheng Laboratory
 // Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences
 // Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+//
+// iEDA is licensed under Mulan PSL v2.
+// You can use this software according to the terms and conditions of the Mulan PSL v2.
+// You may obtain a copy of Mulan PSL v2 at:
+// http://license.coscl.org.cn/MulanPSL2
+//
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+// EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+// MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+//
+// See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 /** @file ClockOptSession.hh @brief Internal state and cross-unit optimizer contracts. */
 #pragma once
@@ -69,6 +80,7 @@ struct ElectricalStallState
 inline constexpr std::array<std::string_view, 6> kCheckpoints{"Initial", "ElectricalClosure", "DelayReduction", "PowerAreaRecovery", "SkewBalance", "Polish"};
 
 auto ClockSlewLimitByEdge(const Config&, const SdcClockData&, const std::string&) -> std::array<double, 2>;
+auto extractClockPathLimits(const Clock&, FastStaClockPathLimits&&, decltype(ClockOptContext::path_limits)&) -> void;
 auto captureClockPaths(DataManager&, const Design&, const ClockLayout&, decltype(ClockOptContext::path_limits)&, ScopedFastStaContext&,
                        FastStaGateBatch* = nullptr, ScopedFastStaContext* = nullptr) -> void;
 auto collect(DataManager&, const Design&, const ClockLayout&, ClockOptContext&, ScopedFastStaContext&, std::optional<FastStaContextId> = {},
@@ -128,8 +140,8 @@ auto runOptimizeClockTree(DataManager&, std::unique_ptr<Design>&, ClockLayout&, 
     -> OptimizationSummary;
 auto runPreCp2GateResize(DataManager&, std::unique_ptr<Design>&, ClockLayout&, ClockPlacementCache*, ClockGateResizeBaseline*,
                          std::vector<std::pair<std::string, std::string>>*, ScopedFastStaContext&, std::optional<std::vector<ClockEvalState>>&,
-                         std::optional<ClockOptContext>&, FastStaGateBatch&, std::map<std::pair<std::string, std::string>, std::vector<ClockGateHoldCheck>>&)
-    -> std::optional<OptimizationSummary>;
+                         std::optional<ClockOptContext>&, FastStaGateBatch&, std::map<std::pair<std::string, std::string>, std::vector<ClockGateHoldCheck>>&,
+                         ScopedFastStaContext&) -> std::optional<OptimizationSummary>;
 
 using ClockOptKey = std::pair<std::string, std::string>;
 
@@ -215,7 +227,7 @@ struct ClockOptPassState
     std::vector<decltype(FastStaGateBatch::State::retained)> floors;
     std::vector<std::uint64_t> negative_keys;
     std::optional<decltype(ClockOptContext::path_limits)> pre_resize_paths;
-    std::size_t resized_before = 0U;
+    std::optional<std::size_t> resized_before;
   };
   struct DelayRetry
   {
@@ -256,7 +268,8 @@ struct ClockOptPassState
   auto saveCheckpoint(unsigned pass, std::vector<ClockCheckpoint>& history, std::vector<Progress>& progress) const -> bool;
   auto advanceWithCheckpoint(Checkpoint checkpoint, std::vector<ClockCheckpoint>& history, std::vector<Progress>& progress) -> EditCounts;
   auto runPreCp2WithCheckpoint(std::vector<ClockCheckpoint>& history, std::vector<Progress>& progress, std::vector<ClockOptKey>& resized_clocks,
-                               const std::function<std::optional<OptimizationSummary>()>& resize) -> std::optional<OptimizationSummary>;
+                               const std::function<std::optional<OptimizationSummary>()>& resize, bool cache_pre_resize_paths = true)
+      -> std::optional<OptimizationSummary>;
   auto restoreProgress(std::vector<Progress>& progress, std::vector<ClockOptKey>* resized_clocks = nullptr) -> bool;
   auto advance(Checkpoint) -> EditCounts;
 };

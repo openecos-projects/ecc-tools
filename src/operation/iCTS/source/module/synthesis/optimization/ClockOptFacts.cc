@@ -59,10 +59,17 @@ constexpr std::size_t kCheckpointLogPrecision = 17U;
 
 auto ClockSlewLimitByEdge(const Config& config, const SdcClockData& constraints, const std::string& clock_name) -> std::array<double, 2>
 {
-  const auto fallback = UsableElectricalLimit(config.get_max_buf_tran());
+  const auto fallback = UsableElectricalLimit(config.get_clock_buf_tran(clock_name));
   const auto design = config.has_sdc_max_transition() ? UsableElectricalLimit(config.get_sdc_max_transition_ns()) : std::nullopt;
   const auto limits = ScopedElectricalLimits(constraints).clockPin({}, {}, clock_name, fallback, std::nullopt, design);
   return {limits.slew_ns[0].value_or(0.0), limits.slew_ns[1].value_or(0.0)};
+}
+
+auto extractClockPathLimits(const Clock& clock, FastStaClockPathLimits&& limits, decltype(ClockOptContext::path_limits)& path_limits) -> void
+{
+  CTSLOG.info(Loc::current(), "Clock path constraints: clock=", clock.get_clock_name(), ", timed_pins=", limits.pins.size(),
+              ", directed_checks=", limits.checks.size(), ", windows=", limits.windows.size(), ", merges=", limits.window_merges.size());
+  path_limits.emplace(std::pair{clock.get_clock_name(), clock.get_clock_net_name()}, std::move(limits));
 }
 
 auto captureClockPaths(DataManager& manager, const Design& design, const ClockLayout& layout, decltype(ClockOptContext::path_limits)& path_limits,
@@ -88,23 +95,20 @@ auto captureClockPaths(DataManager& manager, const Design& design, const ClockLa
                              .propagate_all_clocks = true,
                              .use_design_clock_order = true,
                              .collect_clock_scopes = true,
-                             .optional_power = captured_timing != nullptr};
+                             .optional_power = captured_timing != nullptr && !captures.front().retain_gate_timing};
   };
   if (!captures.empty()) {
     captures.front().batch = batch;
+    captures.front().retain_gate_timing = captured_timing != nullptr && batch != nullptr && batch->phase != FastStaGateBatch::Phase::kFinal;
     const auto measured = sta.captureAllClockPathLimits(
         sources.front(), input(owners.front()), routes.id(), captures,
         routes.id().has_value() || (batch != nullptr && batch->phase == FastStaGateBatch::Phase::kFinal) ? nullptr : &routes, captured_timing);
     for (std::size_t i = 0; i < captures.size(); ++i) {
       const auto* clock = owners[i];
-      auto& limits = captures[i].limits;
-      const auto& updated = measured;
-      if (updated.ok()) {
-        CTSLOG.info(Loc::current(), "Clock path constraints: clock=", clock->get_clock_name(), ", timed_pins=", limits.pins.size(),
-                    ", directed_checks=", limits.checks.size(), ", windows=", limits.windows.size(), ", merges=", limits.window_merges.size());
-        path_limits.emplace(std::pair{clock->get_clock_name(), clock->get_clock_net_name()}, std::move(limits));
+      if (measured.ok()) {
+        extractClockPathLimits(*clock, std::move(captures[i].limits), path_limits);
       } else {
-        CTSLOG.warn(Loc::current(), "Clock path timing unavailable: clock=", clock->get_clock_name(), ", reason=", updated.failure_reason);
+        CTSLOG.warn(Loc::current(), "Clock path timing unavailable: clock=", clock->get_clock_name(), ", reason=", measured.failure_reason);
       }
     }
   }

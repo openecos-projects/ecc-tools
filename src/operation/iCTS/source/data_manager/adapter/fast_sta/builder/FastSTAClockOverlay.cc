@@ -43,6 +43,7 @@
 #include "FastSTAClockTree.hh"
 #include "FastSTAGraphImport.hh"
 #include "FastSTALiberty.hh"
+#include "FastSTAOverlayInputs.hh"
 #include "FastSTAParasitics.hh"
 #include "FastSTATypes.hh"
 #include "TimingConstraints.hh"
@@ -198,119 +199,17 @@ auto AppendClock(const Clock& clock, bool owner, FastStaContext& context, std::s
   return true;
 }
 
-auto CollectClocks(const FastStaBuildInput& input) -> std::vector<const Clock*>
-{
-  std::vector<const Clock*> clocks;
-  if (input.clock != nullptr && !input.use_design_clock_order) {
-    clocks.push_back(input.clock);
-  }
-  if (input.committed_design != nullptr) {
-    for (const auto* clock : input.committed_design->get_clocks()) {
-      if (clock != nullptr && (input.use_design_clock_order || clock != input.clock)) {
-        clocks.push_back(clock);
-      }
-    }
-  }
-  return clocks;
-}
-
-auto CollectClockRouteGeometry(const ClockLayout& layout, std::size_t clock_index, const std::unordered_set<std::string>* dirty_nets)
-    -> FastStaClockRouteGeometry
-{
-  FastStaClockRouteGeometry geometry{.design_dbu_per_um = layout.get_design_dbu_per_um(), .clock_nets = {}};
-  const auto* clock = layout.findClock(clock_index);
-  if (clock == nullptr || (dirty_nets != nullptr && dirty_nets->empty())) {
-    return geometry;
-  }
-  geometry.clock_nets.reserve(dirty_nets == nullptr ? clock->nets.size() : std::min(clock->nets.size(), dirty_nets->size()));
-  for (const auto& net : clock->nets) {
-    if (dirty_nets != nullptr && !dirty_nets->contains(net.net_name)) {
-      continue;
-    }
-    FastStaClockNetRouteGeometry route{.net_name = net.net_name, .routed_segments = {}};
-    route.routed_segments.reserve(net.routed_segments.size());
-    for (const auto& segment : net.routed_segments) {
-      if (segment.routed && !segment.degraded) {
-        route.routed_segments.push_back(
-            FastStaRcSegment{.begin = {segment.begin.get_x(), segment.begin.get_y()}, .end = {segment.end.get_x(), segment.end.get_y()}});
-      }
-    }
-    if (!route.routed_segments.empty()) {
-      geometry.clock_nets.push_back(std::move(route));
-    }
-  }
-  return geometry;
-}
-
-auto CollectRoutes(const FastStaBuildInput& input, const std::unordered_set<std::string>* dirty_nets) -> std::vector<FastStaClockRouteGeometry>
-{
-  std::vector<FastStaClockRouteGeometry> routes;
-  if (input.committed_design != nullptr && input.committed_layout != nullptr) {
-    for (std::size_t index = 0U; index < input.committed_design->get_clocks().size(); ++index) {
-      routes.push_back(CollectClockRouteGeometry(*input.committed_layout, index, dirty_nets));
-    }
-  } else if (input.route_geometry != nullptr) {
-    routes.push_back(*input.route_geometry);
-  }
-  return routes;
-}
-
-auto RoutesMatch(const std::vector<FastStaClockRouteGeometry>& lhs, const std::vector<FastStaClockRouteGeometry>& rhs) -> bool
-{
-  if (lhs.size() != rhs.size()) {
-    return false;
-  }
-  for (std::size_t index = 0U; index < lhs.size(); ++index) {
-    const auto& first = lhs.at(index);
-    const auto& second = rhs.at(index);
-    if (first.design_dbu_per_um != second.design_dbu_per_um || first.clock_nets.size() != second.clock_nets.size()) {
-      return false;
-    }
-    for (std::size_t net_index = 0U; net_index < first.clock_nets.size(); ++net_index) {
-      const auto& first_net = first.clock_nets.at(net_index);
-      const auto& second_net = second.clock_nets.at(net_index);
-      if (first_net.net_name != second_net.net_name || first_net.routed_segments.size() != second_net.routed_segments.size()) {
-        return false;
-      }
-      for (std::size_t segment_index = 0U; segment_index < first_net.routed_segments.size(); ++segment_index) {
-        const auto& a = first_net.routed_segments.at(segment_index);
-        const auto& b = second_net.routed_segments.at(segment_index);
-        if (a.begin.x_dbu != b.begin.x_dbu || a.begin.y_dbu != b.begin.y_dbu || a.end.x_dbu != b.end.x_dbu || a.end.y_dbu != b.end.y_dbu
-            || a.resistance_ohm != b.resistance_ohm || a.capacitance_pf != b.capacitance_pf || a.electrical_values_valid != b.electrical_values_valid) {
-          return false;
-        }
-      }
-    }
-  }
-  return true;
-}
-
 }  // namespace fast_sta
 
 using fast_sta::AppendClock;
 using fast_sta::CollectClocks;
 using fast_sta::CollectRoutes;
+using fast_sta::editedPinLocation;
 using fast_sta::RoutesMatch;
+using fast_sta::sourceEditMatches;
+using fast_sta::validateOverlayInputs;
 
 namespace {
-
-auto editedPinLocation(const Wrapper& wrapper, const PreexistingInstEdit& edit, const std::string& port) -> std::optional<FastStaPoint>
-{
-  const auto geometry = wrapper.queryCellMasterGeometry(edit.new_master);
-  const auto oriented = geometry && edit.new_orientation ? geometry->oriented(*edit.new_orientation) : std::nullopt;
-  if (!oriented || !oriented->signal_pin_offsets.contains(port)) {
-    return std::nullopt;
-  }
-  const auto point = edit.new_location + oriented->signal_pin_offsets.at(port);
-  return FastStaPoint{.x_dbu = point.get_x(), .y_dbu = point.get_y()};
-}
-
-auto sourceEditMatches(const Wrapper& wrapper, const FastStaNode& node, const PreexistingInstEdit& edit) -> bool
-{
-  const auto location = editedPinLocation(wrapper, edit, node.portName());
-  return node.instName() == edit.inst_name && node.cellMaster() == edit.new_master && node.physical_orientation == edit.new_orientation && location
-         && location->x_dbu == node.location.x_dbu && location->y_dbu == node.location.y_dbu;
-}
 
 auto updateResidentPin(const Wrapper& wrapper, FastStaNode& node, const PreexistingInstEdit& edit) -> bool
 {
@@ -390,9 +289,17 @@ auto refreshResidentSignalNet(FastStaContext& context, FastStaNetId id, std::str
     return false;
   }
   const auto max_fanout = net.maxFanout();
-  net.clearParasitic();
-  net.signal_rc = nullptr;
-  return fast_sta::ApplySignalNetRc(rc, id, context, failure, max_fanout);
+  if (!fast_sta::ApplySignalNetRc(rc, id, context, failure, max_fanout)) {
+    return false;
+  }
+  // Reduce each rebuilt signal net before moving to the next one. This keeps
+  // the large unreduced RC trees out of the transaction simultaneously.
+  if (!FastStaParasitics::reduceToPiElmore(context, id)) {
+    failure = "clock_topology_incident_signal_rc_reduction_failed:" + net.name();
+    return false;
+  }
+  context.nets.at(id).reuse_clock_reduction = true;
+  return true;
 }
 
 }  // namespace
@@ -476,85 +383,28 @@ auto FastStaBuilder::needsResidentSourceEdits(const FastStaContext& context, con
   });
 }
 
-auto FastStaBuilder::spliceClockContext(FastStaContext& context, FastStaContext overlay, const SdcClockData& constraints,
-                                        const PreexistingClockEdits* source_edits) -> std::optional<std::string>
+namespace {
+void rebuildArcIndex(FastStaContext& context)
 {
-  if (context.input_node_count > context.nodes.size() || context.input_net_count > context.nets.size() || context.liberty_revision != overlay.liberty_revision
-      || context.wrapper != overlay.wrapper || context.dbu_per_um != overlay.dbu_per_um
-      || context.owner_clock_scope_available != overlay.owner_clock_scope_available
-      || (context.owner_clock_scope_available && (context.clock_name != overlay.clock_name || context.clock_net_name != overlay.clock_net_name))) {
-    return "clock_topology_input_generation_mismatch";
+  auto index = std::make_shared<std::vector<std::vector<std::size_t>>>(context.nodes.size());
+  for (std::size_t arc_id = 0U; arc_id < context.logicGraph().arcs.size(); ++arc_id) {
+    const auto from = context.logicGraph().arcs[arc_id].from_node_id;
+    if (from < index->size()) {
+      index->at(from).push_back(arc_id);
+    }
   }
-  const PreexistingClockEdits empty;
-  const auto& edits = source_edits == nullptr ? empty : *source_edits;
-  const bool apply_source_edits = needsResidentSourceEdits(context, edits);
+  context.arc_indices_by_from_node = std::move(index);
+}
+
+struct OverlayEdits
+{
   std::unordered_map<FastStaNodeId, FastStaNode> moved_pins;
   std::unordered_set<FastStaNetId> incident_signal_nets;
   std::unordered_set<FastStaNodeId> absorbed_pins;
   std::unordered_set<FastStaNetId> absorbed_nets;
-  const std::unordered_set<FastStaNetId> old_clock_nets(context.clock_overlay_net_ids.begin(), context.clock_overlay_net_ids.end());
-  for (const auto id : context.clock_overlay_node_ids) {
-    if (id < context.input_node_count && !overlay.node_id_by_name.contains(context.nodes.at(id).name()) && !edits.absorbsPin(context.nodes.at(id).name())) {
-      return "clock_topology_removed_input_pin:" + context.nodes.at(id).name();
-    }
-  }
-  for (const auto id : context.clock_overlay_net_ids) {
-    if (id < context.input_net_count && !overlay.net_id_by_name.contains(context.nets.at(id).name())
-        && !edits.absorbed_preexisting_net_names.contains(context.nets.at(id).name())) {
-      return "clock_topology_removed_input_net:" + context.nets.at(id).name();
-    }
-  }
-  std::unordered_set<std::string_view> verified_masters;
-  for (const auto& node : overlay.nodes) {
-    const auto existing = context.findNodeId(node.name());
-    if (existing >= context.input_node_count) {
-      continue;
-    }
-    const auto& previous = context.nodes.at(existing);
-    const auto edit = edits.inst_edits.find(node.instName());
-    if (edit != edits.inst_edits.end()) {
-      if (previous.instName() != node.instName() || !sourceEditMatches(*context.wrapper, node, edit->second)
-          || (previous.cellMaster() != edit->second.original_master && previous.cellMaster() != edit->second.new_master)) {
-        return "clock_topology_changed_input_pin:" + node.name();
-      }
-      if (previous.cellMaster() != node.cellMaster() && verified_masters.insert(node.instName()).second) {
-        const auto to = overlay.liberty_cell_by_master.find(node.cellMaster());
-        if (to == overlay.liberty_cell_by_master.end()) {
-          return "clock_topology_incompatible_input_master:" + node.name();
-        }
-        const auto compatible
-            = edit->second.resize_input.empty()
-                  ? context.wrapper->queryCompatibleMasters(previous.cellMaster(), to->second.input_port, to->second.output_port)
-                  : context.wrapper->queryClockResizeMasters(edit->second.original_master, edit->second.resize_input, edit->second.resize_output);
-        if (std::ranges::find(compatible, node.cellMaster()) == compatible.end()) {
-          return "clock_topology_incompatible_input_master:" + node.name();
-        }
-      }
-      continue;
-    }
-    if (previous.instName() != node.instName() || previous.location.x_dbu != node.location.x_dbu || previous.location.y_dbu != node.location.y_dbu
-        || previous.physical_orientation != node.physical_orientation) {
-      return "clock_topology_changed_input_pin:" + node.name();
-    }
-    if (previous.cellMaster() != node.cellMaster()) {
-      const auto from = context.liberty_cell_by_master.find(previous.cellMaster());
-      const auto to = overlay.liberty_cell_by_master.find(node.cellMaster());
-      if (context.wrapper == nullptr || !context.wrapper->queryBufferPorts(previous.cellMaster()) || !context.wrapper->queryBufferPorts(node.cellMaster())
-          || from == context.liberty_cell_by_master.end() || to == overlay.liberty_cell_by_master.end() || from->second.input_port != to->second.input_port
-          || from->second.output_port != to->second.output_port || from->second.timing_arc.positive_unate != to->second.timing_arc.positive_unate
-          || from->second.timing_arc.negative_unate != to->second.timing_arc.negative_unate) {
-        return "clock_topology_incompatible_input_master:" + node.name();
-      }
-    }
-  }
-  for (const auto& net : overlay.nets) {
-    const auto existing = context.findNetId(net.name());
-    if (existing < context.input_net_count && !old_clock_nets.contains(existing)) {
-      return "clock_topology_replaces_logic_net:" + net.name();
-    }
-  }
 
-  if (apply_source_edits) {
+  auto collectRetired(const FastStaContext& context, const FastStaContext& overlay, const PreexistingClockEdits& edits) -> std::optional<std::string>
+  {
     for (const auto& [name, inst] : edits.absorbed_insts) {
       for (const auto& pin : inst.pin_names) {
         if (overlay.node_id_by_name.contains(pin)) {
@@ -573,6 +423,15 @@ auto FastStaBuilder::spliceClockContext(FastStaContext& context, FastStaContext 
         absorbed_nets.insert(found);
       }
     }
+    return std::nullopt;
+  }
+
+  auto collect(FastStaContext& context, const FastStaContext& overlay, const PreexistingClockEdits& edits,
+               const std::unordered_set<FastStaNetId>& old_clock_nets, const std::unordered_set<FastStaNetId>* signal_net_filter) -> std::optional<std::string>
+  {
+    if (auto error = collectRetired(context, overlay, edits)) {
+      return error;
+    }
     for (FastStaNodeId id = 0; id < context.input_node_count; ++id) {
       const auto& resident = context.nodes.at(id);
       const auto edit = edits.inst_edits.find(resident.instName());
@@ -584,82 +443,113 @@ auto FastStaBuilder::spliceClockContext(FastStaContext& context, FastStaContext 
         return "clock_topology_edited_pin_unavailable:" + node.name();
       }
       moved_pins.emplace(id, std::move(node));
-      const auto collect = [&](FastStaNetId net) -> void {
-        if (net < context.input_net_count && !old_clock_nets.contains(net) && !absorbed_nets.contains(net)) {
+      const auto add_net = [&](FastStaNetId net) -> void {
+        if (net < context.input_net_count && !old_clock_nets.contains(net) && !absorbed_nets.contains(net)
+            && (signal_net_filter == nullptr || signal_net_filter->contains(net))) {
           incident_signal_nets.insert(net);
         }
       };
-      collect(resident.incoming_net_id);
+      add_net(resident.incoming_net_id);
       for (const auto net : resident.output_net_ids) {
-        collect(net);
+        add_net(net);
       }
     }
-    for (const auto& arc : context.logicGraph().arcs) {
-      const auto moved = moved_pins.find(arc.from_node_id);
-      if (moved == moved_pins.end()) {
+
+    return std::nullopt;
+  }
+  auto mergeArcs(FastStaContext& context, FastStaContext& overlay) const -> std::optional<std::string>
+  {
+    if (!context.arc_indices_by_from_node || context.arc_indices_by_from_node->size() != context.nodes.size()) {
+      rebuildArcIndex(context);
+    }
+    std::unordered_set<std::string> extracted_arc_keys;
+    extracted_arc_keys.reserve(256U);
+    for (const auto& [moved_id, moved] : moved_pins) {
+      if (moved_id >= context.arc_indices_by_from_node->size()) {
         continue;
       }
-      auto model = FastStaLiberty::extractCellArc(*context.wrapper, moved->second.cellMaster(), context.symbol(arc.from_port), context.symbol(arc.to_port));
-      if (!model) {
-        return "clock_topology_edited_liberty_arc_unavailable:" + moved->second.name();
+      for (const auto arc_id : context.arc_indices_by_from_node->at(moved_id)) {
+        const auto& arc = context.logicGraph().arcs.at(arc_id);
+        const auto& from_port = context.symbol(arc.from_port);
+        const auto& to_port = context.symbol(arc.to_port);
+        std::string key = moved.cellMaster();
+        key.push_back('\0');
+        key += from_port;
+        key.push_back('\0');
+        key += to_port;
+        if (!extracted_arc_keys.insert(std::move(key)).second) {
+          continue;
+        }
+        auto model = FastStaLiberty::extractCellArc(*context.wrapper, moved.cellMaster(), from_port, to_port);
+        if (!model) {
+          return "clock_topology_edited_liberty_arc_unavailable:" + moved.name();
+        }
+        fast_sta::MergeLibertyCell(std::move(*model), overlay);
       }
-      fast_sta::MergeLibertyCell(std::move(*model), overlay);
     }
+    return std::nullopt;
   }
-
-  // Detach only the previous physical overlay. Original signal nets and RC
-  // stay in their resident slots, including backlinks outside the clock tree.
-  context.clock_wire_physical_environment.reset();
-  for (const auto id : context.clock_overlay_net_ids) {
-    detachNet(context, id);
-  }
-  for (const auto id : absorbed_nets) {
-    detachNet(context, id);
-    context.net_id_by_name.erase(context.nets.at(id).name());
-    context.nets.at(id) = {};
-    context.nets.at(id).domain = FastStaNetDomain::kAbsorbed;
-    context.initial_clock_nets.erase(id);
-  }
-  for (const auto id : absorbed_pins) {
-    auto& node = context.nodes.at(id);
-    if (node.incoming_net_id != kInvalidFastStaNetId || !node.output_net_ids.empty()) {
-      return "clock_topology_retired_pin_still_connected:" + node.name();
+  auto detach(FastStaContext& context) -> std::optional<std::string>
+  {
+    // Detach only the previous physical overlay. Original signal nets and RC
+    // stay in their resident slots, including backlinks outside the clock tree.
+    context.clock_wire_physical_environment.reset();
+    for (const auto id : context.clock_overlay_net_ids) {
+      detachNet(context, id);
     }
-    context.initial_buffer_inputs.erase(node.instName());
-    context.initial_buffer_outputs.erase(node.instName());
-    context.node_id_by_name.erase(node.name());
-    node = {};
-    node.domain = FastStaNodeDomain::kAbsorbed;
-    context.initial_clock_nodes.erase(id);
+    for (const auto id : absorbed_nets) {
+      detachNet(context, id);
+      context.net_id_by_name.erase(context.nets.at(id).name());
+      context.nets.at(id) = {};
+      context.nets.at(id).domain = FastStaNetDomain::kAbsorbed;
+      context.initial_clock_nets.erase(id);
+    }
+    for (const auto id : absorbed_pins) {
+      auto& node = context.nodes.at(id);
+      if (node.incoming_net_id != kInvalidFastStaNetId || !node.output_net_ids.empty()) {
+        return "clock_topology_retired_pin_still_connected:" + node.name();
+      }
+      context.initial_buffer_inputs.erase(node.instName());
+      context.initial_buffer_outputs.erase(node.instName());
+      context.node_id_by_name.erase(node.name());
+      node = {};
+      node.domain = FastStaNodeDomain::kAbsorbed;
+      context.initial_clock_nodes.erase(id);
+    }
+    if (!absorbed_pins.empty()) {
+      std::erase_if(context.editLogicGraph().arcs,
+                    [&](const auto& arc) -> bool { return absorbed_pins.contains(arc.from_node_id) || absorbed_pins.contains(arc.to_node_id); });
+    }
+    for (auto& [id, node] : moved_pins) {
+      auto& resident = context.nodes.at(id);
+      node.incoming_net_id = resident.incoming_net_id;
+      node.output_net_ids = std::move(resident.output_net_ids);
+      resident = std::move(node);
+    }
+    for (FastStaNodeId id = context.input_node_count; id < context.nodes.size(); ++id) {
+      const auto& node = context.nodes.at(id);
+      context.node_id_by_name.erase(node.name());
+      context.initial_clock_nodes.erase(id);
+    }
+    for (FastStaNetId id = context.input_net_count; id < context.nets.size(); ++id) {
+      context.net_id_by_name.erase(context.nets.at(id).name());
+      context.initial_clock_nets.erase(id);
+    }
+    context.nodes.resize(context.input_node_count);
+    context.nets.resize(context.input_net_count);
+    std::erase_if(context.initial_buffer_inputs, [&](const auto& entry) -> bool { return entry.second >= context.input_node_count; });
+    std::erase_if(context.initial_buffer_outputs, [&](const auto& entry) -> bool { return entry.second >= context.input_node_count; });
+    return std::nullopt;
   }
-  if (!absorbed_pins.empty()) {
-    std::erase_if(context.editLogicGraph().arcs,
-                  [&](const auto& arc) -> bool { return absorbed_pins.contains(arc.from_node_id) || absorbed_pins.contains(arc.to_node_id); });
-  }
-  for (auto& [id, node] : moved_pins) {
-    auto& resident = context.nodes.at(id);
-    node.incoming_net_id = resident.incoming_net_id;
-    node.output_net_ids = std::move(resident.output_net_ids);
-    resident = std::move(node);
-  }
-  for (FastStaNodeId id = context.input_node_count; id < context.nodes.size(); ++id) {
-    const auto& node = context.nodes.at(id);
-    context.node_id_by_name.erase(node.name());
-    context.initial_clock_nodes.erase(id);
-  }
-  for (FastStaNetId id = context.input_net_count; id < context.nets.size(); ++id) {
-    context.net_id_by_name.erase(context.nets.at(id).name());
-    context.initial_clock_nets.erase(id);
-  }
-  context.nodes.resize(context.input_node_count);
-  context.nets.resize(context.input_net_count);
-  std::erase_if(context.initial_buffer_inputs, [&](const auto& entry) -> bool { return entry.second >= context.input_node_count; });
-  std::erase_if(context.initial_buffer_outputs, [&](const auto& entry) -> bool { return entry.second >= context.input_node_count; });
+};
+auto installOverlayNodes(FastStaContext& context, const FastStaContext& overlay) -> std::vector<FastStaNodeId>
+{
   std::vector<FastStaNodeId> node_ids;
   node_ids.reserve(overlay.nodes.size());
-  const auto appended_nodes = std::ranges::count_if(overlay.nodes, [&](const auto& node) { return context.findNodeId(node.name()) == kInvalidFastStaNodeId; });
+  const auto appended_nodes
+      = std::ranges::count_if(overlay.nodes, [&](const auto& node) -> bool { return context.findNodeId(node.name()) == kInvalidFastStaNodeId; });
   context.nodes.reserve(context.nodes.size() + appended_nodes);
-  const auto appended_nets = std::ranges::count_if(overlay.nets, [&](const auto& net) { return !context.net_id_by_name.contains(net.name()); });
+  const auto appended_nets = std::ranges::count_if(overlay.nets, [&](const auto& net) -> bool { return !context.net_id_by_name.contains(net.name()); });
   context.nets.reserve(context.nets.size() + appended_nets);
   for (const auto& source : overlay.nodes) {
     const auto existing = context.findNodeId(source.name());
@@ -698,21 +588,29 @@ auto FastStaBuilder::spliceClockContext(FastStaContext& context, FastStaContext 
       context.initial_buffer_outputs[source.instName()] = id;
     }
   }
+  return node_ids;
+}
+void remapOverlayNet(FastStaNet& net, const std::vector<FastStaNodeId>& node_ids)
+{
   const auto remap = [&](FastStaNodeId id) -> FastStaNodeId { return id < node_ids.size() ? node_ids.at(id) : kInvalidFastStaNodeId; };
-  context.clock_overlay_net_ids.clear();
-  for (auto& net : overlay.nets) {
-    net.setDriver(remap(net.driver_node_id));
-    for (auto& id : net.mutableLoads()) {
-      id = remap(id);
-    }
-    if (!net.parasitic().terminals_are_slots) {
-      for (auto& rc : net.editParasitic().rc_nodes) {
-        rc.terminal_node_id = remap(rc.terminal_node_id);
-        for (auto& id : rc.details().terminals.empty() ? std::span<FastStaNodeId>{} : std::span(rc.editDetails().terminals)) {
-          id = remap(id);
-        }
+  net.setDriver(remap(net.driver_node_id));
+  for (auto& id : net.mutableLoads()) {
+    id = remap(id);
+  }
+  if (!net.parasitic().terminals_are_slots) {
+    for (auto& rc : net.editParasitic().rc_nodes) {
+      rc.terminal_node_id = remap(rc.terminal_node_id);
+      for (auto& id : rc.details().terminals.empty() ? std::span<FastStaNodeId>{} : std::span(rc.editDetails().terminals)) {
+        id = remap(id);
       }
     }
+  }
+}
+auto installOverlayNets(FastStaContext& context, FastStaContext& overlay, const std::vector<FastStaNodeId>& node_ids) -> std::optional<std::string>
+{
+  context.clock_overlay_net_ids.clear();
+  for (auto& net : overlay.nets) {
+    remapOverlayNet(net, node_ids);
     const auto [found, inserted] = context.net_id_by_name.try_emplace(net.name(), context.nets.size());
     const auto id = found->second;
     for (const auto load : context.netLoads(net)) {
@@ -731,6 +629,10 @@ auto FastStaBuilder::spliceClockContext(FastStaContext& context, FastStaContext 
     }
     context.clock_overlay_net_ids.push_back(id);
   }
+  return std::nullopt;
+}
+void installOverlayScopes(FastStaContext& context, FastStaContext& overlay, std::vector<FastStaNodeId> node_ids, const SdcClockData& constraints)
+{
   context.clock_overlay_node_ids = std::move(node_ids);
   context.clock_scopes = std::move(overlay.clock_scopes);
   context.active_clock_scope_index.reset();
@@ -768,7 +670,46 @@ auto FastStaBuilder::spliceClockContext(FastStaContext& context, FastStaContext 
     fast_sta::MergeLibertyCell(std::move(model), context);
   }
   context.clock_receiver_liberty_by_master = std::move(overlay.clock_receiver_liberty_by_master);
-  if (!moved_pins.empty() || !edits.inst_edits.empty()) {
+}
+}  // namespace
+auto FastStaBuilder::spliceClockContext(FastStaContext& context, FastStaContext overlay, const SdcClockData& constraints,
+                                        const PreexistingClockEdits* source_edits, const std::unordered_set<FastStaNetId>* signal_net_filter)
+    -> std::optional<std::string>
+{
+  if (context.input_node_count > context.nodes.size() || context.input_net_count > context.nets.size() || context.liberty_revision != overlay.liberty_revision
+      || context.wrapper != overlay.wrapper || context.dbu_per_um != overlay.dbu_per_um
+      || context.owner_clock_scope_available != overlay.owner_clock_scope_available
+      || (context.owner_clock_scope_available && (context.clock_name != overlay.clock_name || context.clock_net_name != overlay.clock_net_name))) {
+    return "clock_topology_input_generation_mismatch";
+  }
+  const PreexistingClockEdits empty;
+  const auto& edits = source_edits == nullptr ? empty : *source_edits;
+  const bool apply_source_edits = needsResidentSourceEdits(context, edits);
+  OverlayEdits changes;
+  const std::unordered_set<FastStaNetId> old_clock_nets(context.clock_overlay_net_ids.begin(), context.clock_overlay_net_ids.end());
+  if (auto error = validateOverlayInputs(context, overlay, edits, old_clock_nets)) {
+    return error;
+  }
+
+  if (apply_source_edits) {
+    if (auto error = changes.collect(context, overlay, edits, old_clock_nets, signal_net_filter)) {
+      return error;
+    }
+    if (auto error = changes.mergeArcs(context, overlay)) {
+      return error;
+    }
+  }
+
+  if (auto error = changes.detach(context)) {
+    return error;
+  }
+  auto node_ids = installOverlayNodes(context, overlay);
+  if (auto error = installOverlayNets(context, overlay, node_ids)) {
+    return error;
+  }
+  installOverlayScopes(context, overlay, std::move(node_ids), constraints);
+  const bool rebuild_arc_index = context.arc_indices_by_from_node != nullptr;
+  if (!changes.moved_pins.empty() || !edits.inst_edits.empty()) {
     for (std::size_t id = 0; id < context.logicGraph().arcs.size(); ++id) {
       const auto& arc = context.logicGraph().arcs[id];
       const auto& master = context.nodes.at(arc.from_node_id).cellMaster();
@@ -776,8 +717,11 @@ auto FastStaBuilder::spliceClockContext(FastStaContext& context, FastStaContext 
         context.editLogicGraph().arcs[id].cell_master = context.intern(master);
       }
     }
+    if (rebuild_arc_index) {
+      rebuildArcIndex(context);
+    }
   }
-  for (const auto id : incident_signal_nets) {
+  for (const auto id : changes.incident_signal_nets) {
     std::string failure;
     if (!refreshResidentSignalNet(context, id, failure)) {
       return failure;

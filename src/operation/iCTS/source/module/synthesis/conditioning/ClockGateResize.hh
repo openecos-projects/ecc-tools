@@ -1,3 +1,19 @@
+// ***************************************************************************************
+// Copyright (c) 2023-2025 Peng Cheng Laboratory
+// Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences
+// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+//
+// iEDA is licensed under Mulan PSL v2.
+// You can use this software according to the terms and conditions of the Mulan PSL v2.
+// You may obtain a copy of Mulan PSL v2 at:
+// http://license.coscl.org.cn/MulanPSL2
+//
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+// EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+// MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+//
+// See the Mulan PSL v2 for more details.
+// ***************************************************************************************
 // SPDX-License-Identifier: MulanPSL-2.0
 #pragma once
 
@@ -52,6 +68,7 @@ struct ClockGateResizeBaseline
     std::vector<Branch> branches;
   };
   std::map<std::string, Connection> originals;
+  std::unordered_set<std::string> original_electrically_illegal;
   std::unique_ptr<Design> design;
   ClockLayout layout;
   ScopedFastStaContext routes;
@@ -114,12 +131,19 @@ class ClockGateResize
     ScopedFastStaContext* verified_timing = nullptr;
   };
 
+  struct PathTrial
+  {
+    FastStaGateBatch batch;
+    FastStaClockPathLimits limits;
+  };
+  static auto isResizeGate(const ClockPropagationArc& arc) -> bool;
   static auto run(Wrapper& wrapper, FastSTA& sta, FastStaContextId source, const SdcClockData& constraints, double skew_bound_ns, const std::string& clock_name,
                   const std::string& clock_net_name, std::unique_ptr<Design>& retained, ClockLayout& layout, ScopedFastStaContext& reusable_routes,
                   ClockGateResizeBaseline* fallback = nullptr, ClockPlacementCache* session_placement = nullptr, const RouteCertification& certify_bypass = {},
                   const std::unordered_set<std::string>& balancing_cells = {}, const ResizeCertification& certify_resize = {},
                   std::vector<ClockGateHoldCheck>* hold_checks = nullptr, const SupplyHeadroom& supply_headroom = {},
-                  ScopedFastStaContext incumbent_timing = {}, const SupplyPrecheck& supply_precheck = {}) -> std::size_t;
+                  ScopedFastStaContext incumbent_timing = {}, const SupplyPrecheck& supply_precheck = {}, const FastStaGateBatch* reference = nullptr,
+                  std::optional<PathTrial>* accepted_paths = nullptr) -> std::size_t;
 
   static auto verifyHold(FastSTA& sta, const HoldVerificationInput& input) -> bool;
 

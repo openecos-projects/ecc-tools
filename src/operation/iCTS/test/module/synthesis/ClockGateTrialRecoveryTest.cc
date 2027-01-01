@@ -110,10 +110,10 @@ class ClockPassTest : public ::testing::Test
   std::vector<std::optional<double>> skew;
   std::vector<bool> reclaim, coupled, hidden, optimized;
   std::map<ClockOptKey, std::vector<ClockGateHoldCheck>> checks;
-  ClockOptTrialState trial{CTSDM, design, layout, false, nullptr, facts, retained, context, delay, area, depth, skew, recovered,
-                           reclaim, coupled, hidden, optimized, checks, batch, {}, {}, {}, {}, {}, {}, {}};
-  ClockOptPassState pass{CTSDM, design, layout, false, nullptr, facts, retained, context, batch, coupled, hidden, optimized, edits,
-                         delay, area, depth, skew, recovered, checks, trial, {}, {}, {}, {}, {}, {}, {}};
+  ClockOptTrialState trial{CTSDM,   design,  layout, false,     nullptr, facts, retained, context, delay, area, depth, skew, recovered,
+                           reclaim, coupled, hidden, optimized, checks,  batch, {},       {},      {},    {},   {},    {},   {}};
+  ClockOptPassState pass{CTSDM, design, layout, false,     nullptr, facts, retained, context, batch, coupled, hidden, optimized, edits, delay,
+                         area,  depth,  skew,   recovered, checks,  trial, {},       {},      {},    {},      {},     {},        {}};
 };
 
 TEST_F(ClockPassTest, ElectricalClosureSkipsLegalIndependentClocksWithTrackPromotion)
@@ -129,7 +129,7 @@ TEST_F(ClockPassTest, ElectricalClosureSkipsLegalIndependentClocksWithTrackPromo
   ASSERT_TRUE(occupancy);
   const ClockRouteSegmentRc rc{.dbu_per_um = 100, .coupling_layer = DescribeClockWireCoupling(*tech, 0)};
   facts->routing = std::make_unique<RouteEstimator>(rc, ClockRouteObstructions{}, ClockRouteObstructions{},
-                                                     std::make_shared<const ClockWireOccupancyMap>(*occupancy), tech);
+                                                    std::make_shared<const ClockWireOccupancyMap>(*occupancy), tech);
   ASSERT_TRUE(facts->routing->hasTrackPromotion());
   for (const auto* name : {"first", "second"}) {
     design->makeClock(name, name);
@@ -233,6 +233,36 @@ TEST_F(ClockPassTest, FinalTimingRejectionRestoresPreResizeCheckpointAfterZeroEd
   EXPECT_EQ(resized, (std::vector<ClockOptKey>{{"earlier", "other_net"}}));
 }
 
+TEST_F(ClockPassTest, UncachedResizeRollbackRebuildsClockGraphAndRestoresResizeCount)
+{
+  auto* clock = design->makeClock("clk", "net");
+  auto* source = design->makePin("src");
+  auto* net = design->makeNet("net");
+  source->set_type(PinType::kOut);
+  source->set_net(net);
+  net->set_driver(source);
+  clock->set_clock_source(source);
+  clock->set_clock_source_net(net);
+  ASSERT_TRUE(design->rebuildClockDAG());
+  std::vector<ClockCheckpoint> history;
+  std::vector<ClockOptPassState::Progress> progress;
+  std::vector<ClockOptKey> resized{{"earlier", "other_net"}};
+  const ClockOptKey key{"clk", "net"};
+  facts.emplace().path_limits[key].pins.emplace_back("src");
+  const auto resize = [&]() -> std::optional<OptimizationSummary> {
+    EXPECT_FALSE(progress.back().pre_resize_paths.has_value());
+    EXPECT_FALSE(history.back().design->get_clock_dag().is_built());
+    DesignClockGraphTestAccess::recordResize(*design, MakeReceipt("gate"));
+    resized.push_back(key);
+    return std::nullopt;
+  };
+  ASSERT_FALSE(pass.runPreCp2WithCheckpoint(history, progress, resized, resize, false));
+  ASSERT_TRUE(VerifyClockCheckpoints(design, layout, history, [&]() -> bool { return history.empty() && pass.restoreProgress(progress, &resized); }));
+  EXPECT_TRUE(design->get_clock_dag().is_valid());
+  EXPECT_TRUE(design->preexisting_clock_edits().gate_resizes.empty());
+  EXPECT_EQ(resized, (std::vector<ClockOptKey>{{"earlier", "other_net"}}));
+}
+
 TEST_F(ClockPassTest, LaterRollbackKeepsCertifiedGateChecksAndRestoresEditCounts)
 {
   std::vector<ClockCheckpoint> history;
@@ -247,9 +277,7 @@ TEST_F(ClockPassTest, LaterRollbackKeepsCertifiedGateChecksAndRestoresEditCounts
   edits = {2U, 1U};
   optimized.front() = true;
   checks.clear();
-  EXPECT_TRUE(VerifyClockCheckpoints(design, layout, history, [&] {
-    return progress.size() != history.size() && pass.restoreProgress(progress);
-  }));
+  EXPECT_TRUE(VerifyClockCheckpoints(design, layout, history, [&]() -> bool { return progress.size() != history.size() && pass.restoreProgress(progress); }));
   EXPECT_EQ(edits.physical, 0U);
   EXPECT_EQ(edits.sizing, 0U);
   EXPECT_FALSE(optimized.front());

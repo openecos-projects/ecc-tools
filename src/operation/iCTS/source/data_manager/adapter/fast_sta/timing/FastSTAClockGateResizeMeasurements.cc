@@ -1,7 +1,87 @@
+// ***************************************************************************************
+// Copyright (c) 2023-2025 Peng Cheng Laboratory
+// Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences
+// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+//
+// iEDA is licensed under Mulan PSL v2.
+// You can use this software according to the terms and conditions of the Mulan PSL v2.
+// You may obtain a copy of Mulan PSL v2 at:
+// http://license.coscl.org.cn/MulanPSL2
+//
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+// EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+// MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+//
+// See the Mulan PSL v2 for more details.
+// ***************************************************************************************
 // SPDX-License-Identifier: MulanPSL-2.0
+#include <cctype>
+
 #include "FastSTAClockGateResizePrivate.hh"
 
 namespace icts {
+
+auto FastSTA::queryCapStatus(FastStaContextId context_id, std::string_view net_name) const -> std::optional<FastStaCapStatus>
+{
+  std::scoped_lock lock(_context_query_mutex);
+  const auto* context = queryContext(context_id);
+  if (context == nullptr) {
+    return std::nullopt;
+  }
+  const auto net_id = context->findNetId(std::string(net_name));
+  return net_id < context->nets.size() ? fast_sta::QueryCapStatus(*context, net_id) : std::nullopt;
+}
+
+auto FastSTA::querySlewStatus(FastStaContextId context_id, std::string_view pin_name) const -> std::optional<FastStaSlewStatus>
+{
+  std::scoped_lock lock(_context_query_mutex);
+  const auto* context = queryContext(context_id);
+  if (context == nullptr) {
+    return std::nullopt;
+  }
+  const auto node_id = context->findNodeId(std::string(pin_name));
+  return node_id < context->nodes.size() ? fast_sta::QuerySlewStatus(*context, node_id) : std::nullopt;
+}
+
+namespace {
+constexpr std::uint64_t kRelationSeed = 1469598103934665603ULL;
+constexpr std::uint64_t kRelationMultiplier = 1099511628211ULL;
+
+// Explicit timing graphs append their pins after the clock overlay. The
+// same pin can therefore have different indices in cold and splice builds.
+// Live graphs already have stable resident indices across transactions.
+auto pinOrder(const FastStaContext& context, const FastStaGateResizeTarget& target) -> std::vector<FastStaNodeId>
+{
+  if (context.live_pins)
+    return {};
+  // Rank only timing endpoints. An inserted or bypassed repeater must
+  // not renumber unrelated capture witnesses.
+  std::map<std::string, FastStaNodeId> pins;
+  const auto include = [&](FastStaNodeId id) -> void {
+    if (id < context.nodes.size())
+      pins.emplace(context.nodes[id].name(), id);
+  };
+  include(context.findNodeId(target.clock_pin));
+  for (const auto& control : target.control_pins)
+    include(context.findNodeId(control));
+  for (const auto& launch : context.logicGraph().launches) {
+    include(launch.output_node_id);
+    include(launch.clock_node_id);
+  }
+  for (const auto& check : context.logicGraph().checks) {
+    include(check.data_node_id);
+    include(check.clock_node_id);
+  }
+  for (const auto& delay : context.constraints.io_delays)
+    include(context.findNodeId(delay.port.name));
+  std::vector<FastStaNodeId> order(context.nodes.size(), kInvalidFastStaNodeId);
+  std::size_t slot = 0;
+  for (const auto& [name, id] : pins)
+    order[id] = slot++;
+  return order;
+}
+
+}  // namespace
 
 const auto measureClockGateResizeImpl = [](const FastStaContext* context, const FastStaGateResizeTarget& target,
                                            std::optional<double> bypass_skew_bound_ns) -> std::optional<FastStaGateResizeMeasurements> {
@@ -79,6 +159,17 @@ const auto measureClockGateResizeImpl = [](const FastStaContext* context, const 
     for (const auto net : node.output_net_ids) {
       changed_nets.at(net) = true;
     }
+  }
+  // A gate resize changes the enable/test input loading as well as the clock
+  // output driver. Include every control-pin net in the same electrical
+  // certification so an upsized ICG cannot hide an enable-pin slew or cap
+  // regression behind an otherwise legal clock output.
+  for (const auto& pin : target.control_pins) {
+    const auto control = context->findNodeId(pin);
+    if (control >= context->nodes.size() || context->nodes.at(control).incoming_net_id >= changed_nets.size()) {
+      return unavailable("missing_control_net");
+    }
+    changed_nets.at(context->nodes.at(control).incoming_net_id) = true;
   }
   if (std::ranges::find(instance_covered, false) != instance_covered.end()) {
     return unavailable("missing_changed_instance");
@@ -204,7 +295,66 @@ const auto measureClockGateResizeImpl = [](const FastStaContext* context, const 
     return unavailable("path_coverage");
   }
   const auto coverage_done = Clock::now();
-  const auto record_relation = [&](const auto& fact, const std::string& identity, auto hint) {
+  const auto order = pinOrder(*context, target);
+  const auto pin = [&](FastStaNodeId id) -> FastStaNodeId { return id < order.size() ? order[id] : id; };
+  result.relations.reserve(context->stored_checks.size() + context->timing_relations.size() + composed.size());
+  const auto identity_hash = [](std::string_view identity) -> std::uint64_t {
+    std::uint64_t hash = kRelationSeed;
+    for (const auto byte : identity) {
+      hash ^= static_cast<unsigned char>(byte);
+      hash *= kRelationMultiplier;
+    }
+    return hash;
+  };
+  const auto relation_key = [&](const FastStaTimingRelationFact& fact) -> FastStaGateResizeMeasurements::RelationKey {
+    return {.launch_node_id = pin(fact.launch_node_id),
+            .capture_node_id = pin(fact.capture_node_id),
+            .launch_clock_node_id = pin(fact.launch_clock_node_id),
+            .capture_clock_node_id = pin(fact.capture_clock_node_id),
+            .check = fact.check,
+            .data_transition = fact.data_transition,
+            .launch_clock_transition = fact.launch_clock_transition,
+            .capture_clock_transition = fact.capture_clock_transition,
+            .reference_transition = fact.reference_transition,
+            .clock_gating = fact.clock_gating,
+            .asynchronous = fact.asynchronous,
+            .output_delay = fact.output_delay,
+            .identity_hash = identity_hash(fact.relation_id)};
+  };
+  const auto stored_relation_key = [&](const FastStaStoredCheck& fact) -> FastStaGateResizeMeasurements::RelationKey {
+    std::uint64_t hash = kRelationSeed;
+    const auto mix = [&](std::uint64_t value) -> void {
+      hash ^= value;
+      hash *= kRelationMultiplier;
+    };
+    mix(fact.launch_node_id);
+    mix(fact.capture_node_id);
+    mix(fact.launch_clock_node_id);
+    mix(fact.capture_clock_node_id);
+    mix(fact.clocks);
+    mix(static_cast<std::uint8_t>(fact.check));
+    mix(static_cast<std::uint8_t>(fact.data_transition));
+    mix(static_cast<std::uint8_t>(fact.launch_clock_transition));
+    mix(static_cast<std::uint8_t>(fact.capture_clock_transition));
+    mix(static_cast<std::uint8_t>(fact.reference_transition));
+    mix(fact.clock_gating);
+    mix(fact.asynchronous);
+    mix(fact.output_delay);
+    return {.launch_node_id = pin(fact.launch_node_id),
+            .capture_node_id = pin(fact.capture_node_id),
+            .launch_clock_node_id = pin(fact.launch_clock_node_id),
+            .capture_clock_node_id = pin(fact.capture_clock_node_id),
+            .check = fact.check,
+            .data_transition = fact.data_transition,
+            .launch_clock_transition = fact.launch_clock_transition,
+            .capture_clock_transition = fact.capture_clock_transition,
+            .reference_transition = fact.reference_transition,
+            .clock_gating = fact.clock_gating,
+            .asynchronous = fact.asynchronous,
+            .output_delay = fact.output_delay,
+            .identity_hash = hash};
+  };
+  const auto record_relation = [&](const auto& fact, const FastStaGateResizeMeasurements::RelationKey& key, std::string_view identity) -> bool {
     if (!std::isfinite(fact.slack_ns) || !std::isfinite(fact.adverse_clock_skew_ns)) {
       return false;
     }
@@ -215,9 +365,9 @@ const auto measureClockGateResizeImpl = [](const FastStaContext* context, const 
       return false;
     }
     const auto entry = result.relations.try_emplace(
-        hint, identity, FastStaGateResizeMeasurements::Relation{fact.slack_ns, fact.adverse_clock_skew_ns, fact.check == FastStaTimingCheckKind::kHold});
-    entry->second.slack_ns = std::min(entry->second.slack_ns, fact.slack_ns);
-    entry->second.directed_skew_ns = std::max(entry->second.directed_skew_ns, fact.adverse_clock_skew_ns);
+        key, FastStaGateResizeMeasurements::Relation{fact.slack_ns, fact.adverse_clock_skew_ns, fact.check == FastStaTimingCheckKind::kHold});
+    entry.first->second.slack_ns = std::min(entry.first->second.slack_ns, fact.slack_ns);
+    entry.first->second.directed_skew_ns = std::max(entry.first->second.directed_skew_ns, fact.adverse_clock_skew_ns);
     if (fact.clock_gating && fact.capture_clock_node_id == clock && fact.check == FastStaTimingCheckKind::kHold) {
       const auto [hold_entry, hold_inserted] = result.hold_slack_ns.emplace(identity, fact.slack_ns);
       if (!hold_inserted) {
@@ -227,11 +377,17 @@ const auto measureClockGateResizeImpl = [](const FastStaContext* context, const 
     return true;
   };
   // Both resident publications are ordered by relation identity.
-  const auto record_fact = [&](const auto& fact) { return record_relation(fact, fact.relation_id, result.relations.end()); };
+  const auto record_fact = [&](const auto& fact) -> bool { return record_relation(fact, relation_key(fact), fact.relation_id); };
+  const auto record_stored = [&](const auto& fact) -> bool {
+    if (!order.empty())
+      return record_fact(fact.materialize(*context));
+    const auto key = stored_relation_key(fact);
+    const auto identity
+        = fact.clock_gating && fact.capture_clock_node_id == clock && fact.check == FastStaTimingCheckKind::kHold ? fact.identity(*context) : std::string{};
+    return record_relation(fact, key, identity);
+  };
   const bool valid_relations = context->stored_checks.empty() ? std::ranges::all_of(context->timing_relations, record_fact)
-                                                              : std::ranges::all_of(context->stored_checks, [&](const auto& fact) {
-                                                                  return record_relation(fact, fact.identity(*context), result.relations.end());
-                                                                });
+                                                              : std::ranges::all_of(context->stored_checks, record_stored);
   if (!valid_relations || !std::ranges::all_of(composed, record_fact)) {
     return unavailable("invalid_path_or_negative_gating_slack");
   }
@@ -291,63 +447,181 @@ namespace icts {
 
 namespace detail {
 
+namespace {
+auto isStaticConstantControlPin(const FastStaContext& context, FastStaNodeId control) -> bool
+{
+  if (control >= context.nodes.size() || context.nodes.at(control).case_value.has_value()) {
+    return true;
+  }
+  const auto incoming = context.nodes.at(control).incoming_net_id;
+  if (incoming >= context.nets.size()) {
+    return false;
+  }
+  const auto driver = context.nets.at(incoming).driver_node_id;
+  if (driver >= context.nodes.size()) {
+    return false;
+  }
+  std::string function;
+  for (const auto ch : context.nodes.at(driver).logicFunction()) {
+    if (std::isspace(static_cast<unsigned char>(ch)) == 0) {
+      function.push_back(ch);
+    }
+  }
+  if (function != "0" && function != "1" && function != "1'b0" && function != "1'b1" && function != "1'h0" && function != "1'h1") {
+    return false;
+  }
+  return std::ranges::none_of(context.logicGraph().arcs, [&](const auto& arc) -> bool { return arc.to_node_id == driver; });
+}
+
+auto findNodeByName(const FastStaContext& context, std::string_view name) -> FastStaNodeId
+{
+  auto id = context.findNodeId(std::string(name));
+  if (id < context.nodes.size()) {
+    return id;
+  }
+  const auto found = std::ranges::find_if(context.nodes, [&](const auto& node) -> bool { return node.name() == name; });
+  return found == context.nodes.end() ? kInvalidFastStaNodeId : static_cast<FastStaNodeId>(found - context.nodes.begin());
+}
+
+}  // namespace
 auto collectLocalGatingMargins(const FastStaContext& context, const FastStaGateResizeTarget& target, std::span<const FastStaTimingRelationFact> facts,
                                FastStaNodeId clock, FastStaNodeId output, std::span<const FastStaNodeId> controls, FastStaClockGateLocalMargins& result) -> void
 {
-  const auto& output_node = context.nodes.at(output);
-  const bool output_is_changed = std::ranges::find(target.changed_instances, output_node.instName()) != target.changed_instances.end();
-  const bool output_identity_matches = !target.output_pin.empty() && target.output_pin == output_node.name() && output_is_changed;
-  const auto clock_name = context.nodes.at(clock).name();
+  (void) output;
+  result.setup_available = false;
+  result.hold_available = false;
+  result.setup_slack_ns = 0.0;
+  result.hold_slack_ns = 0.0;
+  if (target.control_pins.empty()) {
+    return;
+  }
+  std::vector<FastStaNodeId> target_controls;
+  target_controls.reserve(target.control_pins.size());
+  for (const auto& pin : target.control_pins) {
+    const auto id = findNodeByName(context, pin);
+    if (id >= context.nodes.size() || std::ranges::find(controls, id) == controls.end()) {
+      return;
+    }
+    target_controls.push_back(id);
+  }
+  std::vector<FastStaNodeId> active_controls;
+  active_controls.reserve(target_controls.size());
+  for (const auto id : target_controls) {
+    if (!isStaticConstantControlPin(context, id)) {
+      active_controls.push_back(id);
+    }
+  }
+  if (active_controls.empty()) {
+    return;
+  }
+  std::vector<bool> has_setup(active_controls.size(), false);
+  std::vector<bool> has_hold(active_controls.size(), false);
   for (const auto& fact : facts) {
     if (!fact.clock_gating || fact.asynchronous || (fact.check != FastStaTimingCheckKind::kSetup && fact.check != FastStaTimingCheckKind::kHold)
-        || !output_is_changed || fact.capture_clock_node_id != clock || fact.capture_node_id >= context.nodes.size() || !output_identity_matches
-        || std::ranges::find(controls, fact.capture_node_id) == controls.end() || !std::isfinite(fact.slack_ns)) {
+        || fact.capture_clock_node_id != clock || fact.capture_node_id >= context.nodes.size() || !std::isfinite(fact.slack_ns)) {
       continue;
     }
-    const auto& capture_node = context.nodes.at(fact.capture_node_id);
-    const auto capture_pin_name = fact.capture_pin_name.empty() ? capture_node.name() : fact.capture_pin_name;
-    const bool control_identity_matches = std::ranges::find(target.control_pins, capture_pin_name) != target.control_pins.end();
-    const bool clock_identity_matches = clock_name == target.clock_pin;
-    const bool control_instance_matches = std::ranges::find(target.changed_instances, capture_node.instName()) != target.changed_instances.end();
-    const bool belongs_to_gate = output_identity_matches && control_identity_matches && clock_identity_matches && control_instance_matches;
-    if (!belongs_to_gate) {
+    const auto active = std::ranges::find(active_controls, fact.capture_node_id);
+    if (active == active_controls.end()) {
       continue;
     }
+    const auto index = static_cast<std::size_t>(active - active_controls.begin());
     if (fact.check == FastStaTimingCheckKind::kSetup) {
-      result.setup_slack_ns = result.setup_available ? std::min(result.setup_slack_ns, fact.slack_ns) : fact.slack_ns;
-      result.setup_available = true;
+      result.setup_slack_ns = has_setup[index] ? std::min(result.setup_slack_ns, fact.slack_ns) : fact.slack_ns;
+      has_setup[index] = true;
     } else if (fact.check == FastStaTimingCheckKind::kHold) {
-      result.hold_slack_ns = result.hold_available ? std::min(result.hold_slack_ns, fact.slack_ns) : fact.slack_ns;
-      result.hold_available = true;
+      result.hold_slack_ns = has_hold[index] ? std::min(result.hold_slack_ns, fact.slack_ns) : fact.slack_ns;
+      has_hold[index] = true;
     }
+  }
+  result.setup_available = std::ranges::all_of(has_setup, [](bool value) -> bool { return value; });
+  result.hold_available = std::ranges::all_of(has_hold, [](bool value) -> bool { return value; });
+  if (!result.setup_available) {
+    result.setup_slack_ns = 0.0;
+  }
+  if (!result.hold_available) {
+    result.hold_slack_ns = 0.0;
   }
 }
 
+namespace {
+void measureLocalCap(const FastSTA& sta, FastStaContextId context_id, const FastStaContext* context, FastStaNodeId output,
+                     const FastStaGateResizeTarget& target, FastStaClockGateLocalMargins& result)
+{
+  bool cap_ok = true;
+  bool any_cap = false;
+  double min_cap_margin = 0.0;
+  const auto measure_net = [&](FastStaNetId net_id) -> void {
+    if (const auto status = sta.queryCapStatus(context_id, net_id);
+        status && status->constraint_available && std::isfinite(status->load_cap_pf) && std::isfinite(status->max_cap_pf)) {
+      const double margin = status->max_cap_pf - status->load_cap_pf;
+      min_cap_margin = any_cap ? std::min(min_cap_margin, margin) : margin;
+      any_cap = true;
+    } else {
+      cap_ok = false;
+    }
+  };
+  const auto& output_node = context->nodes.at(output);
+  if (output_node.output_net_ids.size() == 1U) {
+    measure_net(output_node.output_net_ids.front());
+  } else {
+    cap_ok = false;
+  }
+  for (const auto& pin : target.control_pins) {
+    const auto control = detail::findNodeByName(*context, pin);
+    if (control < context->nodes.size() && !detail::isStaticConstantControlPin(*context, control)) {
+      const auto incoming = context->nodes.at(control).incoming_net_id;
+      if (incoming < context->nets.size()) {
+        measure_net(incoming);
+      } else {
+        cap_ok = false;
+      }
+    } else if (control >= context->nodes.size()) {
+      cap_ok = false;
+    }
+  }
+  result.cap_available = cap_ok && any_cap;
+  result.cap_margin_pf = result.cap_available ? min_cap_margin : 0.0;
+}
+}  // namespace
 }  // namespace detail
 
-auto FastSTA::applyLocalElectricalMargins(FastStaContextId context_id, std::string_view output_pin, FastStaClockGateLocalMargins& result) const -> void
+auto FastSTA::applyLocalElectricalMargins(FastStaContextId context_id, const FastStaGateResizeTarget& target, FastStaClockGateLocalMargins& result) const
+    -> void
 {
   const auto* context = queryContext(context_id);
   if (context == nullptr) {
     return;
   }
-  const auto output = context->findNodeId(std::string(output_pin));
+  const auto output = detail::findNodeByName(*context, target.output_pin);
   if (output >= context->nodes.size()) {
     return;
   }
-  if (const auto status = querySlewStatus(context_id, output);
-      status && status->constraint_available && std::isfinite(status->slew_ns) && std::isfinite(status->max_slew_ns)) {
-    result.slew_margin_ns = status->max_slew_ns - status->slew_ns;
-    result.slew_available = true;
-  }
-  const auto& node = context->nodes.at(output);
-  if (node.output_net_ids.size() == 1U) {
-    if (const auto status = queryCapStatus(context_id, node.output_net_ids.front());
-        status && status->constraint_available && std::isfinite(status->load_cap_pf) && std::isfinite(status->max_cap_pf)) {
-      result.cap_margin_pf = status->max_cap_pf - status->load_cap_pf;
-      result.cap_available = true;
+  bool slew_ok = true;
+  bool any_slew = false;
+  double min_slew_margin = 0.0;
+  const auto measure_pin = [&](FastStaNodeId id) -> void {
+    if (const auto status = querySlewStatus(context_id, id);
+        status && status->constraint_available && std::isfinite(status->slew_ns) && std::isfinite(status->max_slew_ns)) {
+      const double margin = status->max_slew_ns - status->slew_ns;
+      min_slew_margin = any_slew ? std::min(min_slew_margin, margin) : margin;
+      any_slew = true;
+    } else {
+      slew_ok = false;
+    }
+  };
+  measure_pin(output);
+  for (const auto& pin : target.control_pins) {
+    const auto control = detail::findNodeByName(*context, pin);
+    if (control < context->nodes.size() && !detail::isStaticConstantControlPin(*context, control)) {
+      measure_pin(control);
+    } else if (control >= context->nodes.size()) {
+      slew_ok = false;
     }
   }
+  result.slew_available = slew_ok && any_slew;
+  result.slew_margin_ns = result.slew_available ? min_slew_margin : 0.0;
+  detail::measureLocalCap(*this, context_id, context, output, target, result);
 }
 
 auto FastSTA::measureClockGateLocalMargins(FastStaContextId context_id, const FastStaGateResizeTarget& target) const -> FastStaClockGateLocalMargins
@@ -357,8 +631,8 @@ auto FastSTA::measureClockGateLocalMargins(FastStaContextId context_id, const Fa
   if (context == nullptr) {
     return result;
   }
-  const auto clock = context->findNodeId(target.clock_pin);
-  const auto output = context->findNodeId(target.output_pin);
+  const auto clock = detail::findNodeByName(*context, target.clock_pin);
+  const auto output = detail::findNodeByName(*context, target.output_pin);
   if (clock >= context->nodes.size() || output >= context->nodes.size()) {
     return result;
   }
@@ -368,7 +642,7 @@ auto FastSTA::measureClockGateLocalMargins(FastStaContextId context_id, const Fa
   }
   std::vector<FastStaNodeId> controls;
   for (const auto& pin : target.control_pins) {
-    const auto id = context->findNodeId(pin);
+    const auto id = detail::findNodeByName(*context, pin);
     if (id < context->nodes.size()) {
       controls.push_back(id);
     }
@@ -392,7 +666,7 @@ auto FastSTA::measureClockGateLocalMargins(FastStaContextId context_id, const Fa
       }
     }
   }
-  applyLocalElectricalMargins(context_id, target.output_pin, result);
+  applyLocalElectricalMargins(context_id, target, result);
   return result;
 }
 

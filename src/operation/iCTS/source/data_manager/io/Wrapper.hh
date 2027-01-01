@@ -499,6 +499,8 @@ class Wrapper
   void preloadClockResizeMasters(std::span<const PreexistingInstEdit> edits) const;
   auto queryIntegratedClockGateControls(const std::string& master, const std::string& clock_port, const std::string& output_port) const
       -> std::optional<std::vector<std::string>>;
+  auto queryIntegratedClockGateControlsForTiming(const std::string& master, const std::string& clock_port, const std::string& output_port) const
+      -> std::optional<std::vector<std::string>>;
   auto queryClockResizePulseMargin(const std::string& master, const std::string& port, bool high, double slew_ns, double other_slew_ns, double width_ns,
                                    double period_ns) const -> std::optional<double>;
   auto queryLibertyFanoutLoad(const std::string& master, const std::string& port) const -> std::optional<double>;

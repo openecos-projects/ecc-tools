@@ -21,6 +21,8 @@
 #include <algorithm>
 #include <cctype>
 #include <exception>
+#include <memory>
+#include <numeric>
 #include <optional>
 #include <ranges>
 #include <string>
@@ -223,4 +225,71 @@ auto validateClockModels(const FastStaContext& context) -> std::optional<std::st
   return std::nullopt;
 }
 
+auto caseObjectNodes(const FastStaContext& context, const SdcObjectRef& object) -> std::vector<FastStaNodeId>
+{
+  // Pin and port case objects have stable graph indexes.  Resolve them
+  // directly instead of rescanning every logic node for each assignment.
+  // Net objects are similarly covered by their driver and loads.  Keep the
+  // full scan only for an unknown object form so exact matching semantics
+  // remain unchanged for standalone synthetic contexts.
+  std::vector<FastStaNodeId> candidates;
+  if (object.kind == SdcObjectKind::kPin || object.kind == SdcObjectKind::kPort) {
+    const auto id = context.findNodeId(object.name);
+    if (id < context.nodes.size()) {
+      candidates.push_back(id);
+    }
+  } else if (object.kind == SdcObjectKind::kNet) {
+    const auto net_id = context.findNetId(object.name);
+    if (net_id < context.nets.size()) {
+      const auto& net = context.nets.at(net_id);
+      if (net.driver_node_id < context.nodes.size()) {
+        candidates.push_back(net.driver_node_id);
+      }
+      for (const auto id : context.netLoads(net)) {
+        if (id < context.nodes.size()) {
+          candidates.push_back(id);
+        }
+      }
+    }
+  } else {
+    candidates.resize(context.nodes.size());
+    std::iota(candidates.begin(), candidates.end(), FastStaNodeId{0U});
+  }
+  return candidates;
+}
+
+auto caseFunctionPins(FastStaContext& context, const std::string& instance) -> std::span<const FastStaNodeId>
+{
+  if (!context.function_pin_index) {
+    auto index = std::make_shared<FastStaFunctionPinIndex>();
+    std::vector<std::pair<std::string_view, FastStaNodeId>> entries;
+    const auto input_count = context.input_node_count == 0U ? context.nodes.size() : std::min(context.input_node_count, context.nodes.size());
+    entries.reserve(input_count);
+    for (FastStaNodeId id = 0U; id < input_count; ++id) {
+      const auto& node = context.nodes[id];
+      if (!node.logicFunction().empty() || !node.threeStateFunction().empty()) {
+        entries.emplace_back(node.instName(), id);
+      }
+    }
+    std::ranges::sort(entries,
+                      [](const auto& lhs, const auto& rhs) -> bool { return lhs.first == rhs.first ? lhs.second < rhs.second : lhs.first < rhs.first; });
+    index->pins.reserve(entries.size());
+    for (std::size_t first = 0U; first < entries.size();) {
+      const auto instance_name = entries[first].first;
+      const auto begin = index->pins.size();
+      while (first < entries.size() && entries[first].first == instance_name) {
+        index->pins.push_back(entries[first].second);
+        ++first;
+      }
+      index->ranges.emplace(instance_name, std::pair{begin, index->pins.size() - begin});
+    }
+    context.function_pin_index = std::move(index);
+  }
+  const auto found = context.function_pin_index->ranges.find(instance);
+  if (found == context.function_pin_index->ranges.end()) {
+    return std::span<const FastStaNodeId>{};
+  }
+  const auto [begin, count] = found->second;
+  return std::span<const FastStaNodeId>(context.function_pin_index->pins).subspan(begin, count);
+}
 }  // namespace icts

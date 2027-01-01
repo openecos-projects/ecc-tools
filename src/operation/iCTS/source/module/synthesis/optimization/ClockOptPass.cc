@@ -2,6 +2,17 @@
 // Copyright (c) 2023-2025 Peng Cheng Laboratory
 // Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences
 // Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+//
+// iEDA is licensed under Mulan PSL v2.
+// You can use this software according to the terms and conditions of the Mulan PSL v2.
+// You may obtain a copy of Mulan PSL v2 at:
+// http://license.coscl.org.cn/MulanPSL2
+//
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+// EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+// MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+//
+// See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 /** @file ClockOptPass.cc @brief Clock pass orchestration methods. */
 #include <algorithm>
@@ -56,7 +67,11 @@ auto seedBatchProposals(ClockOptPassState& state, Checkpoint checkpoint, bool cl
     if (!eligibleForPass(current, closure)) {
       continue;
     }
-    const bool filter = !closure && current.sharedBoundary();
+    // SkewBalance proposals can be rejected by one timing cone even when the
+    // remaining edits reduce clock skew. Capture the edit journal for every
+    // balancing proposal so the normal culprit filter can replay a legal
+    // subset instead of discarding the whole transaction.
+    const bool filter = !closure && (current.sharedBoundary() || checkpoint == Checkpoint::kSkewBalance);
     std::vector<ClockTreeEdit> journal;
     LateSubtreeSearch search;
     state.trial.tryClock(checkpoint, i, 1U, {}, nullptr, ClockOptPassState::TrialScope::kFull, nullptr, false, &search, filter ? &journal : nullptr,
@@ -295,7 +310,7 @@ auto runElectricalRounds(ClockOptPassState& state, Checkpoint checkpoint, std::s
     std::vector<NodeId> exposed;
     LateSubtreeSearch search;
     std::vector<ClockTreeEdit> replay;
-    const bool filter = !closure && !before.independent_routes && before.has_fixed_subtree_boundary && checkpoint != Checkpoint::kSkewBalance;
+    const bool filter = !closure && !before.independent_routes && before.has_fixed_subtree_boundary;
     std::vector<ClockPathBudget> witnesses;
     std::unordered_set<std::string> round_stalled;
     std::unordered_set<std::string> round_dirty;

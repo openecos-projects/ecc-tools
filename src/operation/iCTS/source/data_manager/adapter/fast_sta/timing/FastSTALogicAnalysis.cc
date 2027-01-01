@@ -67,6 +67,21 @@
 
 namespace icts {
 namespace fast_sta {
+auto LogicNetLoad(const FastStaContext& context, const FastStaNet& net) -> double
+{
+  auto pin_cap_pf = 0.0;
+  for (const auto node_id : context.netLoads(net)) {
+    if (node_id < context.nodes.size()) {
+      pin_cap_pf += std::max(0.0, context.nodes.at(node_id).inputCapPf());
+    }
+  }
+  return std::max({0.0, net.load_cap_pf, net.wire_cap_pf + pin_cap_pf});
+}
+auto ProposedDelta(const std::unordered_map<FastStaNodeId, double>& deltas, FastStaNodeId node_id) -> double
+{
+  const auto iter = deltas.find(node_id);
+  return iter == deltas.end() ? 0.0 : iter->second;
+}
 
 namespace {
 
@@ -666,7 +681,7 @@ auto trimLogicScratch(const FastStaContext& context, const char* phase) -> void
               ", rss_after_trim_mib=", memory.rss_after_mb);
 }
 
-LogicResponseCache::LogicResponseCache(const FastStaContext& context)
+LogicDriverCache::LogicDriverCache(const FastStaContext& context)
 {
   if (context.live_pins != nullptr) {
     local_drivers.resize(std::clamp(context.worker_count, std::size_t{1}, std::size_t{16}));
@@ -711,11 +726,14 @@ auto AnalyzeLogic(const FastStaContext& context, const std::unordered_map<FastSt
   slew_analysis = {};
   trimLogicScratch(context, "electrical_to_arrival");
   LogicAnalysis result;
-  const bool compact = path_limits.empty() && compact_checks && (compact_replacement || (context.logic_timing.early.empty() && !context.compact_logic_timing));
+  // A path capture also serves as the resize baseline. Keep the compact
+  // publication in that pass so stored checks and logic timing remain usable
+  // after the capture transaction is handed to the gate-resize search.
+  const bool compact = compact_checks && (compact_replacement || (context.logic_timing.early.empty() && !context.compact_logic_timing));
   const auto complete_nets = cache == nullptr || (compact && !timing_only) || !response_cache.has_value()
                                  ? std::span<const unsigned char>{}
                                  : std::span<const unsigned char>(response_cache->complete_nets);
-  result.initialize(context, !context.constraints.clocks.empty(), nullptr, false, timing_only, complete_nets, &traversal, compact);
+  result.initialize(context, !context.constraints.clocks.empty(), nullptr, false, timing_only, complete_nets, &traversal, compact, true, !path_limits.empty());
   if (!path_limits.empty()) {
     if (context.nodes.size() > CompactLaunchMerge::kMerge) {
       result.diagnostic = "launch_window_node_index_overflow";
@@ -741,7 +759,7 @@ auto AnalyzeLogic(const FastStaContext& context, const std::unordered_map<FastSt
     return result;
   }
   result.relation_extraction_runtime_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - relation_start).count();
-  if (compact_checks) {
+  if (compact_checks || compact_replacement) {
     trimLogicScratch(context, "checks_to_publication");
   }
   return result;

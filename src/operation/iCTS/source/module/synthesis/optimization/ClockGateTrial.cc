@@ -370,14 +370,21 @@ auto restoreFrozenSources(Design& design, ClockLayout& layout, const Design& inp
                           std::unordered_map<std::string, SharedBufferUpgrade>& upgrades, std::string& last_upgrade_net,
                           std::unordered_set<std::string>& last_shared, unsigned& round) -> bool
 {
-  if (!ClockGateResize::restoreSources(design, layout, input, wrapper, targets, baseline)) {
+  const auto restore_with_progress = [&]() -> bool {
+    const auto before_remaining = edits.gate_resizes.size();
+    if (!ClockGateResize::restoreSources(design, layout, input, wrapper, targets, baseline)) {
+      return false;
+    }
+    return edits.gate_resizes.size() < before_remaining;
+  };
+  if (!restore_with_progress()) {
     for (auto& entry : upgrades) {
       rollbackSharedClockBuffer(entry.second, wrapper, design, layout, cache);
     }
     upgrades.clear();
     last_upgrade_net.clear();
     last_shared.clear();
-    if (!ClockGateResize::restoreSources(design, layout, input, wrapper, targets, baseline)) {
+    if (!restore_with_progress()) {
       return false;
     }
   }
@@ -501,6 +508,8 @@ auto VerifyClockCheckpoints(std::unique_ptr<Design>& design, ClockLayout& layout
     auto& last = history.back();
     CTSLOG.info(Loc::current(), "Clock final rollback: checkpoint=", kCheckpoints.at(last.pass));
     design = std::move(last.design);
+    if (last.rebuild_clock_dag)
+      (void) design->rebuildClockDAG();
     layout = std::move(last.layout);
     history.pop_back();
   }

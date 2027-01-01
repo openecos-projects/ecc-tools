@@ -180,6 +180,7 @@ class Design
   auto dont_touch_nets() const -> const std::set<std::string>& { return _dont_touch_nets; }
   auto constrained_nets() const -> const std::set<std::string>& { return _constrained_nets; }
   auto preexisting_clock_edits() const -> const PreexistingClockEdits& { return _preexisting_clock_edits; }
+  auto mutable_preexisting_clock_edits() -> PreexistingClockEdits& { return _preexisting_clock_edits; }
   auto absorbPreexistingClockBuffer(Clock& clock, Inst& inst, Net& retired_net, const InstEditContext& context) -> bool;
   auto absorbPreexistingInverterPair(Clock& clock, Inst& first, Inst& second, const InstEditContext& context) -> bool;
   auto editPreexistingClockMux(Clock& clock, Inst& inst, PreexistingInstEdit edit, const std::map<std::string, Point<int>>& pin_locations,

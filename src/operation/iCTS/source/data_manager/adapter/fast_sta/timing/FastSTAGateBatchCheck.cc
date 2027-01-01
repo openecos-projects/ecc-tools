@@ -9,45 +9,33 @@
 #include <omp.h>
 
 #include <algorithm>
-#include <atomic>
-#include <boost/unordered/unordered_flat_map.hpp>
-#include <chrono>
 #include <cmath>
-#include <compare>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
-#include <functional>
 #include <iomanip>
 #include <iterator>
 #include <limits>
 #include <map>
-#include <memory>
-#include <numeric>
 #include <optional>
-#include <queue>
-#include <set>
+#include <span>
 #include <string>
+#include <string_view>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
-#include "FastSTAClockNetParasitic.hh"
 #include "FastSTAClockState.hh"
 #include "FastSTAClockTiming.hh"
 #include "FastSTAConstraints.hh"
-#include "FastSTADirtyRegion.hh"
 #include "FastSTAEvents.hh"
 #include "FastSTALiberty.hh"
 #include "FastSTALogicAnalysis.hh"
-#include "FastSTATiming.hh"
-#include "FastSTATimingLookup.hh"
 #include "Logger.hh"
 #include "TimingConstraints.hh"
 #include "io/Wrapper.hh"
-#include "timing/FastSTAElectrical.hh"
-#include "utility/Utility.hh"
 
 namespace icts::fast_sta {
 constexpr int kLogPrecision = 17;
@@ -80,11 +68,6 @@ const auto extractLogicRelationsImpl = [](const FastStaContext& context, const s
     bool gating;
     bool asynchronous;
     FastStaPointIndex window;
-  };
-  struct IdentifiedCheck
-  {
-    std::string relation_id;
-    FastStaStoredCheck check;
   };
   struct Sample
   {
@@ -128,7 +111,7 @@ const auto extractLogicRelationsImpl = [](const FastStaContext& context, const s
     std::vector<FastStaTimingRelationFact> relations;
     std::vector<PathRelation> paths;
     std::vector<std::optional<FastStaTimingRelationFact>> worst_setup;
-    std::vector<IdentifiedCheck> checks;
+    std::vector<FastStaStoredCheck> checks;
     std::string diagnostic;
     std::exception_ptr exception;
     std::size_t fallback_count = 0U;
@@ -204,8 +187,8 @@ const auto extractLogicRelationsImpl = [](const FastStaContext& context, const s
         if (!check.output_delay) {
           const auto& data_node = context.nodes.at(check.data_node_id);
           const auto& master = data_node.cellMaster().empty() ? context.symbol(check.cell_master) : data_node.cellMaster();
-          *requirement = FastStaConstraints::applyDerate(*requirement, context, !setup, false, transition, SdcDerateDelayKind::kCheck, data_node.instName(),
-                                                         master);
+          *requirement
+              = FastStaConstraints::applyDerate(*requirement, context, !setup, false, transition, SdcDerateDelayKind::kCheck, data_node.instName(), master);
         }
         struct ReconvergentWinner
         {
@@ -304,8 +287,46 @@ const auto extractLogicRelationsImpl = [](const FastStaContext& context, const s
                                     .launch_pin_edge = win_pin_edge,
                                     .invalid_bound = false};
         };
+        const auto store_compact_check = [&](const auto& timing, const auto& win) -> void {
+          const auto clocks = static_cast<std::uint32_t>(context.timingClockIndex(data.clockName()))
+                              | (static_cast<std::uint32_t>(context.timingClockIndex(capture.clockName())) << 16U);
+          const FastStaStoredCheck stored{.slack_ns = timing.slack_ns,
+                                          .arrival_ns = timing.arrival_ns,
+                                          .required_ns = timing.required_ns,
+                                          .requirement_ns = *requirement,
+                                          .adverse_clock_skew_ns = timing.adverse_clock_skew_ns,
+                                          .launch_node_id = data.launch_node_id,
+                                          .capture_node_id = check.data_node_id,
+                                          .launch_clock_node_id = data.launch_clock_node_id,
+                                          .capture_clock_node_id = check.clock_node_id,
+                                          .clocks = clocks,
+                                          .check = check.kind,
+                                          .data_transition = transition,
+                                          .launch_clock_transition = data.launch_clock_transition,
+                                          .capture_clock_transition = capture.launch_clock_transition,
+                                          .reference_transition = check.clock_transition,
+                                          .clock_gating = check.clock_gating,
+                                          .asynchronous = check.asynchronous,
+                                          .output_delay = check.output_delay,
+                                          .launch_clock_pin_fall = data.launch_clock_pin_fall,
+                                          .has_launch_clock_pin_transition = data.has_launch_clock_pin_transition};
+          shard.checks.push_back(stored);
+          if (win && !win->invalid_bound) {
+            auto win_stored = stored;
+            win_stored.slack_ns = win->slack_ns;
+            win_stored.arrival_ns = win->arrival_ns;
+            win_stored.required_ns = win->required_ns;
+            win_stored.adverse_clock_skew_ns = win->adverse_clock_skew_ns;
+            win_stored.launch_node_id = win->launch_node_id;
+            win_stored.launch_clock_node_id = win->launch_clock_node_id;
+            win_stored.launch_clock_pin_fall = win->launch_pin_edge == FastStaTransition::kFall;
+            win_stored.has_launch_clock_pin_transition = true;
+            shard.checks.push_back(win_stored);
+          }
+        };
         if (!path_limits.empty()) {
           const auto timing = FastStaEvents::measure(context, check, data, capture, *requirement, rule.cycle_adjustment_ns, clock_deltas, rule.budget);
+          const auto winner = batch || compact_checks ? resolve_reconvergent(timing) : std::nullopt;
           const auto role = FastStaEvents::role(context, data);
           const auto edges = (static_cast<std::size_t>(data.launch_clock_transition) << 3) | (static_cast<std::size_t>(capture.launch_clock_transition) << 2)
                              | (static_cast<std::size_t>(check.clock_transition) << 1) | (transition == FastStaTransition::kRise ? 0U : 1U);
@@ -317,7 +338,7 @@ const auto extractLogicRelationsImpl = [](const FastStaContext& context, const s
             double corrected = timing.slack_ns;
             if (data.window && !rule.budget && !dag.empty())
               zero += std::min(0.0, dag.zero(data.window));
-            if (const auto win = resolve_reconvergent(timing); win.has_value()) {
+            if (const auto& win = winner; win.has_value()) {
               corrected = win->invalid_bound ? win->slack_ns : std::min(corrected, win->slack_ns);
             }
             shard.samples.push_back(
@@ -342,6 +363,8 @@ const auto extractLogicRelationsImpl = [](const FastStaContext& context, const s
               shard.holds.emplace_back(FastStaEvents::relationIdentity(context, check, transition, data, capture), timing.slack_ns);
             }
           }
+          if (compact_checks)
+            store_compact_check(timing, winner);
           if (stream || rule.budget)
             continue;
           const auto owner = clock_indices.find(data.clockName());
@@ -370,46 +393,7 @@ const auto extractLogicRelationsImpl = [](const FastStaContext& context, const s
           }
         } else if (compact_checks) {
           const auto timing = FastStaEvents::measure(context, check, data, capture, *requirement, rule.cycle_adjustment_ns, clock_deltas, rule.budget);
-          const auto clocks = static_cast<std::uint32_t>(context.timingClockIndex(data.clockName()))
-                              | (static_cast<std::uint32_t>(context.timingClockIndex(capture.clockName())) << 16U);
-          const FastStaStoredCheck stored{.slack_ns = timing.slack_ns,
-                                          .arrival_ns = timing.arrival_ns,
-                                          .required_ns = timing.required_ns,
-                                          .requirement_ns = *requirement,
-                                          .adverse_clock_skew_ns = timing.adverse_clock_skew_ns,
-                                          .launch_node_id = data.launch_node_id,
-                                          .capture_node_id = check.data_node_id,
-                                          .launch_clock_node_id = data.launch_clock_node_id,
-                                          .capture_clock_node_id = check.clock_node_id,
-                                          .clocks = clocks,
-                                          .check = check.kind,
-                                          .data_transition = transition,
-                                          .launch_clock_transition = data.launch_clock_transition,
-                                          .capture_clock_transition = capture.launch_clock_transition,
-                                          .reference_transition = check.clock_transition,
-                                          .clock_gating = check.clock_gating,
-                                          .asynchronous = check.asynchronous,
-                                          .output_delay = check.output_delay,
-                                          .launch_clock_pin_fall = data.launch_clock_pin_fall,
-                                          .has_launch_clock_pin_transition = data.has_launch_clock_pin_transition};
-          shard.checks.push_back({FastStaEvents::relationIdentity(context, check, transition, data, capture), stored});
-          if (const auto win = resolve_reconvergent(timing); win.has_value() && !win->invalid_bound) {
-            auto win_data = data;
-            win_data.launch_node_id = win->launch_node_id;
-            win_data.launch_clock_node_id = win->launch_clock_node_id;
-            win_data.launch_clock_pin_fall = (win->launch_pin_edge == FastStaTransition::kFall);
-            win_data.has_launch_clock_pin_transition = true;
-            auto win_stored = stored;
-            win_stored.slack_ns = win->slack_ns;
-            win_stored.arrival_ns = win->arrival_ns;
-            win_stored.required_ns = win->required_ns;
-            win_stored.adverse_clock_skew_ns = win->adverse_clock_skew_ns;
-            win_stored.launch_node_id = win->launch_node_id;
-            win_stored.launch_clock_node_id = win->launch_clock_node_id;
-            win_stored.launch_clock_pin_fall = win_data.launch_clock_pin_fall;
-            win_stored.has_launch_clock_pin_transition = true;
-            shard.checks.push_back({FastStaEvents::relationIdentity(context, check, transition, win_data, capture), win_stored});
-          }
+          store_compact_check(timing, resolve_reconvergent(timing));
         } else if (auto relation = FastStaEvents::relation(context, check, transition, data, capture, *requirement, clock_deltas); relation.has_value()) {
           const FastStaEvents::RelationTiming timing{relation->arrival_ns, relation->required_ns, relation->slack_ns, relation->adverse_clock_skew_ns,
                                                      relation->crpr_ns};
@@ -466,10 +450,11 @@ const auto extractLogicRelationsImpl = [](const FastStaContext& context, const s
       shard.worst_setup.resize(path_count);
       if (!stream)
         shard.paths.reserve(capacity);
-    } else if (compact_checks)
-      shard.checks.reserve(capacity);
-    else
+    } else if (!compact_checks) {
       shard.relations.reserve(capacity);
+    }
+    if (compact_checks)
+      shard.checks.reserve(capacity);
   }
   const auto stride = batch ? 1024U * shard_count : check_count;
   for (std::size_t first = 0; first < check_count; first += stride) {
@@ -543,7 +528,7 @@ const auto extractLogicRelationsImpl = [](const FastStaContext& context, const s
       result.diagnostic = shard.diagnostic;
       return false;
     }
-    relation_count += !path_limits.empty() ? shard.paths.size() : (compact_checks ? shard.checks.size() : shard.relations.size());
+    relation_count += compact_checks ? shard.checks.size() : shard.relations.size();
     result.conditional_fallback_arc_count += shard.fallback_count;
     result.conditional_extrema_bundle_count += shard.extrema_count;
     result.has_reconvergent_crpr_winners |= shard.reconvergent_winners;
@@ -763,7 +748,7 @@ const auto extractLogicRelationsImpl = [](const FastStaContext& context, const s
       auto& packed = limits.window_merges;
       const bool reuse = path_count == 1U;
       if (reuse) {
-        packed = merges;
+        packed = std::move(merges);
       }
       std::size_t count = 0U;
       for (std::size_t j = 0U; j < remap.size(); ++j) {
@@ -787,7 +772,10 @@ const auto extractLogicRelationsImpl = [](const FastStaContext& context, const s
         }
       }
     }
-    return true;
+    if (!compact_checks)
+      return true;
+    for (auto& shard : shards)
+      std::vector<PathRelation>().swap(shard.paths);
   }
   const auto merge = [&](auto& target, auto member) {
     if (shards.size() == 1U) {
@@ -806,34 +794,41 @@ const auto extractLogicRelationsImpl = [](const FastStaContext& context, const s
     target.erase(std::ranges::unique(target, {}, identity).begin(), target.end());
   };
   if (compact_checks) {
-    std::vector<const IdentifiedCheck*> ordered;
-    ordered.reserve(relation_count);
+    // Keep the original identity order and minimum slack. Only materialize
+    // long endpoint names for one launch group at a time, after DAG packing.
+    std::map<std::string, std::vector<const FastStaStoredCheck*>> launches;
     for (const auto& shard : shards) {
       for (const auto& check : shard.checks) {
-        ordered.push_back(&check);
+        auto prefix = check.launchClock(context) + "|" + check.captureClock(context) + "|" + context.nodes.at(check.launch_node_id).name() + "|";
+        // Include exactly three separators even for escaped pin names.
+        prefix.resize(prefix.find('|', prefix.find('|', prefix.find('|') + 1U) + 1U) + 1U);
+        launches[std::move(prefix)].push_back(&check);
       }
     }
-    std::ranges::sort(ordered, [](const auto* lhs, const auto* rhs) {
-      return std::tie(lhs->relation_id, lhs->check.slack_ns) < std::tie(rhs->relation_id, rhs->check.slack_ns);
-    });
     result.stored_checks.reserve(relation_count);
-    const IdentifiedCheck* previous = nullptr;
+    std::vector<std::pair<std::string, const FastStaStoredCheck*>> ordered;
     const FastStaStoredCheck* worst = nullptr;
-    for (const auto* row : ordered) {
-      if (previous == nullptr || previous->relation_id != row->relation_id) {
-        result.stored_checks.push_back(row->check);
-        const auto& check = row->check;
-        if (check.check == FastStaTimingCheckKind::kSetup && (!worst || check.slack_ns < worst->slack_ns) && check.launch_clock_node_id < context.nodes.size()
-            && check.capture_clock_node_id < context.nodes.size() && check.launch_node_id < context.nodes.size()
-            && check.launchClock(context) == check.captureClock(context)) {
-          worst = &check;
-        }
+    for (const auto& [prefix, checks] : launches) {
+      ordered.clear();
+      for (const auto* row : checks)
+        ordered.emplace_back(row->identity(context), row);
+      std::ranges::sort(ordered, [](const auto& lhs, const auto& rhs) -> bool {
+        return std::tie(lhs.first, lhs.second->slack_ns) < std::tie(rhs.first, rhs.second->slack_ns);
+      });
+      std::string_view previous;
+      for (const auto& [key, row] : ordered) {
+        if (previous == key)
+          continue;
+        previous = key;
+        result.stored_checks.push_back(*row);
+        if (row->check == FastStaTimingCheckKind::kSetup && (!worst || row->slack_ns < worst->slack_ns) && row->launch_clock_node_id < context.nodes.size()
+            && row->capture_clock_node_id < context.nodes.size() && row->launch_node_id < context.nodes.size()
+            && row->launchClock(context) == row->captureClock(context))
+          worst = row;
       }
-      previous = row;
     }
-    if (worst) {
+    if (worst && path_limits.empty())
       report_setup(worst->materialize(context));
-    }
   } else {
     merge(result.relations, &CheckShard::relations);
   }

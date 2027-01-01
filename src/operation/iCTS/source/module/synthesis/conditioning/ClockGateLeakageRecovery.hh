@@ -61,6 +61,7 @@ using LeakageSwapCertifier = std::function<bool(const std::string&)>;
 struct ClockGateLeakageRecoveryRequest
 {
   std::string instance_name;
+  std::size_t clock_index = 0U;
   bool dont_touch = false;
   bool size_only = false;
   bool placement_locked = false;
@@ -68,6 +69,7 @@ struct ClockGateLeakageRecoveryRequest
   std::vector<ClockCellCandidate> candidates;
   LeakageRecoveryMargins margins;
   LeakageSwapCertifier certify;
+  std::function<bool(const ClockCellCandidate&)> candidate_filter;
 };
 
 struct ClockGateLeakageRecoveryStats
@@ -81,9 +83,27 @@ struct ClockGateLeakageRecoveryStats
   double leakage_after = 0.0;
 };
 
+struct LeakageSwapProposal
+{
+  std::size_t request_index = 0U;
+  std::size_t clock_index = 0U;
+  std::string instance_name;
+  std::string master;
+};
+
+struct LeakageBatchCertification
+{
+  bool accepted = false;
+  std::string reason;
+};
+
+using LeakageBatchCertifier = std::function<LeakageBatchCertification(std::span<const LeakageSwapProposal>)>;
+
 auto RecoverClockGateLeakage(const ClockCellCandidate& current, std::span<const ClockCellCandidate> candidates, const LeakageRecoveryMargins& margins,
                              const LeakageSwapCertifier& certify) -> LeakageRecoveryResult;
 auto RunClockGateLeakageRecovery(std::span<const ClockGateLeakageRecoveryRequest> requests) -> ClockGateLeakageRecoveryStats;
+auto RunClockGateLeakageRecoveryBatch(std::span<const ClockGateLeakageRecoveryRequest> requests, const LeakageBatchCertifier& certify)
+    -> ClockGateLeakageRecoveryStats;
 
 }  // namespace icts
 

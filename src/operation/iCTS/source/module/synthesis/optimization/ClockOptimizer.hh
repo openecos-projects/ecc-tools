@@ -48,6 +48,7 @@ struct ClockCheckpoint
   unsigned pass;
   std::unique_ptr<Design> design;
   ClockLayout layout;
+  bool rebuild_clock_dag = false;
 };
 
 auto finalCulpritClocks(std::span<const std::string> names, std::string_view from, std::string_view to) -> std::vector<std::size_t>;

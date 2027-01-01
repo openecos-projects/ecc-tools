@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <exception>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <queue>
 #include <ranges>
@@ -151,9 +152,16 @@ auto resolveCaseValues(FastStaContext& context, const FastStaContext* complete_s
       edited.clock_inactive = false;
     }
   }
+  std::unordered_set<std::string_view> instances_with_case_value;
+  instances_with_case_value.reserve(context.case_values.size());
+  for (const auto& [pin, value] : context.case_values) {
+    (void) value;
+    const auto slash = pin.find('/');
+    instances_with_case_value.insert(slash == std::string::npos ? std::string_view{} : std::string_view(pin).substr(0U, slash));
+  }
   std::unordered_map<std::string, FastStaLogicValue> unknown_input_values;
   const auto evaluate = [&](const FastStaNode& node, const std::string& expression) {
-    if (!context.case_values.empty()) {
+    if (instances_with_case_value.contains(node.instName())) {
       return FastStaCondition::evaluate(expression, FastStaConstraints::caseLookup(context, node.instName()));
     }
     const auto cached = unknown_input_values.find(expression);
@@ -170,7 +178,8 @@ auto resolveCaseValues(FastStaContext& context, const FastStaContext* complete_s
     }
     for (const auto& object : assignment.objects) {
       bool found = false;
-      for (FastStaNodeId node_id = 0U; node_id < context.nodes.size(); ++node_id) {
+      const auto candidates = caseObjectNodes(context, object);
+      for (const auto node_id : candidates) {
         if (FastStaConstraints::matches(context, object, node_id)) {
           auto& node = context.nodes.at(node_id);
           const auto value = assignment.value == SdcCaseValue::kOne;
@@ -179,6 +188,7 @@ auto resolveCaseValues(FastStaContext& context, const FastStaContext* complete_s
           }
           context.editPreparedNode(node_id).case_value = value;
           context.case_values[node.name()] = value;
+          instances_with_case_value.insert(node.instName());
           found = true;
         }
       }
@@ -203,22 +213,6 @@ auto resolveCaseValues(FastStaContext& context, const FastStaContext* complete_s
     next_net.at(net_id) = first_net.at(net.driver_node_id);
     first_net.at(net.driver_node_id) = FastStaPointIndexOf(net_id);
   }
-  std::optional<std::unordered_map<std::string_view, std::vector<FastStaNodeId>>> functions;
-  const auto function_pins = [&](const std::string& instance) -> std::span<const FastStaNodeId> {
-    if (!functions) {
-      // Only a newly known value can revisit another pin on its instance.
-      // Build the dependency index on the first such event, in node order.
-      functions.emplace();
-      for (FastStaNodeId id = 0U; id < context.nodes.size(); ++id) {
-        const auto& node = context.nodes[id];
-        if (!node.logicFunction().empty() || !node.threeStateFunction().empty()) {
-          (*functions)[node.instName()].push_back(id);
-        }
-      }
-    }
-    const auto found = functions->find(instance);
-    return found == functions->end() ? std::span<const FastStaNodeId>{} : std::span<const FastStaNodeId>(found->second);
-  };
   std::queue<FastStaNodeId> ready;
   std::vector<bool> pending(context.nodes.size(), false);
   const auto enqueue = [&](FastStaNodeId id) -> void {
@@ -277,6 +271,7 @@ auto resolveCaseValues(FastStaContext& context, const FastStaContext* complete_s
         if (value == FastStaLogicValue::kZero || value == FastStaLogicValue::kOne) {
           context.editPreparedNode(id).case_value = value == FastStaLogicValue::kOne;
           context.case_values[node.name()] = *node.case_value;
+          instances_with_case_value.insert(node.instName());
         }
       }
     }
@@ -290,11 +285,12 @@ auto resolveCaseValues(FastStaContext& context, const FastStaContext* complete_s
         if (!load.case_value.has_value()) {
           context.editPreparedNode(load_id).case_value = node.case_value;
           context.case_values[load.name()] = *node.case_value;
+          instances_with_case_value.insert(load.instName());
           enqueue(load_id);
         }
       }
     }
-    for (const auto output : function_pins(node.instName())) {
+    for (const auto output : caseFunctionPins(context, node.instName())) {
       if (!context.nodes.at(output).case_value.has_value()) {
         enqueue(output);
       }
@@ -666,8 +662,8 @@ auto connectClockCellArc(FastStaContext& context, const DeclaredClocks& declared
   reachClockNode(context, declared_clock, clock_sources, reached, work.ready, arc.to_node_id, node.side().clock_name);
 }
 
-auto promoteDeferredClockArcs(FastStaContext& context, const DeclaredClocks& declared_clock, const std::vector<bool>& clock_sources,
-                              std::vector<bool>& reached, ClockWork& work, bool allow_unreached) -> void
+auto promoteDeferredClockArcs(FastStaContext& context, const DeclaredClocks& declared_clock, const std::vector<bool>& clock_sources, std::vector<bool>& reached,
+                              ClockWork& work, bool allow_unreached) -> void
 {
   std::string fallback_clock;
   std::erase_if(work.deferred_reconvergent, [&](const auto& pending) {
@@ -697,8 +693,8 @@ auto promoteDeferredClockArcs(FastStaContext& context, const DeclaredClocks& dec
 }
 
 auto propagateClockCellArcs(FastStaContext& context, const DeclaredClocks& declared_clock, const ClockAdjacency& cell_arcs,
-                            const std::vector<bool>& clock_sources, std::vector<bool>& reached, ClockWork& work, FastStaNodeId node_id,
-                            const FastStaNode& node) -> void
+                            const std::vector<bool>& clock_sources, std::vector<bool>& reached, ClockWork& work, FastStaNodeId node_id, const FastStaNode& node)
+    -> void
 {
   for (const auto arc_index : cell_arcs.at(node_id)) {
     const auto& arc = context.logicGraph().arcs.at(arc_index);
@@ -1306,8 +1302,8 @@ auto FastStaConstraints::derate(const FastStaContext& context, bool early, bool 
       std::optional<double> both_match;
       std::optional<double> exact_match;
       for (const auto& entry : entries) {
-        if (entry.early != early || entry.clock_path != clock_path || entry.delay_kind != kind || entry.increment != increment
-            || entry.object_kind != scope || !transitionMatches(entry.transition, transition)) {
+        if (entry.early != early || entry.clock_path != clock_path || entry.delay_kind != kind || entry.increment != increment || entry.object_kind != scope
+            || !transitionMatches(entry.transition, transition)) {
           continue;
         }
         if (scope != SdcDerateObjectKind::kDesign && entry.object_name != name) {

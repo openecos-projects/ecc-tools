@@ -17,9 +17,17 @@
 #pragma once
 
 #include <optional>
+#include <span>
 #include <string>
+#include <vector>
+
+#include "FastSTATypes.hh"
+#include "TimingConstraints.hh"
 
 namespace icts {
 struct FastStaContext;
+auto caseObjectNodes(const FastStaContext& context, const SdcObjectRef& object) -> std::vector<FastStaNodeId>;
+auto caseFunctionPins(FastStaContext& context, const std::string& instance) -> std::span<const FastStaNodeId>;
+
 auto validateClockModels(const FastStaContext& context) -> std::optional<std::string>;
 }  // namespace icts

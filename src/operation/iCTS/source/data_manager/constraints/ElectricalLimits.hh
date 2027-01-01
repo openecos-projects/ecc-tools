@@ -75,6 +75,11 @@ inline auto UsableElectricalLimit(double limit) -> std::optional<double>
   return std::isfinite(limit) && limit > 0.0 ? std::optional{limit} : std::nullopt;
 }
 
+inline auto EffectiveClockSlewTarget(std::optional<double> configured, std::optional<double> sdc_clock_transition) -> std::optional<double>
+{
+  return TighterElectricalLimit(UsableElectricalLimit(configured.value_or(0.0)), UsableElectricalLimit(sdc_clock_transition.value_or(0.0)));
+}
+
 inline auto LibertySlewRange(double lower, double upper, double derate) -> double
 {
   const auto fraction = [](double value) -> double { return value > 1.0 ? 0.01 * value : value; };

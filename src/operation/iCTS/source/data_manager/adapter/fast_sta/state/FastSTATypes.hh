@@ -24,6 +24,8 @@
 #pragma once
 
 #include <array>
+#include <boost/container/flat_map.hpp>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -33,6 +35,7 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include <unordered_set>
 #include <vector>
 
 #include "liberty_model/FastSTALibertyModel.hh"
@@ -276,6 +279,24 @@ struct FastStaGateResizeTarget
 
 struct FastStaGateResizeMeasurements
 {
+  struct RelationKey
+  {
+    FastStaNodeId launch_node_id = kInvalidFastStaNodeId;
+    FastStaNodeId capture_node_id = kInvalidFastStaNodeId;
+    FastStaNodeId launch_clock_node_id = kInvalidFastStaNodeId;
+    FastStaNodeId capture_clock_node_id = kInvalidFastStaNodeId;
+    FastStaTimingCheckKind check = FastStaTimingCheckKind::kSetup;
+    FastStaTransition data_transition = FastStaTransition::kRise;
+    FastStaTransition launch_clock_transition = FastStaTransition::kRise;
+    FastStaTransition capture_clock_transition = FastStaTransition::kRise;
+    FastStaTransition reference_transition = FastStaTransition::kRise;
+    bool clock_gating = false;
+    bool asynchronous = false;
+    bool output_delay = false;
+    std::uint64_t identity_hash = 0;
+    auto operator==(const RelationKey&) const -> bool = default;
+    auto operator<=>(const RelationKey&) const = default;
+  };
   std::map<std::string, double> arrival_ns;
   std::map<std::string, double> electrical_excess;
   std::map<std::string, double> pulse_margin_ns;
@@ -286,7 +307,7 @@ struct FastStaGateResizeMeasurements
     bool hold;
     auto operator==(const Relation&) const -> bool = default;
   };
-  std::map<std::string, Relation> relations;
+  boost::container::flat_map<RelationKey, Relation> relations;
   // Keep the gate's own hold relations available for final certification.
   std::map<std::string, double> hold_slack_ns;
   // A bypass only edits the synthesized overlay. Resident pin indexes keep
@@ -500,6 +521,7 @@ struct FastStaClockPathCapture
   std::string_view clock_name;
   FastStaClockPathLimits limits;
   FastStaGateBatch* batch = nullptr;
+  bool retain_gate_timing = false;
 };
 
 enum class FastStaAnalysisKind
@@ -604,6 +626,9 @@ struct FastStaBuildInput
   // When require_power is false, still attempt power analysis when available
   // without failing timing-only contexts on incomplete or mixed-supply power data.
   bool optional_power = false;
+  // Optional signal-net subset for deferred cone timing. When provided, only
+  // these resident logic nets are refreshed and reduced with the clock view.
+  const std::unordered_set<FastStaNetId>* deferred_signal_net_filter = nullptr;
 };
 
 struct FastStaBuildResult
