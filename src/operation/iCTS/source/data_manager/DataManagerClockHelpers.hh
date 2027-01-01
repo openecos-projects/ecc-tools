@@ -10,7 +10,7 @@
 //
 // THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
 // EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO, NON-INFRINGEMENT,
-// FITNESS FOR A PARTICULAR PURPOSE, OR NONINFRINGEMENT.
+// FITNESS FOR A PARTICULAR PURPOSE.
 //
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
@@ -26,5 +26,7 @@ namespace icts {
 
 auto tightenUndecidableClockPeriods(SdcClockData& data, const ClockTraceBuild& trace, std::map<std::string, double>& periods) -> void;
 auto logUnacceptedTraceClocks(const ClockTraceBuild& trace, const std::set<std::string>& traceable, const std::set<std::string>& accepted) -> void;
+auto clockKindName(SdcClockDecl::Kind kind) -> const char*;
+auto hasTimingConstraints(const SdcClockData& constraints) -> bool;
 
 }  // namespace icts

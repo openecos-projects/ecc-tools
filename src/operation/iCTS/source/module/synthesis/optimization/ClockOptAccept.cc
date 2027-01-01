@@ -42,6 +42,7 @@
 #include "Utility.hh"
 #include "config/Config.hh"
 #include "data_manager/DataManager.hh"
+#include "data_manager/policy/ClockCellPolicyTiming.hh"
 #include "design/Clock.hh"
 #include "design/ClockLayout.hh"
 #include "design/Design.hh"
@@ -411,7 +412,8 @@ auto verifyPlacement(const Design& design, const Wrapper& wrapper) -> ClockCellP
   return ClockPlacementCache{}.checkOccupancy(design, wrapper);
 }
 
-auto makeClockEnvironment(const ClockOptContext& facts, const ClockEvalState& eval_state, std::optional<icts::StageTimingModel>& clock_timing) -> ClockOptEnv
+auto makeClockEnvironment(const ClockOptContext& facts, const ClockEvalState& eval_state, std::optional<icts::StageTimingModel>& clock_timing,
+                          bool recovery_pool) -> ClockOptEnv
 {
   const auto slew_target_ns = eval_state.slew_target_ns;
   const auto& slew_limit_by_edge_ns = eval_state.slew_limit_by_edge_ns;
@@ -426,9 +428,21 @@ auto makeClockEnvironment(const ClockOptContext& facts, const ClockEvalState& ev
   const double effective_limit = std::min({slew_target_ns > 0.0 ? slew_target_ns : facts.environment.slew_limit_ns,
                                            slew_limit_by_edge_ns[0] > 0.0 ? slew_limit_by_edge_ns[0] : facts.environment.slew_limit_ns,
                                            slew_limit_by_edge_ns[1] > 0.0 ? slew_limit_by_edge_ns[1] : facts.environment.slew_limit_ns});
-  if (effective_limit < facts.environment.slew_limit_ns) {
-    clock_timing = icts::StageTimingModel::calibrate(facts.masters, facts.routing->rc(), facts.environment.cap_limit_pf, effective_limit,
+  // Recovery must recalibrate from the recovery frontier even when the
+  // checkpoint's electrical limit equals the configured limit.  The active
+  // timing model intentionally excludes cells that are valid downsize targets,
+  // so retaining it here leaves those targets without a timing workpoint.
+  if (effective_limit < facts.environment.slew_limit_ns || recovery_pool) {
+    if (facts.cell_policy == nullptr) {
+      clock_timing = icts::StageTimingModel::calibrate(facts.masters, facts.routing->rc(), facts.environment.cap_limit_pf, effective_limit,
+                                                       facts.environment.slew_limit_ns);
+    } else if (recovery_pool) {
+      clock_timing = icts::CalibrateTimingRecoveryPool(facts.masters, *facts.cell_policy, facts.routing->rc(), facts.environment.cap_limit_pf, effective_limit,
+                                                       facts.environment.slew_limit_ns);
+    } else {
+      clock_timing = icts::CalibrateTimingActivePool(facts.masters, *facts.cell_policy, facts.routing->rc(), facts.environment.cap_limit_pf, effective_limit,
                                                      facts.environment.slew_limit_ns);
+    }
     if (clock_timing) {
       environment.timing = &*clock_timing;
       const auto stage = icts::MeasureLibraryStageTiming(facts.masters, facts.environment.cap_limit_pf, effective_limit, &facts.routing->rc());

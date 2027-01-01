@@ -73,16 +73,6 @@ auto ensureDirectory(const std::filesystem::path& directory, std::string& error)
   return false;
 }
 
-auto clockKindName(SdcClockDecl::Kind kind) -> const char*
-{
-  return kind == SdcClockDecl::Kind::kGenerated ? "generated" : "primary";
-}
-
-auto hasTimingConstraints(const SdcClockData& constraints) -> bool
-{
-  return !constraints.clocks.empty() || !constraints.case_analyses.empty() || !constraints.clock_transitions.empty() || !constraints.propagated_clocks.empty();
-}
-
 auto countTraceStatus(const ClockTraceSummary& summary, std::string_view status) -> std::size_t
 {
   return static_cast<std::size_t>(std::ranges::count_if(summary.records, [status](const ClockTraceRecord& record) -> bool { return record.status == status; }));
@@ -399,6 +389,7 @@ auto DataManager::input(const DataManagerInput& input_data) -> DataManagerStatus
 
   auto status = readClockData();
   if (status.ok()) {
+    initializeClockCellPolicy();
     status = initializeTiming();
   }
   if (!status.ok()) {
@@ -1174,6 +1165,7 @@ void DataManager::reset()
   releaseTimingContexts(_timing_contexts);
   _fast_sta.reset();
   _timing_constraints = {};
+  resetClockCellPolicy();
   _wrapper.reset();
   _design = std::make_unique<Design>();
   _config.reset();

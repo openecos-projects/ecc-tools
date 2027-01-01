@@ -56,6 +56,48 @@
 #include "liberty/Lib.hh"
 
 namespace icts {
+auto Wrapper::clockLibertyMasters(const Config& config) const -> std::set<std::string>
+{
+  const auto& buffers = config.get_buffer_types();
+  std::set<std::string> masters(buffers.begin(), buffers.end());
+  if (_clock_liberty_generation != nullptr && _clock_liberty_generation == _liberty_generation) {
+    for (const auto& library : _clock_liberty_generation->get_libraries()) {
+      if (library == nullptr) {
+        continue;
+      }
+      for (const auto& cell : library->get_cells()) {
+        if (cell != nullptr) {
+          _lib_cell_by_master.emplace(cell->get_cell_name(), cell.get());
+          masters.insert(cell->get_cell_name());
+        }
+      }
+    }
+  }
+  if (_idb_design == nullptr || _idb_layout == nullptr) {
+    return {};
+  }
+  std::set<idb::IdbCellMaster*> instantiated;
+  for (auto* instance : _idb_design->get_instance_list()->get_instance_list()) {
+    if (instance != nullptr && instance->get_cell_master() != nullptr) {
+      instantiated.insert(instance->get_cell_master());
+    }
+  }
+  for (auto* master : instantiated) {
+    masters.insert(master->get_name());
+  }
+  for (const auto& [name, cell] : _lib_cell_by_master) {
+    if (cell != nullptr) {
+      masters.insert(name);
+    }
+  }
+  return masters;
+}
+
+auto Wrapper::getClockLibertyMasters(const Config& config) const -> std::set<std::string>
+{
+  return clockLibertyMasters(config);
+}
+
 namespace {
 
 constexpr std::array<idb::LibTable::TableType, 4> kCharArcTableTypes = {
@@ -284,7 +326,7 @@ auto Wrapper::prepareClockLiberty(const Config& config) -> std::shared_ptr<const
   const auto& paths = dmInst->get_config().get_lib_paths();
   _clock_liberty_generation.reset();
   if (!paths.empty() && (generation == nullptr || generation->get_paths() != paths)) {
-    _clock_liberty_generation = dmInst->loadLiberty(paths, clockLibertyMasters(config));
+    _clock_liberty_generation = dmInst->loadLiberty(paths, {});
   }
   loadLibertyIfNeeded();
   return _liberty_generation;

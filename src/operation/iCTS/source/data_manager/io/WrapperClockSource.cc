@@ -338,25 +338,6 @@ auto Wrapper::queryCellMasterGeometry(const std::string& master_name) const -> s
   return result;
 }
 
-auto Wrapper::clockLibertyMasters(const Config& config) const -> std::set<std::string>
-{
-  const auto& buffers = config.get_buffer_types();
-  std::set<std::string> masters(buffers.begin(), buffers.end());
-  if (_idb_design == nullptr || _idb_layout == nullptr) {
-    return {};
-  }
-  std::set<idb::IdbCellMaster*> instantiated;
-  for (auto* instance : _idb_design->get_instance_list()->get_instance_list()) {
-    if (instance != nullptr && instance->get_cell_master() != nullptr) {
-      instantiated.insert(instance->get_cell_master());
-    }
-  }
-  for (auto* master : instantiated) {
-    masters.insert(master->get_name());
-  }
-  return masters;
-}
-
 void Wrapper::loadClockReplacementMasters(const std::set<std::string>& reference_masters) const
 {
   // The live graph and SDC need only instantiated and explicitly configured
@@ -574,9 +555,7 @@ auto Wrapper::resolveClockResizeMasters(const std::string& master, const std::st
       return false;
     }
     const auto* header = (*found)->findCellHeader(name);
-    return header == nullptr
-           || (!header->dont_use && header->footprint == current->get_cell_footprint()
-               && header->threshold_voltage_group == current->get_threshold_voltage_group());
+    return header == nullptr || (!header->dont_use && header->footprint == current->get_cell_footprint());
   };
   std::vector<std::string> physical_candidates;
   std::set<std::string> missing;
@@ -626,7 +605,7 @@ auto Wrapper::resolveClockResizeMasters(const std::string& master, const std::st
       ++liberty_rejections["different_operating_corner"];
       continue;
     }
-    if (cell->get_cell_footprint() != current->get_cell_footprint() || cell->get_threshold_voltage_group() != current->get_threshold_voltage_group()) {
+    if (cell->get_cell_footprint() != current->get_cell_footprint()) {
       ++liberty_rejections["liberty_footprint"];
       continue;
     }

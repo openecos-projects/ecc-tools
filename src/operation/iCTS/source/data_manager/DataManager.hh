@@ -41,6 +41,7 @@
 #include "design/ClockLayout.hh"
 #include "design/Design.hh"
 #include "io/Wrapper.hh"
+#include "policy/ClockCellPolicy.hh"
 #include "summary/StageSummary.hh"
 
 namespace icts {
@@ -122,6 +123,7 @@ class DataManager final
   auto prepareVerifiedTimingContext(const Design& design, const ClockLayout& clock_layout, ScopedFastStaContext& verified_timing) -> bool;
   auto adoptVerifiedTimingContext(const Design& design, const ClockLayout& clock_layout, ScopedFastStaContext& verified_timing) -> bool;
   auto adoptOrPrepareVerifiedTimingContext(const Design& design, const ClockLayout& clock_layout, ScopedFastStaContext& verified_timing) -> bool;
+  auto getClockCellPolicy() const -> const ClockCellPolicyResult& { return _clock_cell_policy; }
 
   auto getClockTimingContext(std::string_view clock_name, std::string_view clock_net_name) const -> std::optional<FastStaContextId>;
   auto getUnclockedTimingContext() const -> std::optional<FastStaContextId> { return _timing_contexts.unclocked; }
@@ -168,6 +170,8 @@ class DataManager final
   };
 
   auto readClockData() -> DataManagerStatus;
+  auto initializeClockCellPolicy() -> void;
+  auto resetClockCellPolicy() -> void;
   auto initializeTiming() -> DataManagerStatus;
   auto buildTimingContexts(const Design& design, const ClockLayout& clock_layout, bool require_power, TimingContextSet& contexts, bool optional_power = false)
       -> DataManagerStatus;
@@ -199,6 +203,7 @@ class DataManager final
     TimingContextPolicy policy;
   };
   std::optional<VerifiedTimingStamp> _verified_timing_stamp;
+  ClockCellPolicyResult _clock_cell_policy;
   CTSRunState _state = CTSRunState::kEmpty;
 };
 

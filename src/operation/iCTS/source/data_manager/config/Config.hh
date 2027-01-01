@@ -91,6 +91,10 @@ class Config
     _max_fanout = 32;
     _routing_layers.clear();
     _buffer_types.clear();
+    _clock_buffer_types.clear();
+    _clock_inverter_types.clear();
+    _clock_gate_types.clear();
+    _vt_class_order.clear();
     _wire_width = 0.0;
     _enable_clock_gate_resize = false;
     _work_dir = "./result/cts";
@@ -141,6 +145,10 @@ class Config
   auto get_max_fanout() const -> unsigned { return _max_fanout; }
   auto get_routing_layers() const -> const std::vector<unsigned>& { return _routing_layers; }
   auto get_buffer_types() const -> const std::vector<std::string>& { return _buffer_types; }
+  auto get_clock_buffer_types() const -> const std::vector<std::string>& { return _clock_buffer_types; }
+  auto get_clock_inverter_types() const -> const std::vector<std::string>& { return _clock_inverter_types; }
+  auto get_clock_gate_types() const -> const std::vector<std::string>& { return _clock_gate_types; }
+  auto get_vt_class_order() const -> const std::vector<std::string>& { return _vt_class_order; }
   auto get_enable_clock_gate_resize() const -> bool { return _enable_clock_gate_resize; }
   auto get_sink_latency_file() const -> const std::string& { return _sink_latency_file; }
   auto has_sink_latency_offsets() const -> bool { return !_sink_latency_offsets_ns.empty(); }
@@ -200,6 +208,10 @@ class Config
   }
   auto set_routing_layers(const std::vector<unsigned>& routing_layers) -> void { _routing_layers = routing_layers; }
   auto set_buffer_types(const std::vector<std::string>& types) -> void { _buffer_types = types; }
+  auto set_clock_buffer_types(const std::vector<std::string>& types) -> void { _clock_buffer_types = types; }
+  auto set_clock_inverter_types(const std::vector<std::string>& types) -> void { _clock_inverter_types = types; }
+  auto set_clock_gate_types(const std::vector<std::string>& types) -> void { _clock_gate_types = types; }
+  auto set_vt_class_order(const std::vector<std::string>& order) -> void { _vt_class_order = order; }
   auto set_enable_clock_gate_resize(bool enable) -> void { _enable_clock_gate_resize = enable; }
   auto set_sink_latency_file(const std::string& file) -> void { _sink_latency_file = file; }
   auto set_sink_latency_offsets_ns(std::unordered_map<std::string, double> offsets) -> void
@@ -251,6 +263,10 @@ class Config
   unsigned _max_fanout = 32;
   std::vector<unsigned> _routing_layers;
   std::vector<std::string> _buffer_types;
+  std::vector<std::string> _clock_buffer_types;
+  std::vector<std::string> _clock_inverter_types;
+  std::vector<std::string> _clock_gate_types;
+  std::vector<std::string> _vt_class_order;
   bool _enable_clock_gate_resize = false;
 
   // file

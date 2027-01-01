@@ -515,6 +515,7 @@ class Wrapper
   auto hasPreexistingRoutedInstConnection(const std::string& inst_name) const -> bool;
   auto hasNonPgSpecialNetConnection(const std::string& inst_name) const -> bool;
   auto findLibertyCell(const std::string& cell_master) const -> idb::LibCell*;
+  auto getClockLibertyMasters(const Config& config) const -> std::set<std::string>;
 
   // Setter
   auto set_idb_design(idb::IdbDesign* design) -> void

@@ -42,6 +42,7 @@
 #include "Utility.hh"
 #include "config/Config.hh"
 #include "data_manager/DataManager.hh"
+#include "data_manager/policy/ClockCellPolicyTiming.hh"
 #include "design/Clock.hh"
 #include "design/ClockLayout.hh"
 #include "design/Design.hh"
@@ -525,6 +526,7 @@ auto captureFacts(DataManager& manager, ClockPlacementCache* cache) -> std::opti
       .unbuffered_port_cap_ceilings = {},
       .path_limits = {},
       .config = &config,
+      .cell_policy = &manager.getClockCellPolicy(),
   };
   for (const auto& name : config.get_buffer_types()) {
     auto liberty = FastStaLiberty::extractBufferCell(wrapper, name);
@@ -538,7 +540,9 @@ auto captureFacts(DataManager& manager, ClockPlacementCache* cache) -> std::opti
   }
   std::ranges::stable_sort(facts.masters, {}, [](const auto& master) -> double { return master.liberty.area_um2; });
   const auto& rc = facts.routing->rc();
-  facts.timing = icts::StageTimingModel::calibrate(facts.masters, rc, facts.environment.cap_limit_pf, facts.environment.slew_limit_ns);
+  facts.timing = facts.cell_policy == nullptr
+                     ? icts::StageTimingModel::calibrate(facts.masters, rc, facts.environment.cap_limit_pf, facts.environment.slew_limit_ns)
+                     : icts::CalibrateTimingActivePool(facts.masters, *facts.cell_policy, rc, facts.environment.cap_limit_pf, facts.environment.slew_limit_ns);
   const auto stage = icts::MeasureLibraryStageTiming(facts.masters, facts.environment.cap_limit_pf, facts.environment.slew_limit_ns, &rc);
   if (!stage) {
     return std::nullopt;

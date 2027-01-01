@@ -34,6 +34,7 @@
 #include "ClockTreeModel.hh"
 #include "FastSTA.hh"
 #include "FastSTALiberty.hh"
+#include "data_manager/policy/ClockCellPolicy.hh"
 
 namespace icts {
 class Clock;
@@ -187,6 +188,7 @@ struct ClockOptContext
   std::unordered_map<std::string, double> unbuffered_port_cap_ceilings;
   std::map<std::pair<std::string, std::string>, FastStaClockPathLimits> path_limits;
   const Config* config = nullptr;
+  const ClockCellPolicyResult* cell_policy = nullptr;
 };
 
 struct DesignNetOwnership

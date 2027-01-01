@@ -1,0 +1,35 @@
+add_library(
+  icts_source_data_manager_policy
+  ClockCellPolicy.cc
+  ClockCellPolicyRuntime.cc
+  ClockCellPolicyTiming.cc
+  ClockCellPolicy.hh
+  ClockCellDiagnostics.cc
+  ClockCellDiagnostics.hh
+  ClockCellPolicyTiming.hh
+)
+
+target_include_directories(
+  icts_source_data_manager_policy
+  PUBLIC
+  ${ICTS_SOURCE}
+  ${ICTS_SOURCE}/toolkit
+  ${ICTS_DATA_MANAGER}
+  ${ICTS_DATA_MANAGER_POLICY}
+  ${ICTS_DATA_MANAGER}/adapter/fast_sta/state
+  ${ICTS_DATA_MANAGER}/adapter/fast_sta
+  ${ICTS_DATA_MANAGER}/design
+  ${ICTS_DATA_MANAGER}/constraints
+  ${ICTS_SOURCE}/toolkit/logger
+  ${ICTS_SOURCE}/toolkit/utility
+  ${PROJECT_SOURCE_DIR}/src/database/manager/parser
+  ${PROJECT_SOURCE_DIR}/src
+  ${PROJECT_SOURCE_DIR}/src/interface/tcl/tcl_engine
+)
+
+target_link_libraries(
+  icts_source_data_manager_policy
+  PUBLIC
+  icts_source_toolkit_logger
+  icts_source_toolkit_utility
+)
