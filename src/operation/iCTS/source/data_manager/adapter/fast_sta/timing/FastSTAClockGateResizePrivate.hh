@@ -37,6 +37,15 @@
 #include "session/FastSTAContextQueries.hh"
 
 namespace icts {
+
+namespace detail {
+
+auto collectLocalGatingMargins(const FastStaContext& context, const FastStaGateResizeTarget& target, std::span<const FastStaTimingRelationFact> facts,
+                               FastStaNodeId clock, FastStaNodeId output, std::span<const FastStaNodeId> controls, FastStaClockGateLocalMargins& result)
+    -> void;
+
+}  // namespace detail
+
 namespace {
 using fast_sta::TransitionIndex;
 

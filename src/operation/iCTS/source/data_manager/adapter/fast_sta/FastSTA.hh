@@ -145,6 +145,8 @@ class FastSTA
       -> FastStaHoldCoiCertificate;
   auto contextRequiresPower(FastStaContextId context_id) const -> bool;
   auto contextTimingPolicy(FastStaContextId context_id) const -> std::optional<TimingContextPolicy>;
+  auto measureClockGateLocalMargins(FastStaContextId context_id, const FastStaGateResizeTarget& target) const -> FastStaClockGateLocalMargins;
+  auto applyLocalElectricalMargins(FastStaContextId context_id, std::string_view output_pin, FastStaClockGateLocalMargins& result) const -> void;
   [[nodiscard]] auto hasCombinationalClockGateTiming(FastStaContextId context_id, const FastStaGateResizeTarget& target) const -> bool;
   auto queryClockElectricalScope(FastStaContextId context_id) const -> std::optional<FastStaClockElectricalScope>;
   // Owned clock topology and committed early/late timing states. The graph is

@@ -286,3 +286,114 @@ auto FastSTA::measureClockGateResize(FastStaContextId context_id, const FastStaG
 }
 
 }  // namespace icts
+
+namespace icts {
+
+namespace detail {
+
+auto collectLocalGatingMargins(const FastStaContext& context, const FastStaGateResizeTarget& target, std::span<const FastStaTimingRelationFact> facts,
+                               FastStaNodeId clock, FastStaNodeId output, std::span<const FastStaNodeId> controls, FastStaClockGateLocalMargins& result) -> void
+{
+  const auto& output_node = context.nodes.at(output);
+  const bool output_is_changed = std::ranges::find(target.changed_instances, output_node.instName()) != target.changed_instances.end();
+  const bool output_identity_matches = !target.output_pin.empty() && target.output_pin == output_node.name() && output_is_changed;
+  const auto clock_name = context.nodes.at(clock).name();
+  for (const auto& fact : facts) {
+    if (!fact.clock_gating || fact.asynchronous || (fact.check != FastStaTimingCheckKind::kSetup && fact.check != FastStaTimingCheckKind::kHold)
+        || !output_is_changed || fact.capture_clock_node_id != clock || fact.capture_node_id >= context.nodes.size() || !output_identity_matches
+        || std::ranges::find(controls, fact.capture_node_id) == controls.end() || !std::isfinite(fact.slack_ns)) {
+      continue;
+    }
+    const auto& capture_node = context.nodes.at(fact.capture_node_id);
+    const auto capture_pin_name = fact.capture_pin_name.empty() ? capture_node.name() : fact.capture_pin_name;
+    const bool control_identity_matches = std::ranges::find(target.control_pins, capture_pin_name) != target.control_pins.end();
+    const bool clock_identity_matches = clock_name == target.clock_pin;
+    const bool control_instance_matches = std::ranges::find(target.changed_instances, capture_node.instName()) != target.changed_instances.end();
+    const bool belongs_to_gate = output_identity_matches && control_identity_matches && clock_identity_matches && control_instance_matches;
+    if (!belongs_to_gate) {
+      continue;
+    }
+    if (fact.check == FastStaTimingCheckKind::kSetup) {
+      result.setup_slack_ns = result.setup_available ? std::min(result.setup_slack_ns, fact.slack_ns) : fact.slack_ns;
+      result.setup_available = true;
+    } else if (fact.check == FastStaTimingCheckKind::kHold) {
+      result.hold_slack_ns = result.hold_available ? std::min(result.hold_slack_ns, fact.slack_ns) : fact.slack_ns;
+      result.hold_available = true;
+    }
+  }
+}
+
+}  // namespace detail
+
+auto FastSTA::applyLocalElectricalMargins(FastStaContextId context_id, std::string_view output_pin, FastStaClockGateLocalMargins& result) const -> void
+{
+  const auto* context = queryContext(context_id);
+  if (context == nullptr) {
+    return;
+  }
+  const auto output = context->findNodeId(std::string(output_pin));
+  if (output >= context->nodes.size()) {
+    return;
+  }
+  if (const auto status = querySlewStatus(context_id, output);
+      status && status->constraint_available && std::isfinite(status->slew_ns) && std::isfinite(status->max_slew_ns)) {
+    result.slew_margin_ns = status->max_slew_ns - status->slew_ns;
+    result.slew_available = true;
+  }
+  const auto& node = context->nodes.at(output);
+  if (node.output_net_ids.size() == 1U) {
+    if (const auto status = queryCapStatus(context_id, node.output_net_ids.front());
+        status && status->constraint_available && std::isfinite(status->load_cap_pf) && std::isfinite(status->max_cap_pf)) {
+      result.cap_margin_pf = status->max_cap_pf - status->load_cap_pf;
+      result.cap_available = true;
+    }
+  }
+}
+
+auto FastSTA::measureClockGateLocalMargins(FastStaContextId context_id, const FastStaGateResizeTarget& target) const -> FastStaClockGateLocalMargins
+{
+  FastStaClockGateLocalMargins result;
+  const auto* context = queryContext(context_id);
+  if (context == nullptr) {
+    return result;
+  }
+  const auto clock = context->findNodeId(target.clock_pin);
+  const auto output = context->findNodeId(target.output_pin);
+  if (clock >= context->nodes.size() || output >= context->nodes.size()) {
+    return result;
+  }
+  if (!target.changed_instances.empty()
+      && std::ranges::find(target.changed_instances, context->nodes.at(output).instName()) == target.changed_instances.end()) {
+    return result;
+  }
+  std::vector<FastStaNodeId> controls;
+  for (const auto& pin : target.control_pins) {
+    const auto id = context->findNodeId(pin);
+    if (id < context->nodes.size()) {
+      controls.push_back(id);
+    }
+  }
+  std::vector<FastStaTimingRelationFact> local_relations;
+  if (target.combinational_active_clock_level) {
+    composedGateChecks(*context, target, clock, output, local_relations);
+    detail::collectLocalGatingMargins(*context, target, local_relations, clock, output, controls, result);
+  } else if (context->stored_checks.empty()) {
+    detail::collectLocalGatingMargins(*context, target, context->timing_relations, clock, output, controls, result);
+  } else {
+    const auto facts = context->materializeTimingRelations();
+    detail::collectLocalGatingMargins(*context, target, facts, clock, output, controls, result);
+  }
+  FastStaGateResizeMeasurements pulse;
+  if (context->nodes.at(output).domain == FastStaNodeDomain::kClock && addPulseFacts(*context, context->nodes.at(output), pulse)) {
+    for (const auto& [identity, margin] : pulse.pulse_margin_ns) {
+      if (identity.starts_with(target.output_pin + "|") && std::isfinite(margin)) {
+        result.pulse_margin_ns = result.pulse_available ? std::min(result.pulse_margin_ns, margin) : margin;
+        result.pulse_available = true;
+      }
+    }
+  }
+  applyLocalElectricalMargins(context_id, target.output_pin, result);
+  return result;
+}
+
+}  // namespace icts

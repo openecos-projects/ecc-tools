@@ -80,7 +80,9 @@ auto RunClockGateLeakageRecovery(std::span<const ClockGateLeakageRecoveryRequest
       stats.leakage_after += found == request.candidates.end() ? request.current.metrics.leakage : found->metrics.leakage;
     } else {
       const char* reason = "certifier_unavailable";
-      if (!request.margins.positive()) {
+      if (!request.margins.available()) {
+        reason = "measurement_unavailable";
+      } else if (!request.margins.positive()) {
         reason = "margins_not_strictly_positive";
       } else if (request.candidates.empty()) {
         reason = "no_lower_leakage_candidate";
