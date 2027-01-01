@@ -386,13 +386,6 @@ auto indexSharedClockScopes(FastStaContext& context) -> void
     }
   }
 }
-auto warnCombinationalLoopIfPresent(const FastStaContext& context) -> void
-{
-  if (context.logic_preparation != nullptr && context.logic_preparation->disabled_loop_edge_count > 0U) {
-    CTSLOG.warn(Loc::current(), "FastSTA: clock \"", context.clock_name, "\" contains a combinational loop; disabled ",
-                context.logic_preparation->disabled_loop_edge_count, " loop-closing edge(s); timing across the loop is undefined.");
-  }
-}
 }  // namespace
 FastSTA::FastSTA() : _contexts(std::make_unique<FastStaContextStore>())
 {
@@ -487,7 +480,7 @@ auto FastSTA::buildClockProposalBatch(std::span<const FastStaContextId> source_c
     can_share = authorities_match && all_declared;
   }
   if (can_share) {
-    auto context = std::make_shared<FastStaContext>(std::move(*build.context));
+    auto context = MakeFastStaContextWithPolicy(std::move(*build.context), {.require_power = require_power, .optional_power = false});
     context->driver_response_memo = _contexts->driver_response_memo;
     for (std::size_t index = 0U; index < clocks.size(); ++index) {
       FastStaBuilder::projectResidentClockBridges(*context, *queryContext(source_context_ids[index]), &draft,
@@ -498,7 +491,7 @@ auto FastSTA::buildClockProposalBatch(std::span<const FastStaContextId> source_c
       const auto detail = context->timing_summary.fallback_reason.empty() ? context->clock_name : context->timing_summary.fallback_reason;
       return fail_batch("timing_analysis_unavailable:" + detail);
     }
-    warnCombinationalLoopIfPresent(*context);
+    WarnFastStaCombinationalLoop(*context);
     indexSharedClockScopes(*context);
     context->active_clock_scope_index.reset();
     const auto context_id = _contexts->contexts.size();
@@ -507,6 +500,7 @@ auto FastSTA::buildClockProposalBatch(std::span<const FastStaContextId> source_c
     return {.shared_context_id = context_id, .clock_context_ids = {}, .failure_reason = {}, .updated_scopes = std::move(updated_scopes)};
   }
   FastStaContext base = std::move(*build.context);
+  base.built_timing_policy = TimingContextPolicy{.require_power = require_power, .optional_power = false};
   std::vector<FastStaContextId> context_ids;
   context_ids.reserve(clocks.size());
   const auto rollback_fallback = [&]() -> void {
@@ -515,7 +509,7 @@ auto FastSTA::buildClockProposalBatch(std::span<const FastStaContextId> source_c
     }
   };
   for (std::size_t index = 0U; index < clocks.size(); ++index) {
-    auto context = std::make_shared<FastStaContext>(base);
+    auto context = MakeFastStaContextWithPolicy(base, *base.built_timing_policy);
     context->driver_response_memo = _contexts->driver_response_memo;
     applyClockScope(*context, context->clock_scopes.at(index));
     context->clock_scopes.clear();
@@ -526,7 +520,7 @@ auto FastSTA::buildClockProposalBatch(std::span<const FastStaContextId> source_c
       rollback_fallback();
       return fail_batch("timing_analysis_unavailable:" + detail);
     }
-    warnCombinationalLoopIfPresent(*context);
+    WarnFastStaCombinationalLoop(*context);
     if (require_power && !FastStaPower::update(*context)) {
       rollback_fallback();
       return fail_batch("power_analysis_unavailable:" + context->clock_name);
@@ -639,7 +633,7 @@ auto FastSTA::buildContextImpl(const FastStaBuildInput& input, std::optional<Fas
   if (input.release_timing_graph) {
     input.release_timing_graph();
   }
-  auto context = std::make_shared<FastStaContext>(std::move(build.context).value());
+  auto context = MakeFastStaContextWithPolicy(std::move(build.context).value(), RequestedTimingPolicy(input));
   context->driver_response_memo = _contexts->driver_response_memo;
   if (authority != nullptr) {
     FastStaBuilder::projectResidentClockBridges(*context, *authority, input.committed_design);
@@ -653,7 +647,7 @@ auto FastSTA::buildContextImpl(const FastStaBuildInput& input, std::optional<Fas
   // A combinational loop is a netlist defect, not an analysis failure: the
   // loop-closing edges were disabled so propagation on the acyclic remainder
   // is well defined. Surface it because timing inside the loop is undefined.
-  warnCombinationalLoopIfPresent(*context);
+  WarnFastStaCombinationalLoop(*context);
   if (input.require_power || input.optional_power) {
     if (!FastStaPower::update(*context) && input.require_power) {
       return FastStaBuildResult{.failure_reason = "power_analysis_unavailable:" + context->clock_name};
@@ -794,15 +788,17 @@ auto FastSTA::synchronizeClockContextImpl(FastStaContextId pending_id, const Fas
         return {.failure_reason = analysis.diagnostic};
       }
     }
+    context->built_timing_policy = RequestedTimingPolicy(input);
     return {.context_id = pending_id, .failure_reason = {}};
   }
-  return synchronizeClockContextBuild(pending_id, *context, input,
-                                      {.route_source_context = route_source_context,
-                                       .inspect_paths = inspect_paths,
-                                       .defer_logic_until_commit = defer_logic_until_commit,
-                                       .captured_routes = captured_routes,
-                                       .last_route_owner = last_route_owner,
-                                       .shared_logic_source = shared_logic_source});
+  return RecordSynchronizedTimingPolicy(*context, input,
+                                        synchronizeClockContextBuild(pending_id, *context, input,
+                                                                     {.route_source_context = route_source_context,
+                                                                      .inspect_paths = inspect_paths,
+                                                                      .defer_logic_until_commit = defer_logic_until_commit,
+                                                                      .captured_routes = captured_routes,
+                                                                      .last_route_owner = last_route_owner,
+                                                                      .shared_logic_source = shared_logic_source}));
 }
 auto FastSTA::makeClockScopeHandle(FastStaContextId owner, std::size_t scope) -> FastStaContextId
 {

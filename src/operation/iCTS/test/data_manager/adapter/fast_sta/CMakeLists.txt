@@ -14,6 +14,8 @@ icts_add_test_executable(
     ${ICTS_TEST}/data_manager/adapter/fast_sta/FastSTAConcurrencyTest.cc
     ${ICTS_TEST}/data_manager/adapter/fast_sta/FastSTAMultiOutputClockCellTest.cc
     ${ICTS_TEST}/data_manager/adapter/fast_sta/FastSTADiagnosticTest.cc
+    ${ICTS_TEST}/data_manager/adapter/fast_sta/FastSTAHoldCoiTest.cc
+    ${ICTS_TEST}/data_manager/PostIcgTransactionTest.cc
   LIBS
     icts_source_data_manager_adapter_fast_sta
     icts_source_data_manager_adapter_sdc

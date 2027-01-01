@@ -69,7 +69,7 @@ inline constexpr std::array<std::string_view, 6> kCheckpoints{"Initial", "Electr
 
 auto ClockSlewLimitByEdge(const Config&, const SdcClockData&, const std::string&) -> std::array<double, 2>;
 auto captureClockPaths(DataManager&, const Design&, const ClockLayout&, decltype(ClockOptContext::path_limits)&, ScopedFastStaContext&,
-                       FastStaGateBatch* = nullptr) -> void;
+                       FastStaGateBatch* = nullptr, ScopedFastStaContext* = nullptr) -> void;
 auto collect(DataManager&, const Design&, const ClockLayout&, ClockOptContext&, ScopedFastStaContext&, std::optional<FastStaContextId> = {},
              const std::unordered_set<std::string>* = nullptr, const std::vector<ClockEvalState>* = nullptr, const RouteLoads* = nullptr,
              std::vector<bool>* = nullptr) -> std::optional<std::vector<ClockEvalState>>;
@@ -80,6 +80,7 @@ auto reportCheckpointDepth(const Design&, const ClockEvalState&, std::string_vie
 auto writeCapacitance(const std::filesystem::path&, const Design&, const ClockLayout&, const std::vector<ClockEvalState>&) -> bool;
 auto captureFacts(DataManager&, ClockPlacementCache*) -> std::optional<ClockOptContext>;
 auto countViolations(const std::vector<ClockEvalState>&) -> std::size_t;
+auto countPlacementOnlyEdits(const Design&) -> std::size_t;
 auto allLegal(const std::vector<ClockEvalState>&) -> bool;
 auto reportResidualViolations(const std::vector<ClockEvalState>&) -> void;
 auto lateRiseSkew(const ClockEvalState&) -> std::optional<double>;

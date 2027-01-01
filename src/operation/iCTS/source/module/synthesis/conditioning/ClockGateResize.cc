@@ -1,3 +1,19 @@
+// ***************************************************************************************
+// Copyright (c) 2023-2025 Peng Cheng Laboratory
+// Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences
+// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+//
+// iEDA is licensed under Mulan PSL v2.
+// You can use this software according to the terms and conditions of the Mulan PSL v2.
+// You may obtain a copy of the Mulan PSL v2 at:
+// http://license.coscl.org.cn/MulanPSL2
+//
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+// EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+// MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+//
+// See the Mulan PSL v2 for more details.
+// ***************************************************************************************
 // SPDX-License-Identifier: MulanPSL-2.0
 #include "ClockGateResize.hh"
 
@@ -34,6 +50,7 @@
 #include "synthesis/realization/BufferInsertion.hh"
 #include "synthesis/realization/ClockLayoutProjection.hh"
 #include "synthesis/realization/ClockNetlistOps.hh"
+#include "timing/FastSTAHoldCoi.hh"
 #include "utility/Utility.hh"
 
 namespace icts {
@@ -1166,57 +1183,6 @@ auto ClockGateResize::run(Wrapper& wrapper, FastSTA& sta, FastStaContextId sourc
   }
   log_summary();
   return accepted;
-}
-
-auto ClockGateResize::verifyHold(FastSTA& sta, FastStaContextId source, const SdcClockData& constraints, const Design& design, const ClockLayout& layout,
-                                 const std::string& clock_name, const std::string& net_name, std::span<const ClockGateHoldCheck> checks,
-                                 std::optional<FastStaContextId> reusable_routes, ScopedFastStaContext* verified_timing) -> bool
-{
-  const auto pending = sta.beginContextTransaction(source);
-  if (!pending.ok() || !pending.context_id) {
-    return false;
-  }
-  ScopedFastStaContext transaction(&sta, *pending.context_id);
-  if (!sta.synchronizeClockContext(*pending.context_id,
-                                   {.clock = design.findClock(clock_name, net_name),
-                                    .constraints = &constraints,
-                                    .require_power = false,
-                                    .committed_design = &design,
-                                    .committed_layout = &layout,
-                                    .propagate_all_clocks = true,
-                                    .compact_trial_timing = true,
-                                    .optional_power = verified_timing != nullptr},
-                                   reusable_routes)
-           .ok()) {
-    return false;
-  }
-  for (const auto& check : checks) {
-    const auto after = sta.measureClockGateResize(*pending.context_id, check.target);
-    if (!after) {
-      CTSLOG.info(Loc::current(), "Clock gate measurement unavailable: output=", check.target.output_pin);
-      return false;
-    }
-    double minimum = std::numeric_limits<double>::infinity();
-    for (const auto& [relation, before] : check.minimum_slack_ns) {
-      const auto measured = after->hold_slack_ns.find(relation);
-      if (measured == after->hold_slack_ns.end()) {
-        CTSLOG.info(Loc::current(), "Clock gate relation missing: output=", check.target.output_pin, ", relation=", relation);
-        return false;
-      }
-      if (!std::isfinite(measured->second) || measured->second < before) {
-        CTSLOG.info(Loc::current(), "Clock gate hold rejected: output=", check.target.output_pin, ", relation=", relation, ", floor_ns=", before,
-                    ", slack_ns=", measured->second);
-        return false;
-      }
-      minimum = std::min(minimum, measured->second);
-    }
-    CTSLOG.info(Loc::current(), "Clock gate hold after optimization: output=", check.target.output_pin, ", checked_relations=", check.minimum_slack_ns.size(),
-                ", minimum_slack_ns=", minimum);
-  }
-  if (verified_timing != nullptr) {
-    *verified_timing = std::move(transaction);
-  }
-  return true;
 }
 
 }  // namespace icts

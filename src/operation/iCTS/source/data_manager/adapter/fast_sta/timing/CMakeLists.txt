@@ -3,6 +3,8 @@ add_library(
   STATIC
   FastSTAClockGateResize.cc
   FastSTAClockGateResizeMeasurements.cc
+  FastSTAHoldCoi.cc
+  FastSTAHoldCoiGraph.cc
   FastSTAClockPropagation.cc
   FastSTAClockDiagnostics.cc
   FastSTAConstraints.cc

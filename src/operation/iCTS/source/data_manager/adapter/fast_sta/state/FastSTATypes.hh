@@ -53,6 +53,14 @@ using FastStaNodeId = std::size_t;
 using FastStaNetId = std::size_t;
 using FastStaRcNodeId = std::size_t;
 
+struct TimingContextPolicy
+{
+  bool require_power = true;
+  bool optional_power = false;
+
+  auto operator==(const TimingContextPolicy&) const -> bool = default;
+};
+
 constexpr auto kInvalidFastStaContextId = std::numeric_limits<FastStaContextId>::max();
 constexpr auto kInvalidFastStaNodeId = std::numeric_limits<FastStaNodeId>::max();
 constexpr auto kInvalidFastStaNetId = std::numeric_limits<FastStaNetId>::max();

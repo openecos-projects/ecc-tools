@@ -65,7 +65,7 @@ auto ClockSlewLimitByEdge(const Config& config, const SdcClockData& constraints,
 }
 
 auto captureClockPaths(DataManager& manager, const Design& design, const ClockLayout& layout, decltype(ClockOptContext::path_limits)& path_limits,
-                       ScopedFastStaContext& routes, FastStaGateBatch* batch) -> void
+                       ScopedFastStaContext& routes, FastStaGateBatch* batch, ScopedFastStaContext* captured_timing) -> void
 {
   auto& sta = manager.getFastSTA();
   std::vector<FastStaClockPathCapture> captures;
@@ -86,13 +86,14 @@ auto captureClockPaths(DataManager& manager, const Design& design, const ClockLa
                              .committed_layout = &layout,
                              .propagate_all_clocks = true,
                              .use_design_clock_order = true,
-                             .collect_clock_scopes = true};
+                             .collect_clock_scopes = true,
+                             .optional_power = captured_timing != nullptr};
   };
   if (!captures.empty()) {
     captures.front().batch = batch;
-    const auto measured
-        = sta.captureAllClockPathLimits(sources.front(), input(owners.front()), routes.id(), captures,
-                                        routes.id().has_value() || (batch && batch->phase == FastStaGateBatch::Phase::kFinal) ? nullptr : &routes);
+    const auto measured = sta.captureAllClockPathLimits(
+        sources.front(), input(owners.front()), routes.id(), captures,
+        routes.id().has_value() || (batch != nullptr && batch->phase == FastStaGateBatch::Phase::kFinal) ? nullptr : &routes, captured_timing);
     for (std::size_t i = 0; i < captures.size(); ++i) {
       const auto* clock = owners[i];
       auto& limits = captures[i].limits;
@@ -556,6 +557,11 @@ auto countViolations(const std::vector<ClockEvalState>& clock_states) -> std::si
 {
   return std::accumulate(clock_states.begin(), clock_states.end(), std::size_t{0U},
                          [](std::size_t total, const ClockEvalState& clock) -> std::size_t { return total + clock.violations.total(); });
+}
+
+auto countPlacementOnlyEdits(const Design& design) -> std::size_t
+{
+  return std::ranges::count_if(design.preexisting_clock_edits().inst_edits, [](const auto& item) -> bool { return item.second.placement_only; });
 }
 
 auto allLegal(const std::vector<ClockEvalState>& clock_states) -> bool

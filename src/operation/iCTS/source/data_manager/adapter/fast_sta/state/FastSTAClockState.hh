@@ -972,28 +972,9 @@ struct FastStaContext
   std::vector<FastStaPointIndex> retained_clock_terminal_slots;
   std::vector<FastStaClockTerminalTiming> retained_clock_terminals;
   std::shared_ptr<TimingClockNames> timing_clock_names;
-  [[nodiscard]] auto timingClockIndex(const std::string& name) const -> std::uint16_t { return name.empty() ? 0U : timing_clock_names->ids.at(name); }
-  [[nodiscard]] auto indexedTimingClock(std::uint16_t id) const -> const std::string&
-  {
-    static const std::string empty;
-    return id == 0U ? empty : *timing_clock_names->names.at(id);
-  }
-  auto timingClockName(const std::string& name) -> const std::string*
-  {
-    if (name.empty()) {
-      return nullptr;
-    }
-    if (!timing_clock_names) {
-      timing_clock_names = std::make_shared<TimingClockNames>();
-    }
-    auto& index = *timing_clock_names;
-    if (const auto found = index.ids.find(name); found != index.ids.end()) {
-      return &found->first;
-    }
-    const auto [entry, inserted] = index.ids.try_emplace(name, index.names.size());
-    index.names.push_back(&entry->first);
-    return &entry->first;
-  }
+  [[nodiscard]] auto timingClockIndex(const std::string& name) const -> std::uint16_t;
+  [[nodiscard]] auto indexedTimingClock(std::uint16_t id) const -> const std::string&;
+  auto timingClockName(const std::string& name) -> const std::string*;
   using PinModelKey = std::tuple<FastStaSymbolId, FastStaSymbolId, FastStaSymbolId, FastStaSymbolId, FastStaPinCaps, double, double>;
   std::shared_ptr<FastStaSymbols> symbols;
   std::shared_ptr<std::map<PinModelKey, FastStaPinModel>> pin_models;
@@ -1114,7 +1095,7 @@ struct FastStaContext
   std::unordered_map<FastStaNodeId, FastStaRouteTerminal> route_source_nodes;
   std::vector<FastStaNet> nets;
   std::vector<std::shared_ptr<const void>> signal_rc_storage;
-  [[nodiscard]] auto netLoads(const FastStaNet& net) const -> std::span<const FastStaNodeId> { return net.loads(logicGraph().signal_net_loads); }
+  [[nodiscard]] auto netLoads(const FastStaNet& net) const -> std::span<const FastStaNodeId>;
   std::unordered_map<std::string, FastStaNodeId> node_id_by_name;
   std::shared_ptr<FastStaLivePins> live_pins;
   [[nodiscard]] auto findNodeId(const std::string& name) const -> FastStaNodeId;
@@ -1133,6 +1114,7 @@ struct FastStaContext
   bool timing_valid = false;
   bool logic_tags_valid = false;
   bool power_valid = false;
+  std::optional<TimingContextPolicy> built_timing_policy;
   // Clock-only candidate propagation is usable for skew/electrical screening;
   // a complete timing publication still requires FastStaTiming::update.
   bool clock_timing_valid = false;
@@ -1172,13 +1154,7 @@ struct FastStaContext
     }
     return nodes.at(id);
   }
-  [[nodiscard]] auto initialNodeState(FastStaNodeId id) const -> InitialNodeState
-  {
-    if (const auto found = initial_clock_nodes.find(id); found != initial_clock_nodes.end()) {
-      return found->second;
-    }
-    return {nodes[id].kind, nodes[id].domain};
-  }
+  [[nodiscard]] auto initialNodeState(FastStaNodeId id) const -> InitialNodeState;
   auto editClockDomainNode(FastStaNodeId id) -> FastStaNode&
   {
     auto& node = editPreparedNode(id);

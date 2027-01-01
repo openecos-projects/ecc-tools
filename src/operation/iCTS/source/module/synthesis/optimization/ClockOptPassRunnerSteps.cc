@@ -24,6 +24,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <string_view>
@@ -39,6 +40,7 @@
 #include "Utility.hh"
 #include "config/Config.hh"
 #include "data_manager/DataManager.hh"
+#include "data_manager/PostIcgTransaction.hh"
 #include "design/Clock.hh"
 #include "design/ClockLayout.hh"
 #include "design/Design.hh"
@@ -95,6 +97,14 @@ class PassRunnerTransaction
   using Phase = FastStaGateBatch::Phase;
   using Proposal = ClockOptProposal;
 
+  struct GateTrialFallbackState
+  {
+    std::unique_ptr<Design> design;
+    ClockLayout layout;
+    decltype(ClockOptContext::path_limits) path_limits;
+    ScopedFastStaContext routes;
+  };
+
   DataManager& manager_;
   std::unique_ptr<Design>& retained_design_;
   ClockLayout& layout_;
@@ -128,6 +138,7 @@ class PassRunnerTransaction
   std::filesystem::path statistics_dir_;
   ClockOptTrialState::PeerFn apply_peers_;
   std::function<bool(std::size_t)> combine_pin_access_;
+  double final_target_ns_ = 0.0;
   ClockOptTrialState::RouteLoadFn routed_loads_;
   ClockOptTrialState::RecordAreaFn record_area_;
   ClockOptTrialState::WitnessFn setup_witnesses_;
@@ -136,11 +147,9 @@ class PassRunnerTransaction
   std::unique_ptr<ClockOptTrialState> trial_;
   std::unique_ptr<ClockOptPassState> pass_;
   std::vector<ClockCheckpoint> history_;
-  std::unique_ptr<Design> gate_trial_fallback_design_;
-  ClockLayout gate_trial_fallback_layout_;
-  decltype(ClockOptContext::path_limits) gate_trial_fallback_path_limits_;
-  ScopedFastStaContext gate_trial_fallback_routes_;
   bool gate_trial_fell_back_ = false;
+  std::optional<PostIcgTransaction> post_icg_transaction_;
+  std::size_t archived_nets_ = 0U;
 
   auto prepareInputs() -> std::optional<OptimizationSummary>
   {
@@ -150,6 +159,9 @@ class PassRunnerTransaction
     const auto& edits = retained_design_->preexisting_clock_edits();
     if (edits.gate_resizes.empty())
       return std::nullopt;
+    post_icg_transaction_.emplace(manager_.getDesignGeneration(), manager_.getTimingContextPolicy());
+    if (!post_icg_transaction_->begin())
+      return makeFailureSummary("post_icg_transaction_begin_failed");
     std::unordered_set<std::string> gates;
     for (const auto& receipt : edits.gate_resizes)
       gates.insert(receipt.gate);
@@ -165,10 +177,29 @@ class PassRunnerTransaction
     captureClockPaths(manager_, *original, projection, path_limits_, routes, &batch_);
     if (path_limits_.size() != original->get_clocks().size())
       return makeFailureSummary("unified_opt_original_gate_timing");
-    gate_trial_fallback_design_ = std::move(original);
-    gate_trial_fallback_layout_ = std::move(projection);
-    gate_trial_fallback_path_limits_ = std::move(path_limits_);
-    gate_trial_fallback_routes_ = std::move(routes);
+    auto fallback = std::make_shared<GateTrialFallbackState>(
+        GateTrialFallbackState{std::move(original), std::move(projection), std::move(path_limits_), std::move(routes)});
+    const auto& current_edits = retained_design_->preexisting_clock_edits();
+    if (!post_icg_transaction_->stageIfChanged("inst_delta", std::to_string(fallback->design->get_insts().size()),
+                                               std::to_string(retained_design_->get_insts().size()))
+        || !post_icg_transaction_->stageIfChanged("pin_delta", std::to_string(fallback->design->get_pins().size()),
+                                                  std::to_string(retained_design_->get_pins().size()))
+        || !post_icg_transaction_->stageIfChanged("net_delta", std::to_string(fallback->design->get_nets().size()),
+                                                  std::to_string(retained_design_->get_nets().size()))
+        || !post_icg_transaction_->stageIfChanged("layout_delta", std::to_string(fallback->layout.get_clocks().size()),
+                                                  std::to_string(layout_.get_clocks().size()))
+        || !post_icg_transaction_->stageIfChanged("receipt_delta", std::to_string(current_edits.gate_resizes.size()), std::to_string(edits.gate_resizes.size()))
+        || !post_icg_transaction_->stageRollbackActions(
+            [this, fallback]() -> bool {
+              retained_design_ = std::move(fallback->design);
+              layout_ = std::move(fallback->layout);
+              path_limits_ = std::move(fallback->path_limits);
+              captured_routes_ = std::move(fallback->routes);
+              return true;
+            },
+            [fallback]() mutable -> void { fallback.reset(); })) {
+      return makeFailureSummary("post_icg_transaction_stage_failed");
+    }
     path_limits_.clear();
     batch_.phase = Phase::kTrial;
     return std::nullopt;
@@ -270,12 +301,8 @@ class PassRunnerTransaction
     };
     if (!RunClockGateTrial(*retained_design_, layout_, manager_.getDesign(), manager_.getWrapper(), placement_cache_, before_gate_resizes_,
                            manager_.getConfig().get_buffer_types(), batch_, capture)) {
-      if (gate_trial_fallback_design_ != nullptr) {
+      if (post_icg_transaction_.has_value() && post_icg_transaction_->restoreStagedState()) {
         CTSLOG.warn(Loc::current(), "Clock gate trial rejected; restoring pre-resize legal clock tree");
-        retained_design_ = std::move(gate_trial_fallback_design_);
-        layout_ = std::move(gate_trial_fallback_layout_);
-        path_limits_ = std::move(gate_trial_fallback_path_limits_);
-        captured_routes_ = std::move(gate_trial_fallback_routes_);
         if (placement_cache_ && !placement_cache_->refreshOccupied(*retained_design_, manager_.getWrapper())) {
           return makeFailureSummary("unified_opt_original_gate_placement");
         }
@@ -291,10 +318,8 @@ class PassRunnerTransaction
         return makeFailureSummary("unified_opt_clock_path_capture_unavailable");
       }
     }
-    gate_trial_fallback_design_.reset();
-    gate_trial_fallback_layout_.reset();
-    gate_trial_fallback_path_limits_.clear();
-    gate_trial_fallback_routes_.reset();
+    if (post_icg_transaction_.has_value())
+      post_icg_transaction_->releaseStagedState();
     if (before_gate_resizes_)
       before_gate_resizes_->originals.clear();
     Monitor facts_monitor;
@@ -394,8 +419,16 @@ class PassRunnerTransaction
         const auto& [name, net] = entry.first;
         const auto source = manager_.getClockTimingContext(name, net);
         return source
-               && ClockGateResize::verifyHold(manager_.getFastSTA(), *source, manager_.getTimingConstraints(), design, projection, name, net, entry.second,
-                                              routes.id(), gate_checks_.size() == 1U && retained.size() == 1U ? timing : nullptr);
+               && ClockGateResize::verifyHold(manager_.getFastSTA(),
+                                              {.source = *source,
+                                               .constraints = manager_.getTimingConstraints(),
+                                               .design = design,
+                                               .layout = projection,
+                                               .clock_name = name,
+                                               .net_name = net,
+                                               .checks = entry.second,
+                                               .reusable_routes = routes.id(),
+                                               .verified_timing = gate_checks_.size() == 1U && retained.size() == 1U ? timing : nullptr});
       });
     };
     preserves_setup_ = [&](Checkpoint checkpoint, const std::vector<ClockEvalState>& proposed) {
@@ -522,8 +555,8 @@ class PassRunnerTransaction
     }
     auto& retained = retained_.value();
     if (!manager_.getConfig().get_enable_clock_gate_resize() || gate_trial_fell_back_ || !allLegal(retained)
-        || !retained_design_->preexisting_clock_edits().gate_resizes.empty() || before_gate_resizes_ == nullptr
-        || placement_cache_ == nullptr || resized_clocks_ == nullptr) {
+        || !retained_design_->preexisting_clock_edits().gate_resizes.empty() || before_gate_resizes_ == nullptr || placement_cache_ == nullptr
+        || resized_clocks_ == nullptr) {
       return std::nullopt;
     }
     return runPreCp2GateResize(manager_, retained_design_, layout_, placement_cache_, before_gate_resizes_, resized_clocks_, retained_context_, retained_,
@@ -597,8 +630,6 @@ class PassRunnerTransaction
     }
     if (before_gate_resizes_)
       before_gate_resizes_->routes.reset();
-    if (final_timing_)
-      final_timing_->reset();
     return true;
   }
 
@@ -642,29 +673,42 @@ class PassRunnerTransaction
             batch_.holds.emplace(key, slack);
         }
       }
-      path_limits_.clear();
-      captureClockPaths(manager_, *retained_design_, layout_, path_limits_, retained_context_, &batch_);
-      return path_limits_.size() == retained.size();
+      return true;
     };
     if (!VerifyClockCheckpoints(retained_design_, layout_, history_, verify))
       return makeFailureSummary("unified_opt_whole_tree_timing_failed");
-    history_.clear();
-    progress_.clear();
-    facts.path_limits.clear();
-    CTSLOG.info(Loc::current(), "Retained row shifts: cells=",
-                std::ranges::count_if(retained_design_->preexisting_clock_edits().inst_edits, [](const auto& item) { return item.second.placement_only; }));
+    final_target_ns_ = facts.environment.target_ns;
+    if (balancing_cells_ != nullptr)
+      *balancing_cells_ = std::move(facts.balancing_cells);
     if (!verifyPlacement(*retained_design_, manager_.getWrapper()).valid)
       return makeFailureSummary("unified_opt_final_placement_invalid");
-    return validateFinalGatePlacement();
+    if (const auto placement_failure = validateFinalGatePlacement(); placement_failure.has_value())
+      return placement_failure;
+    archived_nets_ = 0U;
+    for (const auto& clock : layout_.get_clocks())
+      archived_nets_ += clock.nets.size();
+    if (final_routes_ != nullptr)
+      final_routes_->reset();
+    path_limits_.clear(), facts.path_limits.clear(), facts.routing.reset(), trial_.reset(), pass_.reset(), history_.clear(), progress_.clear();
+    if (placement_cache_ != nullptr)
+      placement_cache_->release(), placement_cache_ = nullptr;
+    retained_context_.reset(), (void) Utility::releaseMemory();
+    captureClockPaths(manager_, *retained_design_, layout_, path_limits_, retained_context_, &batch_, final_timing_);
+    if (path_limits_.size() != retained.size())
+      return makeFailureSummary("unified_opt_final_timing_context_unavailable");
+    CTSLOG.info(Loc::current(), "Retained row shifts: cells=", countPlacementOnlyEdits(*retained_design_));
+    return std::nullopt;
   }
 
   auto finalizeResult() -> OptimizationSummary
   {
-    if (!retained_.has_value() || !facts_.has_value()) {
+    if (!retained_.has_value()) {
       return makeFailureSummary("unified_opt_final_state_unavailable");
     }
+    if (post_icg_transaction_.has_value() && !post_icg_transaction_->commit(manager_.getTimingContextPolicy())) {
+      return makeFailureSummary("post_icg_transaction_commit_failed");
+    }
     auto& retained = retained_.value();
-    auto& facts = facts_.value();
     reportGateResizeResult();
     ClockElectricalViolations electrical_violations;
     for (const auto& clock : retained) {
@@ -680,24 +724,31 @@ class PassRunnerTransaction
                    electrical_violations.slew, "/", electrical_violations.fanout, ", route_cap_violations=", electrical_violations.routed,
                    ", continuing CTS synthesis commit and export");
     }
-    auto clock_timing = reportOptimizationResult(*retained_design_, retained, initial_skews_, facts.environment.target_ns);
+    auto clock_timing = reportOptimizationResult(*retained_design_, retained, initial_skews_, final_target_ns_);
     if (!writeCapacitance(statistics_dir_ / "clock_final_capacitance.tsv", *retained_design_, layout_, retained)) {
       CTSLOG.warn(Loc::current(), "Unified optimization final capacitance report unavailable");
     }
     const auto optimized_clock_count = static_cast<std::size_t>(std::count(clock_optimized_.begin(), clock_optimized_.end(), true));
     const auto clock_count = retained.size();
-    if (balancing_cells_ != nullptr)
-      *balancing_cells_ = std::move(facts.balancing_cells);
+    retained_context_.reset();
     retained_.reset();
     facts_.reset();
-    std::size_t archived_nets = 0U;
-    if (final_routes_ != nullptr) {
-      if (const auto id = retained_context_.id())
-        archived_nets = manager_.getFastSTA().extractClockProposalRoutes(*id, *retained_design_, layout_);
-      *final_routes_ = std::move(retained_context_);
+    trial_.reset();
+    pass_.reset();
+    history_.clear();
+    progress_.clear();
+    if (placement_cache_ != nullptr)
+      placement_cache_->release();
+    if (final_timing_ != nullptr) {
+      if (retained_design_->get_clocks().size() == 1U) {
+        if (!manager_.adoptOrPrepareVerifiedTimingContext(*retained_design_, layout_, *final_timing_))
+          return makeFailureSummary("unified_opt_final_timing_context_unavailable");
+      } else {
+        final_timing_->reset();
+      }
     }
     const auto memory = Utility::releaseMemory();
-    CTSLOG.info(Loc::current(), "CTS after optimization release: archived_nets=", archived_nets, ", rss_before_trim_mib=", memory.rss_before_mb,
+    CTSLOG.info(Loc::current(), "CTS after optimization release: archived_nets=", archived_nets_, ", rss_before_trim_mib=", memory.rss_before_mb,
                 ", rss_after_trim_mib=", memory.rss_after_mb);
     return OptimizationSummary{.success = true,
                                .optimized = true,
