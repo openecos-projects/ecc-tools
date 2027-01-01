@@ -726,5 +726,54 @@ TEST_F(ClockGateTrialTest, OptimizeClockTreeFallsBackNonFatallyWhenResizedGateCa
   EXPECT_TRUE(draft->preexisting_clock_edits().gate_resizes.empty());
 }
 
+TEST_F(ClockGateTrialTest, VerifyClockCheckpointsRollsBackToEarlierPassingSnapshot)
+{
+  auto make_snapshot = [](const std::string& marker) {
+    auto design = std::make_unique<Design>();
+    design->makeInst(marker);
+    ClockLayout layout;
+    layout.ensureClock(marker, marker + "_net", 0U);
+    return std::pair{std::move(design), std::move(layout)};
+  };
+
+  auto [current, layout] = make_snapshot("cp6_polish");
+  auto [cp4_design, cp4_layout] = make_snapshot("cp4_power_area");
+  auto [cp1_design, cp1_layout] = make_snapshot("cp1_initial");
+  std::vector<ClockCheckpoint> history;
+  history.push_back({0U, std::move(cp1_design), std::move(cp1_layout)});
+  history.push_back({3U, std::move(cp4_design), std::move(cp4_layout)});
+
+  std::vector<std::string> attempted;
+  const bool ok = VerifyClockCheckpoints(current, layout, history, [&]() {
+    const auto name = layout.get_clocks().front().clock_name;
+    attempted.push_back(name);
+    return name == "cp4_power_area";
+  });
+
+  EXPECT_TRUE(ok);
+  EXPECT_EQ(attempted, (std::vector<std::string>{"cp6_polish", "cp4_power_area"}));
+  ASSERT_NE(current->findInst("cp4_power_area"), nullptr);
+  EXPECT_EQ(layout.get_clocks().front().clock_name, "cp4_power_area");
+  EXPECT_EQ(history.size(), 1U);
+}
+
+TEST_F(ClockGateTrialTest, OptimizeClockTreePopulatesVerifiedFinalTimingContext)
+{
+  initSession({"BUF_X1"}, /*max_cap=*/0.15);
+  std::unique_ptr<Design> draft;
+  ClockLayout layout;
+  ClockPlacementCache cache;
+  auto* shared_buf = prepareResizedDraft(draft, layout, cache, /*lock_shared_buf=*/true);
+  ASSERT_NE(shared_buf, nullptr);
+
+  ClockGateResizeBaseline baseline;
+  std::vector<std::pair<std::string, std::string>> resized_clocks;
+  ScopedFastStaContext final_timing;
+  const auto summary = OptimizeClockTree(CTSDM, draft, layout, false, nullptr, &cache, nullptr, &baseline, &resized_clocks, &final_timing);
+
+  EXPECT_TRUE(summary.success) << "reason=" << summary.reason;
+  EXPECT_TRUE(final_timing.id().has_value());
+}
+
 }  // namespace
 }  // namespace icts::optimization

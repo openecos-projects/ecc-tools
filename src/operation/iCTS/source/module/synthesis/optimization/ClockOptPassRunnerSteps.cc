@@ -649,8 +649,11 @@ class PassRunnerTransaction
     clock_optimized_ = std::move(saved.optimized);
     facts.balancing_cells = std::move(saved.balancing);
     retained_context_.reset();
-    if (placement_cache_ && !placement_cache_->refreshOccupied(*retained_design_, manager_.getWrapper()))
-      return false;
+    if (placement_cache_) {
+      if (!placement_cache_->refreshOccupied(*retained_design_, manager_.getWrapper()))
+        return false;
+      facts.environment.placement = placement_cache_->preparedOccupied(manager_.getWrapper());
+    }
     retained_ = collect(manager_, *retained_design_, layout_, facts, retained_context_);
     return retained_ && allLegal(*retained_);
   }
@@ -660,13 +663,19 @@ class PassRunnerTransaction
     if (!retained_.has_value() || !facts_.has_value()) {
       return makeFailureSummary("unified_opt_whole_tree_timing_failed");
     }
-    auto& retained = retained_.value();
     auto& facts = facts_.value();
+    if (final_routes_ != nullptr)
+      final_routes_->reset();
+    trial_.reset();
+    pass_.reset();
     const auto verify = [&]() {
       if (progress_.size() != history_.size() && !restoreHistoryStateWithProgress())
         return false;
       if (retained_context_.id())
         manager_.getFastSTA().extractClockProposalRoutes(*retained_context_.id(), *retained_design_, layout_);
+      retained_context_.reset();
+      if (final_timing_ != nullptr)
+        final_timing_->reset();
       batch_.phase = Phase::kFinal;
       batch_.holds.clear();
       for (const auto& [clock, checks] : gate_checks_) {
@@ -675,29 +684,36 @@ class PassRunnerTransaction
             batch_.holds.emplace(key, slack);
         }
       }
-      return true;
+      path_limits_.clear();
+      (void) Utility::releaseMemory();
+      captureClockPaths(manager_, *retained_design_, layout_, path_limits_, retained_context_, &batch_, final_timing_);
+      return retained_.has_value() && path_limits_.size() == retained_->size();
     };
-    if (!VerifyClockCheckpoints(retained_design_, layout_, history_, verify))
+    if (!VerifyClockCheckpoints(retained_design_, layout_, history_, verify)) {
+      if (final_timing_ != nullptr)
+        final_timing_->reset();
       return makeFailureSummary("unified_opt_whole_tree_timing_failed");
+    }
     final_target_ns_ = facts.environment.target_ns;
     if (balancing_cells_ != nullptr)
       *balancing_cells_ = std::move(facts.balancing_cells);
-    if (!verifyPlacement(*retained_design_, manager_.getWrapper()).valid)
+    if (!verifyPlacement(*retained_design_, manager_.getWrapper()).valid) {
+      if (final_timing_ != nullptr)
+        final_timing_->reset();
       return makeFailureSummary("unified_opt_final_placement_invalid");
-    if (const auto placement_failure = validateFinalGatePlacement(); placement_failure.has_value())
+    }
+    if (const auto placement_failure = validateFinalGatePlacement(); placement_failure.has_value()) {
+      if (final_timing_ != nullptr)
+        final_timing_->reset();
       return placement_failure;
+    }
     archived_nets_ = 0U;
     for (const auto& clock : layout_.get_clocks())
       archived_nets_ += clock.nets.size();
-    if (final_routes_ != nullptr)
-      final_routes_->reset();
-    path_limits_.clear(), facts.path_limits.clear(), facts.routing.reset(), trial_.reset(), pass_.reset(), history_.clear(), progress_.clear();
+    path_limits_.clear(), facts.path_limits.clear(), facts.routing.reset(), history_.clear(), progress_.clear();
     if (placement_cache_ != nullptr)
       placement_cache_->release(), placement_cache_ = nullptr;
     retained_context_.reset(), (void) Utility::releaseMemory();
-    captureClockPaths(manager_, *retained_design_, layout_, path_limits_, retained_context_, &batch_, final_timing_);
-    if (path_limits_.size() != retained.size())
-      return makeFailureSummary("unified_opt_final_timing_context_unavailable");
     CTSLOG.info(Loc::current(), "Retained row shifts: cells=", countPlacementOnlyEdits(*retained_design_));
     return std::nullopt;
   }
