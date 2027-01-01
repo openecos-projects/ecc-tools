@@ -89,6 +89,7 @@ class IecoSta final : public sta::Sta {
 
   // Match Sta::slack's level-bounded update for a non-cached pin query.
   using sta::Sta::findRequired;
+  using sta::Sta::idealClockMode;
 
   IecoStaReport* iecoReport() const { return ieco_report_; }
 
@@ -457,7 +458,7 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
   bool validateLiveInstOrDetach(InstId iid);
   bool syncDesignDeltaToSta(const std::unordered_set<InstId>& extra_insts,
                             const std::unordered_set<NetId>& extra_nets,
-                            bool record_in_trial);
+                            bool record_in_trial, bool allow_fast_swap = true);
   void syncAllDirtyParasiticsToSta(const std::unordered_set<NetId>& extra_nets,
                                    std::unordered_set<NetId>& rc_changed_nets);
   void applyNetRcTreeToParasitics(NetId nid, int corner_idx, sta::Parasitics* parasitics);

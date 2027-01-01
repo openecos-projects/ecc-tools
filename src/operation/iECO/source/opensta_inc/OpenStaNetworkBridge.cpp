@@ -12,7 +12,9 @@
 #include "sta/GraphDelayCalc.hh"
 #include "sta/Network.hh"
 #include "sta/PortDirection.hh"
+#include "sta/Sequential.hh"
 #include "sta/TimingArc.hh"
+#include "sta/TimingRole.hh"
 
 namespace ieco {
 
@@ -57,6 +59,36 @@ sta::PortDirection* toStaPortDir(PinDir d) {
     case PinDir::kInout: return sta::PortDirection::bidirect();
     default: return sta::PortDirection::unknown();
   }
+}
+
+bool cellHasLatchOrStatetable(const sta::LibertyCell* cell) {
+  if (!cell || cell->statetable()) return true;
+  for (const auto& seq : cell->sequentials()) {
+    if (!seq.isRegister()) return true;
+  }
+  for (const auto* arcs : cell->timingArcSets()) {
+    const auto* role = arcs ? arcs->role() : nullptr;
+    if (role && (role->isLatchDtoQ() || role == sta::TimingRole::latchEnToQ() ||
+                 role == sta::TimingRole::latchSetup() || role == sta::TimingRole::latchHold())) {
+      return true;
+    }
+  }
+  sta::LibertyCellPortBitIterator ports(cell);
+  while (ports.hasNext()) {
+    const auto* port = ports.next();
+    if (port && port->isLatchData()) return true;
+  }
+  return false;
+}
+
+bool libertyPortCapsEqual(const sta::LibertyPort* a, const sta::LibertyPort* b) {
+  if (!a || !b) return false;
+  for (const auto* rf : {sta::RiseFall::rise(), sta::RiseFall::fall()}) {
+    for (const auto* mm : {sta::MinMax::min(), sta::MinMax::max()}) {
+      if (a->capacitance(rf, mm) != b->capacitance(rf, mm)) return false;
+    }
+  }
+  return true;
 }
 
 // OpenSTA's equivalent-cell edit updates arc sets leaving input pins.
@@ -369,7 +401,7 @@ bool OpenStaIncBackend::validateLiveInstOrDetach(InstId iid) {
 
 bool OpenStaIncBackend::syncDesignDeltaToSta(const std::unordered_set<InstId>& extra_insts,
                                              const std::unordered_set<NetId>& extra_nets,
-                                             bool record_in_trial) {
+                                             bool record_in_trial, bool allow_fast_swap) {
   if (!attached_ || !sta_ || !concrete_net_ || !top_inst_) return false;
 
   const size_t prev_inst_slots = inst_to_sta_.size();
@@ -823,20 +855,30 @@ bool OpenStaIncBackend::syncDesignDeltaToSta(const std::unordered_set<InstId>& e
       sta::Cell* target_cell = concrete_net_->cell(target_lcell);
       const bool same_ports = portsMatch(cur_cell, target_cell);
       if (same_ports) {
-        // Fast non-polluting in-place equiv-cell swap during speculative combinational trials:
-        // updates ConcreteNetwork cell + internal edge TimingArcSets WITHOUT polluting
-        // OpenSTA's Search arrival/required invalidation queues or deleting PiElmore on
-        // huge (>32-pin) input nets! On commit, commitFastEquivSwapInvalidations() issues
-        // exact OpenSTA invalidation ONCE for the winning cell.
+        // Defer Search invalidation for equivalent logic and edge-triggered FFs.
+        // Clock sources and transparent storage need the normal replacement path.
         const MasterId prev_mid = synced_inst_master_[iid];
         sta::LibertyCell* from_lcell = concrete_net_->libertyCell(sinst);
+        auto drives_clock = [&] {
+          for (PinId pid : design_.instPins(iid)) {
+            const PinDir dir = design_.pinDir(pid);
+            if ((dir == PinDir::kOutput || dir == PinDir::kInout) &&
+                isClockNetEffective(design_.pinNet(pid))) return true;
+          }
+          return false;
+        };
         bool did_fast_swap = false;
-        if (record_in_trial && !trial_stack_.empty() && sta_->graph() &&
-            !isMasterSequential(cur_mid) && !isMasterSequential(prev_mid) &&
-            from_lcell && sta::equivCellsArcs(from_lcell, target_lcell) &&
+        if (allow_fast_swap && record_in_trial && !trial_stack_.empty() && sta_->graph() &&
+            !isMasterMacro(cur_mid) && !isMasterMacro(prev_mid) &&
+            !isMasterClockGating(cur_mid) && !isMasterClockGating(prev_mid) &&
+            from_lcell && !from_lcell->isMacro() && !target_lcell->isMacro() &&
+            !from_lcell->isClockGate() && !target_lcell->isClockGate() &&
+            !cellHasLatchOrStatetable(from_lcell) && !cellHasLatchOrStatetable(target_lcell) &&
+            sta::equivCellsArcs(from_lcell, target_lcell) &&
             !(has_generated_clocks_ && genclk_cache_.valid &&
-              genclk_cache_.any_propagated_genclk &&
-              (instTouchesGenclks(sinst) || instAffectsPropagatedGenclk(sinst)))) {
+              (instTouchesGenclks(sinst) ||
+               (genclk_cache_.any_propagated_genclk && instAffectsPropagatedGenclk(sinst)))) &&
+            !instOwnsClockDefinitionPin(sinst) && !instHasPinClockAnnotation(sinst) && !drives_clock()) {
           auto& tf = trial_stack_.back();
           bool already_recorded = false;
           for (const auto& sw : tf.fast_equiv_swaps) {
@@ -1147,6 +1189,11 @@ bool OpenStaIncBackend::applyFastEquivSwapInPlace(InstId iid, sta::Instance* sin
       const NetId nid = design_.pinNet(pid);
       if (nid == kInvalidId || !design_.isNetAlive(nid) || isClockNetEffective(nid)) continue;
       if (design_.netPins(nid).size() > 32) continue;
+      // Link-port equality alone cannot establish equal loads across separate libraries.
+      if (!dual_corner_ && config_.link_lib_paths.empty()) {
+        const auto* port = concrete_net_->libertyPort(pin_to_sta_[pid]);
+        if (port && libertyPortCapsEqual(from_lcell->findLibertyPort(port->name()), port)) continue;
+      }
       invalidateCachedElmore(nid);
     }
   }
@@ -1155,6 +1202,8 @@ bool OpenStaIncBackend::applyFastEquivSwapInPlace(InstId iid, sta::Instance* sin
 
 void OpenStaIncBackend::commitFastEquivSwapInvalidations(const TrialFrame& frame) {
   if (!sta_ || frame.fast_equiv_swaps.empty()) return;
+  // The SDC may propagate clocks independently of propagate_all_clocks.
+  const bool ideal_mode = !propagated_clock_ && sta_->idealClockMode();
   for (const auto& sw : frame.fast_equiv_swaps) {
     if (!design_.isInstAlive(sw.iid) || sw.iid >= inst_to_sta_.size() ||
         inst_to_sta_[sw.iid] != sw.sinst) {
@@ -1162,18 +1211,20 @@ void OpenStaIncBackend::commitFastEquivSwapInvalidations(const TrialFrame& frame
     }
     invalidateGenclksIfInstOrPropCapTouched(sw.sinst);
     for (PinId pid : design_.instPins(sw.iid)) {
-      if (pid >= pin_to_sta_.size() || !pin_to_sta_[pid]) continue;
+      if (!design_.isPinAlive(pid) || pid >= pin_to_sta_.size() || !pin_to_sta_[pid]) continue;
       sta::Pin* spin = pin_to_sta_[pid];
       const PinDir dir = design_.pinDir(pid);
       if (dir == PinDir::kInput || dir == PinDir::kInout) {
         const NetId nid = design_.pinNet(pid);
-        const bool ideal_clock = nid != kInvalidId && isClockNetEffective(nid) && !propagated_clock_;
+        const bool ideal_clock = ideal_mode && nid != kInvalidId && isClockNetEffective(nid);
         if (!ideal_clock) {
           sta_->delaysInvalidFromFanin(spin);
-          invalidateCachedElmore(nid);
         }
+        invalidateCachedElmore(nid);
       }
-      if (dir == PinDir::kOutput || dir == PinDir::kInout) {
+      // Even an ideal CK launches new CK->Q delays and setup/hold or recovery/removal
+      // checks. Invalidate the pin itself also when it has no upstream driver.
+      if (dir == PinDir::kInput || dir == PinDir::kOutput || dir == PinDir::kInout) {
         sta_->delaysInvalidFrom(spin);
       }
     }

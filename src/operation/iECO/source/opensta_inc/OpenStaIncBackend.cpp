@@ -1849,8 +1849,8 @@ void OpenStaIncBackend::updateIncremental() {
   rollback_baseline_valid_ = false;
   runIncrementalUpdateImpl(/*need_requireds=*/true);
   if (!attached_) return;
-  if (dirty_insts_.empty() && dirty_nets_.empty() && sta_ && sta_->graph() && sta_->search() &&
-      sta_->search()->requiredsExist()) {
+  if (trial_stack_.empty() && dirty_insts_.empty() && dirty_nets_.empty() && sta_ &&
+      sta_->graph() && sta_->search() && sta_->search()->requiredsExist()) {
     rollback_baseline_valid_ = true;
   }
 }
@@ -2929,9 +2929,28 @@ void OpenStaIncBackend::runIncrementalUpdateImpl(bool need_requireds) {
     }
   }
 
-  if (!syncDesignDeltaToSta(extra_insts, extra_nets, /*record_in_trial=*/!trial_stack_.empty())) return;
-  if (trial_stack_.empty()) reconciled_topo_seq_ = design_.topologyMutationSeq();
-  else trial_stack_.back().synced_topo_seq = design_.topologyMutationSeq();
+  if (!syncDesignDeltaToSta(extra_insts, extra_nets, /*record_in_trial=*/!trial_stack_.empty(),
+                            /*allow_fast_swap=*/false)) return;
+  if (trial_stack_.empty()) {
+    reconciled_topo_seq_ = design_.topologyMutationSeq();
+  } else {
+    const bool any_prop_clk_net =
+        propagated_clock_ || (has_generated_clocks_ && genclk_cache_.any_propagated_genclk);
+    for (auto& tf : trial_stack_) {
+      commitFastEquivSwapInvalidations(tf);
+      for (const auto& [nid, snap] : tf.saved_rc) {
+        if (!isClockNetEffective(nid) || any_prop_clk_net) {
+          invalidateStaNet(nid, /*delete_reduced=*/false);
+        }
+      }
+      tf.graph_snapshot_valid = false;
+      tf.used_local_eval = false;
+      tf.requires_full_timing = true;
+      tf.sta_mutated_in_trial = true;
+    }
+    rollback_baseline_valid_ = false;
+    trial_stack_.back().synced_topo_seq = design_.topologyMutationSeq();
+  }
   dirty_insts_.clear();
   dirty_nets_.clear();
 
@@ -5102,6 +5121,7 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
         }
       }
     }
+    uint64_t restored_topo_seq = reconciled_topo_seq_;
     if (can_fast_rollback) {
       std::unordered_map<InstId, const FastEquivSwapRec*> sw_map;
       sw_map.reserve(frame.fast_equiv_swaps.size() * 2 + 4);
@@ -5111,12 +5131,22 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
           can_fast_rollback = false;
           break;
         }
-        if (design_.instMaster(iid) != synced_inst_master_[iid]) {
-          auto it = sw_map.find(iid);
-          if (it == sw_map.end() || it->second->orig_mid != design_.instMaster(iid)) {
-            can_fast_rollback = false;
-            break;
-          }
+        const auto it = sw_map.find(iid);
+        const MasterId original = it == sw_map.end() ? synced_inst_master_[iid] : it->second->orig_mid;
+        if (design_.instMaster(iid) != original) {
+          can_fast_rollback = false;
+          break;
+        }
+      }
+      // Both replaceMaster and its undo advance the topology log. Consume only
+      // verified swaps, leaving unrelated (possibly paused) edits for normal sync.
+      if (can_fast_rollback && trial_stack_.empty() && !sw_map.empty()) {
+        auto since = reconciled_topo_seq_;
+        std::vector<InstId> insts;
+        std::vector<NetId> nets;
+        if (design_.collectTopologyMutationsSince(since, insts, nets) && nets.empty() &&
+            std::all_of(insts.begin(), insts.end(), [&](InstId iid) { return sw_map.contains(iid); })) {
+          restored_topo_seq = since;
         }
       }
       if (can_fast_rollback) {
@@ -5208,6 +5238,7 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
           else fo_viol_nets_.erase(nid);
         }
         cached_metrics_ = frame.saved_metrics;
+        reconciled_topo_seq_ = restored_topo_seq;
         rollback_baseline_valid_ = true;
         metrics_dirty_ = false;
         requireds_dirty_ = false;
@@ -5290,8 +5321,10 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
         dirty_nets_.insert(nid);
       }
     }
+    // Keep the parent's soft-deleted clock instances alive, but never record a
+    // child's reverse swap with its trial master as the parent's original.
     if (!syncDesignDeltaToSta(frame.touched_insts, frame.touched_nets,
-                              /*record_in_trial=*/!trial_stack_.empty())) return;
+                              /*record_in_trial=*/!trial_stack_.empty(), /*allow_fast_swap=*/false)) return;
     for (NetId nid : spef_restored_nets) {
       auto it = frame.saved_rc.find(nid);
       if (it == frame.saved_rc.end()) continue;

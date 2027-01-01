@@ -4,10 +4,13 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -1009,6 +1012,408 @@ void checkMissingCornerMasters(const fs::path& work_dir, ieco::DesignView& dv,
   check(dv.isDontUseMaster(dv.findMaster("TBUFX1")), "min-only dont_use reaches DesignView");
   tv.detach();
   ieco::test::checkLefClassification(dv, tv, check);
+}
+
+void writeSwapFixture(const fs::path& work_dir) {
+  std::string lef = kCellLef;
+  std::string lib = makeLiberty("swap_lib", 0.70, 25.0, 1.0);
+  auto addLef = [&](const std::string& name, std::initializer_list<std::string> pins) {
+    std::string cell = "MACRO " + name + "\n  CLASS CORE ; SIZE 1.600 BY 1.000 ; SITE core ;\n";
+    int x = 1;
+    for (const auto& pin : pins) {
+      cell += "  PIN " + pin + " DIRECTION " + (pin == "Q" ? "OUTPUT" : "INPUT") +
+              " ; USE " + (pin == "CK" || pin == "G" ? "CLOCK" : "SIGNAL") +
+              " ; PORT LAYER M1 ; RECT 0." + std::to_string(x) + " 0.4 0." +
+              std::to_string(x + 1) + " 0.6 ; END END " + pin + "\n";
+      x += 2;
+    }
+    lef.insert(lef.rfind("END LIBRARY"), cell + "END " + name + "\n");
+  };
+  auto table = [](const std::string& name, int ps) {
+    return "        " + name + " (scalar) { values (\"" + std::to_string(ps) + "\"); }\n";
+  };
+  auto arc = [&](const std::string& from, const std::string& type, int delay) {
+    std::string text = "      timing () { related_pin : \"" + from + "\"; timing_type : " + type +
+                       "; timing_sense : " + (type == "rising_edge" ? "non_unate" : "positive_unate") + ";\n";
+    if (type != "clear") text += table("cell_rise", delay) + table("rise_transition", delay / 2);
+    return text + table("cell_fall", delay + 2) + table("fall_transition", delay / 2 + 1) + "      }\n";
+  };
+  auto constraint = [&](const std::string& from, const std::string& type, int ps) {
+    std::string text = "      timing () { related_pin : \"" + from + "\"; timing_type : " + type + ";\n";
+    text += table("rise_constraint", ps);
+    if (type.starts_with("setup") || type.starts_with("hold")) text += table("fall_constraint", ps + 2);
+    return text + "      }\n";
+  };
+  for (bool strong : {false, true}) {
+    const std::string suffix = strong ? "_X4" : "_X1";
+    const std::string cap = strong ? "0.012" : "0.003";
+    addLef("DFFRNQ" + suffix, {"D", "CK", "RN", "Q"});
+    addLef("LHQ" + suffix, {"D", "G", "Q"});
+    addLef("MAC" + suffix, {"D", "Q"});
+    lib.insert(lib.rfind('}'),
+        "  cell (DFFRNQ" + suffix + ") {\n"
+        "    ff (IQ, IQN) { clocked_on : \"CK\"; next_state : \"D\"; clear : \"!RN\"; }\n"
+        "    pin (CK) { direction : input; clock : true; capacitance : " + cap + "; }\n"
+        "    pin (D) { direction : input; capacitance : " + cap + ";\n" +
+        constraint("CK", "setup_rising", strong ? 15 : 55) +
+        constraint("CK", "hold_rising", strong ? 12 : 32) + "    }\n"
+        "    pin (RN) { direction : input; capacitance : " + cap + ";\n" +
+        constraint("CK", "recovery_rising", strong ? 20 : 70) +
+        constraint("CK", "removal_rising", strong ? 10 : 40) + "    }\n"
+        "    pin (Q) { direction : output; function : \"IQ\";\n" +
+        arc("CK", "rising_edge", strong ? 30 : 90) + arc("RN", "clear", strong ? 22 : 64) +
+        "    }\n  }\n"
+        "  cell (LHQ" + suffix + ") {\n"
+        "    latch (IQ, IQN) { enable : \"G\"; data_in : \"D\"; }\n"
+        "    pin (G) { direction : input; clock : true; capacitance : " + cap + "; }\n"
+        "    pin (D) { direction : input; capacitance : " + cap + ";\n" +
+        constraint("G", "setup_falling", strong ? 10 : 25) +
+        constraint("G", "hold_falling", strong ? 5 : 15) + "    }\n"
+        "    pin (Q) { direction : output; function : \"IQ\";\n" +
+        arc("G", "rising_edge", strong ? 14 : 36) + arc("D", "combinational", strong ? 12 : 30) +
+        "    }\n  }\n"
+        "  cell (MAC" + suffix + ") {\n"
+        "    is_macro_cell : true;\n"
+        "    pin (D) { direction : input; capacitance : " + cap + "; }\n"
+        "    pin (Q) { direction : output; function : \"D\";\n" +
+        arc("D", "combinational", strong ? 20 : 60) + "    }\n  }\n");
+  }
+  writeText(work_dir / "swap.lef", lef);
+  writeText(work_dir / "swap.lib", lib);
+
+  std::string loads, sinks;
+  for (int i = 0; i < 32; ++i) {
+    const std::string name = "LOAD" + std::to_string(i);
+    loads += "  - " + name + " BUFX1 + PLACED ( " + std::to_string(500 + i * 500) + " 2000 ) N ;\n";
+    sinks += " ( " + name + " A )";
+  }
+  writeText(work_dir / "swap.def", R"DEF(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN swap_top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 20000 10000 ) ;
+ROW ROW_0 core 0 1000 N DO 100 BY 1 STEP 200 0 ;
+ROW ROW_1 core 0 2000 N DO 100 BY 1 STEP 200 0 ;
+COMPONENTS 42 ;
+  - CLKBUF BUFX1 + PLACED ( 1000 1000 ) N ;
+  - DATA BUFX1 + PLACED ( 2000 1000 ) N ;
+  - RESET BUFX2 + PLACED ( 3000 1000 ) N ;
+  - FF DFFRNQ_X1 + PLACED ( 4000 1000 ) N ;
+  - LOGIC BUFX1 + PLACED ( 6000 1000 ) N ;
+  - CAP DFFX1 + PLACED ( 7000 1000 ) N ;
+  - L LHQ_X1 + PLACED ( 9000 1000 ) N ;
+  - M MAC_X1 + PLACED ( 11000 1000 ) N ;
+  - ICG ICGX0P5 + PLACED ( 13000 1000 ) N ;
+  - GATED DFFX1 + PLACED ( 15000 1000 ) N ;
+)DEF" + loads + R"DEF(END COMPONENTS
+PINS 3 ;
+  - clk + NET clk + DIRECTION INPUT + USE CLOCK + PLACED ( 0 1000 ) N ;
+  - din + NET din + DIRECTION INPUT + USE SIGNAL + PLACED ( 0 2000 ) N ;
+  - rst + NET rst + DIRECTION INPUT + USE SIGNAL + PLACED ( 0 3000 ) N ;
+END PINS
+NETS 13 ;
+  - clk ( PIN clk ) ( CLKBUF A ) ( CAP CK ) ( L G ) ( ICG CK ) + USE CLOCK ;
+  - launch ( CLKBUF Y ) ( FF CK ) + USE CLOCK ;
+  - din ( PIN din ) ( DATA A ) ( L D ) ( ICG E ) ;
+  - rst ( PIN rst ) ( RESET A ) ;
+  - reset_n ( RESET Y ) ( FF RN ))DEF" + sinks + R"DEF( ;
+  - data ( DATA Y ) ( FF D ) ;
+  - q ( FF Q ) ( LOGIC A ) ;
+  - logic ( LOGIC Y ) ( CAP D ) ;
+  - cap_q ( CAP Q ) ;
+  - latch_q ( L Q ) ( M D ) ;
+  - macro_q ( M Q ) ( GATED D ) ;
+  - gated_clk ( ICG ECK ) ( GATED CK ) + USE CLOCK ;
+  - gated_q ( GATED Q ) ;
+END NETS
+END DESIGN
+)DEF");
+}
+
+void testSequentialFastEquivSwap(const fs::path& work_dir) {
+  using namespace ieco;
+  writeSwapFixture(work_dir);
+  const auto sdc = work_dir / "swap.sdc";
+  OpenStaAttachConfig cfg;
+  cfg.max_lib_paths = {(work_dir / "swap.lib").string()};
+  cfg.sdc_path = sdc.string();
+  cfg.thread_count = 1;
+
+  struct Fixture {
+    idb::IdbBuilder builder;
+    EcoSession session;
+  };
+  auto attach = [&](Fixture& fixture, const std::string& inst, const std::string& master) {
+    auto& builder = fixture.builder;
+    std::vector<std::string> lefs{(work_dir / "tech.lef").string(), (work_dir / "swap.lef").string()};
+    builder.buildLef(lefs);
+    builder.buildDef((work_dir / "swap.def").string());
+    auto& dv = fixture.session.design();
+    auto& tv = fixture.session.timing();
+    check(dv.attach(builder.get_def_service()->get_design(), builder.get_def_service()->get_layout()),
+          "attach swap design");
+    if (!master.empty()) {
+      check(dv.replaceMaster(dv.findInst(inst), dv.findMaster(master)), "prepare independent " + master);
+    }
+    check(tv.attachFromOpenSta(cfg), "attach swap timing");
+    NetRcTree reset;
+    reset.net = dv.findNet("reset_n");
+    reset.node_pins = {dv.netDriverPin(reset.net)};
+    for (PinId pid : dv.netPins(reset.net)) {
+      if (pid == reset.node_pins.front()) continue;
+      reset.segments.push_back({0, static_cast<uint32_t>(reset.node_pins.size()), 500.0, 0.0});
+      reset.node_pins.push_back(pid);
+    }
+    check(reset.segments.size() == 33, "reset fanout must exceed the local reduction cutoff");
+    reset.node_cap_f.assign(reset.node_pins.size(), 1e-15);
+    tv.setNetRcTree(reset);
+    NetRcTree clk_rc;
+    clk_rc.net = dv.findNet("launch");
+    clk_rc.node_pins = {dv.netDriverPin(clk_rc.net)};
+    for (PinId pid : dv.netPins(clk_rc.net)) {
+      if (pid == clk_rc.node_pins.front()) continue;
+      clk_rc.segments.push_back({0, static_cast<uint32_t>(clk_rc.node_pins.size()), 350.0, 0.0});
+      clk_rc.node_pins.push_back(pid);
+    }
+    clk_rc.node_cap_f.assign(clk_rc.node_pins.size(), 1e-15);
+    tv.setNetRcTree(clk_rc);
+    tv.updateIncremental();
+  };
+
+  const auto late = CornerMode::kLate, early = CornerMode::kEarly;
+  const auto rise = RiseFall::kRise;
+  auto pin = [](EcoSession& session, const char* name, const char* port) {
+    auto& dv = session.design();
+    auto pid = dv.findInstPin(dv.findInst(name), port);
+    check(dv.isPinAlive(pid), std::string("missing swap pin ") + name + "/" + port);
+    return pid;
+  };
+  auto timings = [&](EcoSession& session) {
+    auto& tv = session.timing();
+    std::map<std::string, float> values;
+    for (const auto& [name, port] : {std::pair{"FF", "D"}, {"FF", "RN"}, {"FF", "Q"}, {"CAP", "D"},
+                                     {"L", "D"}, {"L", "Q"}, {"M", "Q"}, {"ICG", "ECK"}, {"GATED", "D"}}) {
+      const auto pid = pin(session, name, port);
+      for (auto mode : {late, early}) {
+        for (auto rf : {rise, RiseFall::kFall}) {
+          const std::string key = std::string(name) + "/" + port + (mode == late ? " late" : " early") +
+                                  (rf == rise ? " rise " : " fall ");
+          values[key + "arrival"] = tv.pinArrival(pid, mode, rf);
+          values[key + "required"] = tv.pinRequired(pid, mode, rf);
+          values[key + "slew"] = tv.pinSlew(pid, mode, rf);
+          values[key + "slack"] = tv.pinSlack(pid, mode, rf);
+        }
+      }
+    }
+    values["reset Elmore"] = tv.elmoreDelay(pin(session, "FF", "RN"), late, rise);
+    values["clk Elmore"] = tv.elmoreDelay(pin(session, "FF", "CK"), late, rise);
+    return values;
+  };
+  auto compare = [&](EcoSession& session, const auto& expected, const std::string& label) {
+    const auto actual = timings(session);
+    for (const auto& [key, wanted] : expected) {
+      const float value = actual.at(key);
+      check(value == wanted, label + " " + key + " in ps: " +
+            std::to_string(value * 1e12f) + " vs " + std::to_string(wanted * 1e12f));
+    }
+  };
+  auto metrics = [](TimingView& tv) {
+    const auto r = tv.globalMetricsDetailed();
+    check(r.valid && r.complete_requireds && r.complete_drv &&
+              r.actual_accuracy == TrialAccuracy::kFullIncremental, "complete swap baseline");
+    const auto& m = r.metrics;
+    return std::tuple{m.setup_wns, m.setup_tns, m.hold_wns, m.hold_tns, m.slew_violations,
+                      m.cap_violations, m.fanout_violations, r.raw_setup_wns, r.raw_hold_wns,
+                      r.raw_reg2reg_setup_wns, r.raw_reg2reg_setup_tns, r.raw_reg2icg_setup_wns,
+                      r.raw_reg2icg_setup_tns, r.measured_setup_endpoints, r.measured_hold_endpoints};
+  };
+
+  auto exercise = [&](const std::string& name, const std::string& target, bool propagated) {
+    const std::string label = target + (propagated ? " propagated" : " ideal");
+    writeText(sdc, "create_clock -name core -period 150 [get_ports clk]\n"
+                   "set_input_delay -clock core 15 [get_ports {din rst}]\n"
+                   "set_input_transition 20 [get_ports {din rst}]\n" +
+                   std::string(propagated ? "set_propagated_clock [all_clocks]\n" : ""));
+    Fixture current, reference;
+    attach(current, name, "");
+    attach(reference, name, target);
+    auto& session = current.session;
+    auto& dv = session.design();
+    auto& tv = session.timing();
+    auto& ref = reference.session.timing();
+    const auto iid = dv.findInst(name);
+    const auto orig = dv.instMaster(iid), next = dv.findMaster(target);
+    const auto baseline_metrics = metrics(tv);
+    const auto baseline = timings(session);
+    const auto expected = timings(reference.session);
+    check(baseline != expected, label + " must change timing");
+    const bool ff = name == "FF";
+    for (auto mid : {orig, next}) {
+      if (ff || name == "L") check(tv.isMasterSequential(mid), label + " sequential");
+      if (name == "M") check(tv.isMasterMacro(mid), label + " macro");
+      if (name == "ICG") check(tv.isMasterClockGating(mid), label + " clock gate");
+    }
+    const auto d = pin(session, "FF", "D"), rn = pin(session, "FF", "RN"), q = pin(session, "FF", "Q");
+    if (ff) {
+      check(expected.at("reset Elmore") > baseline.at("reset Elmore") && baseline.at("reset Elmore") > 0,
+            label + " reset load changes Elmore");
+      for (auto pid : {d, rn, q, pin(session, "CAP", "D")}) {
+        for (auto mode : {late, early}) {
+          check(std::isfinite(tv.pinSlack(pid, mode, rise)), label + " unconstrained FF path");
+        }
+      }
+    }
+
+    // Evaluate once per scope so the first evaluation's graph snapshot can be restored.
+    for (int i = 0; i < (ff ? 2 : 1); ++i) {
+      {
+        EcoTransaction tx(dv);
+        TimingView::TrialScope trial(tv, {&iid, 1});
+        check(dv.replaceMaster(iid, next), label + " trial swap");
+        const auto result = trial.evaluateTrialDetailed(TrialAccuracy::kLocalProjection);
+        check(result.valid, label + " trial timing");
+        if (ff) {
+          check(result.actual_accuracy == TrialAccuracy::kLocalProjection, label + " fell back to full STA");
+          for (auto mode : {late, early}) {
+            // The projection keeps the launch clock and high-fanout reset driver
+            // frozen. RN slack changes by the recovery/removal margin alone.
+            const std::string edge = mode == late ? " late rise " : " early rise ";
+            const float gain = mode == late ? 50e-12f : 30e-12f;
+            const float old_slack = baseline.at("FF/RN" + edge + "slack");
+            check(std::abs(tv.pinSlack(rn, mode, rise) - old_slack - gain) < 1e-15f,
+                  label + " local recovery/removal");
+            check(std::abs(tv.pinArrival(q, mode, rise) - baseline.at("FF/Q" + edge + "arrival") +
+                           60e-12f) < 1e-15f, label + " local CK-to-Q delay");
+            const float data_gain = tv.pinSlack(d, mode, rise) - baseline.at("FF/D" + edge + "slack");
+            const float q_gain = tv.pinSlack(q, mode, rise) - baseline.at("FF/Q" + edge + "slack");
+            check(data_gain > 20e-12f && (mode == late ? q_gain : -q_gain) > 50e-12f,
+                  label + " projected D and Q slack");
+            if (!propagated) {
+              // Projection stops after LOGIC, freezing the downstream capture check slew.
+              check(std::abs(tv.pinSlack(d, mode, rise) - expected.at("FF/D" + edge + "slack")) < 1e-15f &&
+                        std::abs(tv.pinSlack(q, mode, rise) - expected.at("FF/Q" + edge + "slack")) < 1e-12f,
+                    label + " local D and Q slack vs reference");
+            }
+          }
+        }
+        tx.rollback();
+      }
+      check(dv.instMaster(iid) == orig, label + " rollback master");
+      if (!ff) tv.updateIncremental();
+      const auto restored = metrics(tv);
+      compare(session, baseline, label + " rollback");
+      check(restored == baseline_metrics, label + " rollback metrics");
+    }
+    if (ff && !propagated) {
+      check(expected.at("clk Elmore") > baseline.at("clk Elmore") && baseline.at("clk Elmore") > 0,
+            label + " ideal clock load changes Elmore");
+      auto compareFinite = [&](const auto& wanted_map, const std::string& tag) {
+        const auto actual = timings(session);
+        for (const auto& [key, wanted] : wanted_map) {
+          if (!std::isfinite(wanted)) continue;
+          const float value = actual.at(key);
+          check(value == wanted, tag + " " + key + " in ps: " +
+                std::to_string(value * 1e12f) + " vs " + std::to_string(wanted * 1e12f));
+        }
+      };
+      // Direct authoritative timing query inside an active trial before evaluateTrial()
+      // must flush deferred fast-swap invalidations and restore cleanly on rollback.
+      {
+        EcoTransaction direct_tx(dv);
+        TimingView::TrialScope direct_scope(tv, {&iid, 1});
+        check(dv.replaceMaster(iid, next), "direct query FF swap");
+        tv.updateIncremental();
+        compareFinite(expected, "direct query before evaluateTrial");
+        direct_tx.rollback();
+      }
+      compareFinite(baseline, "direct query rollback");
+      check(metrics(tv) == baseline_metrics, "direct query rollback metrics");
+
+      // Outer FF local evaluation followed by a child trial scope (which runs
+      // authoritative timing at child entry) must NOT reuse a stale parent fast rollback.
+      {
+        EcoTransaction parent_tx(dv);
+        TimingView::TrialScope parent(tv, {&iid, 1});
+        check(dv.replaceMaster(iid, next), "parent local FF swap");
+        const auto parent_res = parent.evaluateTrialDetailed(TrialAccuracy::kLocalProjection);
+        check(parent_res.valid && parent_res.actual_accuracy == TrialAccuracy::kLocalProjection,
+              "parent local FF evaluation");
+        {
+          const auto logic = dv.findInst("LOGIC");
+          EcoTransaction child_tx(dv);
+          TimingView::TrialScope child(tv, {&logic, 1});
+          check(dv.replaceMaster(logic, dv.findMaster("BUFX2")), "child buffer swap after parent FF");
+          check(child.evaluateTrialDetailed().valid, "child evaluation after parent FF");
+          child_tx.rollback();
+        }
+        parent_tx.rollback();
+      }
+      compareFinite(baseline, "parent local + child scope rollback");
+      check(metrics(tv) == baseline_metrics, "parent local + child scope rollback metrics");
+
+      // Parent FF swap + pre-child pinInputCap() (syncs fast swap) -> empty child scope
+      // (authoritative timing) -> child rollback -> parent first evaluation -> parent rollback
+      // must fall back to full incremental and never reuse X4 delays as baseline.
+      {
+        EcoTransaction parent_tx(dv);
+        TimingView::TrialScope parent(tv, {&iid, 1});
+        check(dv.replaceMaster(iid, next), "parent pre-child FF swap");
+        check(tv.pinInputCap(d) > 0.0f, "sync pre-child fast swap via pinInputCap");
+        {
+          EcoTransaction child_tx(dv);
+          TimingView::TrialScope child(tv, {&iid, 1});
+          child_tx.rollback();
+        }
+        const auto post_child = parent.evaluateTrialDetailed(TrialAccuracy::kLocalProjection);
+        check(post_child.valid && post_child.actual_accuracy == TrialAccuracy::kFullIncremental,
+              "parent post-child evaluation must require full incremental");
+        parent_tx.rollback();
+      }
+      compareFinite(baseline, "parent post-child eval rollback");
+      check(metrics(tv) == baseline_metrics, "parent post-child eval rollback metrics");
+
+      // A second evaluation forces general child rollback. The outer buffer
+      // rollback must not replay the child's X4 master on the restored FF.
+      const auto logic = dv.findInst("LOGIC");
+      {
+        EcoTransaction outer_tx(dv);
+        TimingView::TrialScope outer(tv, {&logic, 1});
+        {
+          EcoTransaction child_tx(dv);
+          TimingView::TrialScope child(tv, {&iid, 1});
+          check(dv.replaceMaster(iid, next), "nested FF swap");
+          (void)child.evaluateTrial();
+          const auto result = child.evaluateTrialDetailed();
+          check(result.valid && result.actual_accuracy == TrialAccuracy::kLocalProjection, "nested FF reevaluation");
+          child_tx.rollback();
+        }
+        check(dv.replaceMaster(logic, dv.findMaster("BUFX2")), "parent buffer swap");
+        check(outer.evaluateTrialDetailed().valid, "parent evaluation after child rollback");
+        outer_tx.rollback();
+      }
+      tv.updateIncremental();
+      compare(session, baseline, "nested rollback");
+      check(metrics(tv) == baseline_metrics, "nested rollback metrics");
+    }
+    {
+      EcoTransaction tx(dv);
+      TimingView::TrialScope trial(tv, {&iid, 1});
+      check(dv.replaceMaster(iid, next), label + " winning swap");
+      (void)trial.evaluateTrial();
+      if (ff) check(tv.globalMetricsDetailed().actual_accuracy == TrialAccuracy::kLocalProjection,
+                    label + " winning trial fell back to full STA");
+      tx.commit();
+    }
+    tv.updateIncremental();
+    compare(session, expected, label + " commit");
+    check(metrics(tv) == metrics(ref), label + " committed global metrics");
+  };
+  exercise("FF", "DFFRNQ_X4", false);
+  exercise("FF", "DFFRNQ_X4", true);
+  exercise("L", "LHQ_X4", true);
+  exercise("M", "MAC_X4", true);
+  exercise("ICG", "ICGX4", true);
 }
 
 void testTransparentLatchLoopAndBorrowClassification(const fs::path& work_dir) {
@@ -6963,6 +7368,7 @@ set_output_delay -clock clk 10.0 [get_ports dout]
     }
     sess_opensta.flushAllAndDetach();
     sess_ista.flushAllAndDetach();
+    testSequentialFastEquivSwap(work_dir);
     testTransparentLatchLoopAndBorrowClassification(work_dir);
     testPinThreeStateAndSequentialSync(work_dir);
     testOpaqueEtmCorners(work_dir);
