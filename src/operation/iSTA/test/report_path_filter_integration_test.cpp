@@ -11,9 +11,11 @@
 #include "Config.hpp"
 #include "Database.hpp"
 #include "Logger.hpp"
+#include "QorReportWriter.hpp"
 #include "QorSummaryBuilder.hpp"
 #include "ReportPathSelector.hpp"
 #include "TimingReporter.hpp"
+#include "json.hpp"
 
 namespace {
 using namespace ista;
@@ -126,6 +128,86 @@ void checkSelectionOrderAndLimits(const std::string& directory)
     require(report.find(std::string("Startpoint: ") + excluded + " ") == std::string::npos, "filter, endpoint quota, or global path limit changed");
   }
 }
+
+void checkQorFrequencies(const std::string& directory)
+{
+  Database db;
+  Config config;
+  config.tr_temp_directory_path = directory + "/";
+  config.output_timing_reports = 1;
+  config.output_timing_features = 1;
+  ReportPathSelector selector(db, config);
+  auto& clocks = db.sdc().get_clock_map();
+  clocks["CLK"].set_period(10);
+  clocks["CLK"].set_source_list({"clk"});
+  clocks["VCLK"].set_period(10);
+  db.network().pins()["in"].set_is_port(true);
+  db.network().pins()["out"].set_is_port(true);
+
+  auto addPath = [&](PathGroup& group, const std::string& launch, const std::string& start, const std::string& end, double slack) {
+    auto& path = group.endpointPaths()[end].emplace_back();
+    path.set_analysis_type(AnalysisType::kMax);
+    path.set_source_type(start == "in" ? PathSourceType::kInput : PathSourceType::kRegister);
+    path.set_start_point(start);
+    path.set_end_point(end);
+    path.set_clock_name(launch);
+    path.set_capture_clock_name(group.name());
+    path.set_capture_time(clocks.at(launch).get_period());
+    path.set_slack(slack);
+  };
+  auto writeReport = [&] {
+    QorReportWriter(db, config).write();
+    std::ifstream file(directory + "/qor_summary.json");
+    return nlohmann::json::parse(file);
+  };
+  auto checkSetup = [](const nlohmann::json& entry, const nlohmann::json& frequency, const nlohmann::json& reg2reg) {
+    const auto& setup = entry.at("setup");
+    require(setup.at("frequency_mhz") == frequency, "unexpected worst-path frequency in JSON");
+    require(setup.at("reg2reg_frequency_mhz") == reg2reg, "unexpected register frequency in JSON");
+  };
+
+  auto& core = db.pathGroups().emplace_back();
+  core.setName("CLK");
+  addPath(core, "VCLK", "in", "ff:D", -10);
+  addPath(core, "CLK", "src:QN", "ff:D", -2.5);
+  addPath(core, "CLK", "src:Q", "other:D", 2);
+  const auto summary = QorSummaryBuilder(db).build(selector);
+  require(summary.setup_wns_map.at("CLK") == -10 && summary.total_setup_tns == -10 && summary.total_setup_nvp == 1,
+          "register scan changed endpoint-based setup statistics");
+  require(summary.setup_frequency_map.at("CLK") == 50 && summary.setup_reg2reg_frequency_map.at("CLK") == 80 && summary.summary_reg2reg_frequency_mhz == 80,
+          "input path hid the tightest register path at ff:D");
+  const auto shared = writeReport();
+  checkSetup(shared.at("path_groups").at(0), 50, 80);
+  checkSetup(shared.at("summary"), 50, 80);
+  std::ifstream report(directory + "/qor_summary.rpt");
+  std::string header;
+  std::getline(report, header);
+  require(header == "Path Group                  WNS        TNS     NVP      FREQ      WNS(H)     TNS(H)  NVP(H)", "QoR report columns changed");
+
+  clocks["SLOW"].set_period(20);
+  clocks["SLOW"].set_source_list({"slow"});
+  auto& slow = db.pathGroups().emplace_back();
+  slow.setName("SLOW");
+  addPath(slow, "SLOW", "ram:DO[0]", "gate:EN", 0);
+  auto& output = db.pathGroups().emplace_back();
+  output.setName("VCLK");
+  addPath(output, "SLOW", "src:Q", "out", -12);
+  const auto mixed = writeReport();
+  const auto& groups = mixed.at("path_groups");
+  require(groups.at(0).at("name") == "VCLK", "cross-period path must be worst");
+  checkSetup(groups.at(0), nullptr, nullptr);
+  checkSetup(groups.at(1), 50, 80);
+  checkSetup(groups.at(2), 50, 50);
+  checkSetup(mixed.at("summary"), nullptr, 50);
+
+  db.pathGroups().clear();
+  auto& combinational = db.pathGroups().emplace_back();
+  combinational.setName("VCLK");
+  addPath(combinational, "VCLK", "in", "out", 2);
+  const auto io = writeReport();
+  checkSetup(io.at("path_groups").at(0), 125, nullptr);
+  checkSetup(io.at("summary"), 125, nullptr);
+}
 }  // namespace
 
 int main()
@@ -141,6 +223,7 @@ int main()
     checkReport(directory, {0.5}, false, false, 1, 1, {true}, "SlackLesserThan : infinity");
     checkReport(directory, {0.5}, false, false, 1, 2, {false}, "SlackLesserThan : 0.0000000000");
     checkSelectionOrderAndLimits(directory);
+    checkQorFrequencies(directory);
   } catch (...) {
     Logger::destroyInst();
     std::filesystem::remove_all(directory);

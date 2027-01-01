@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <stdexcept>
 
 #include "CheckArcExtractor.hpp"
@@ -14,12 +15,108 @@
 #include "PathSearcher.hpp"
 #include "QorSummaryBuilder.hpp"
 #include "ReportPathContext.hpp"
+#include "TimingTolerance.hpp"
 using namespace ista;
 static void require(bool ok, const char* message)
 {
   if (!ok)
     throw std::runtime_error(message);
 }
+
+static void checkFrequencyEligibility(Database& db)
+{
+  QorSummaryBuilder qor(db);
+  auto& clocks = db.sdc().get_clock_map();
+  clocks["virtual"].set_period(10);
+  clocks["other_virtual"].set_period(10);
+  db.network().pins()["out"].set_is_port(true);
+  TimingPath path;
+  path.set_analysis_type(AnalysisType::kMax);
+  path.set_capture_time(10);
+  path.set_slack(-2);
+  const double expected = 1000.0 / 12;
+  auto rejected = [&] { return !qor.getQorFrequency(path) && !qor.getQorReg2RegFrequency(path); };
+
+  path.set_start_point("in");
+  path.set_end_point("ff:D");
+  path.set_source_type(PathSourceType::kInput);
+  path.set_clock_name("virtual");
+  path.set_capture_clock_name("capture");
+  require(qor.getQorFrequency(path) == expected && !qor.getQorReg2RegFrequency(path), "virtual input clock");
+  path.set_start_point("ff:Q");
+  path.set_end_point("out");
+  path.set_source_type(PathSourceType::kRegister);
+  path.set_clock_name("launch");
+  path.set_capture_clock_name("virtual");
+  require(qor.getQorFrequency(path) == expected && !qor.getQorReg2RegFrequency(path), "virtual output clock");
+  clocks.at("virtual").set_period(10 + kTimingTolerance / 2);
+  require(qor.getQorFrequency(path) == expected, "period mismatch within tolerance");
+  clocks.at("virtual").set_period(10 + 2 * kTimingTolerance);
+  require(rejected(), "period mismatch outside tolerance");
+  clocks.at("virtual").set_period(std::numeric_limits<double>::quiet_NaN());
+  require(rejected(), "nonfinite capture period");
+  clocks.at("launch").set_period(1.5 * kTimingTolerance);
+  clocks.at("virtual").set_period(0.75 * kTimingTolerance);
+  path.set_capture_time(0.75 * kTimingTolerance);
+  require(rejected(), "sub-tolerance capture period");
+  clocks.at("launch").set_period(10);
+  clocks.at("virtual").set_period(10);
+  path.set_capture_time(10);
+  clocks.at("launch").set_period(20);
+  path.set_capture_time(20);
+  require(rejected(), "20 ns core to 10 ns virtual clock");
+  clocks.at("launch").set_period(10);
+  path.set_capture_time(10);
+
+  path.set_end_point("ff:D");
+  path.set_capture_clock_name("capture");
+  require(rejected(), "distinct physical clocks");
+  path.set_clock_name("virtual");
+  path.set_capture_clock_name("other_virtual");
+  require(rejected(), "distinct virtual clocks");
+  path.set_capture_clock_name("virtual");
+  require(qor.getQorFrequency(path) == expected && !qor.getQorReg2RegFrequency(path), "virtual clock classified as physical");
+
+  path.set_clock_name("launch");
+  path.set_capture_clock_name("launch");
+  path.set_start_point("ff:QN");
+  require(qor.getQorReg2RegFrequency(path) == expected, "secondary sequential output excluded");
+  for (double interval : {0., 5., 20.}) {
+    path.set_capture_time(interval);
+    require(rejected(), "non-single-cycle register path");
+  }
+  path.set_capture_time(10);
+  path.set_analysis_type(AnalysisType::kMin);
+  require(rejected(), "hold path");
+  path.set_analysis_type(AnalysisType::kMax);
+  for (double adjustment : {1., -1., std::numeric_limits<double>::quiet_NaN()}) {
+    path.set_required_time_adjustment(adjustment);
+    require(rejected(), "invalid required time adjustment");
+  }
+  path.set_required_time_adjustment(0);
+  for (double slack : {10., 11., std::numeric_limits<double>::infinity()}) {
+    path.set_slack(slack);
+    require(rejected(), "invalid effective period");
+  }
+  path.set_slack(-2);
+  path.set_input_delay(0);
+  require(!qor.getQorReg2RegFrequency(path), "input delay classified as reg2reg");
+  path.set_input_delay(std::nullopt);
+  path.set_output_delay(0);
+  require(!qor.getQorReg2RegFrequency(path), "output delay classified as reg2reg");
+  path.set_output_delay(std::nullopt);
+  path.set_source_type(PathSourceType::kInput);
+  require(!qor.getQorReg2RegFrequency(path), "input source classified as reg2reg");
+  path.set_source_type(PathSourceType::kRegister);
+  path.set_start_point("in");
+  require(!qor.getQorReg2RegFrequency(path), "input port classified as reg2reg");
+  path.set_start_point("launch");
+  require(!qor.getQorReg2RegFrequency(path), "clock source classified as reg2reg");
+  path.set_start_point("ff:Q");
+  path.set_end_point("out");
+  require(!qor.getQorReg2RegFrequency(path), "output port classified as reg2reg");
+}
+
 int main(int argc, char** argv)
 {
   const std::string mode = argc > 1 ? argv[1] : "query";
@@ -127,6 +224,7 @@ int main(int argc, char** argv)
     path.set_capture_clock_source_latency(2);
     path.set_clock_reconvergence_pessimism(0.5);
     require(qor.getQorFrequency(path) == 1000.0 / 12, "single-cycle frequency ignored clock latencies");
+    checkFrequencyEligibility(db);
     return 0;
   }
   if (mode == "model") {
