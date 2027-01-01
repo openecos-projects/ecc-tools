@@ -32,6 +32,7 @@ target_include_directories(ecc_placeopt_native
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${HOME_OPERATION}/iRT/source/module/early_router
+        ${HOME_OPERATION}/iRCX/source/module/preroute_rc/types
     PRIVATE ${HOME_UTILITY}/json ${HOME_THIRDPARTY}/json)
 
 # Dumps the geometry snapshot of a design for comparison with PyPlaceDB.
@@ -72,7 +73,7 @@ add_custom_command(TARGET placedb_dump POST_BUILD
           -DBUILD_DIR=${CMAKE_BINARY_DIR}
           -DTEMPLATE=${PROJECT_SOURCE_DIR}/cmake/EccToolsPlaceoptConfig.cmake.in
           -DOUTPUT=${CMAKE_BINARY_DIR}/EccToolsPlaceopt/EccToolsPlaceoptConfig.cmake
-          "-DINCLUDE_DIRS=${CMAKE_CURRENT_SOURCE_DIR}|${PLACEDB_DIR}|${HOME_PLATFORM}/data_manager|${HOME_DATABASE}/data/design|${HOME_OPERATION}/iECO/include|${HOME_OPERATION}/iRT/source/module/early_router"
+          "-DINCLUDE_DIRS=${CMAKE_CURRENT_SOURCE_DIR}|${PLACEDB_DIR}|${HOME_PLATFORM}/data_manager|${HOME_DATABASE}/data/design|${HOME_OPERATION}/iECO/include|${HOME_OPERATION}/iRT/source/module/early_router|${HOME_OPERATION}/iRCX/source/module/preroute_rc/types"
           -P ${PROJECT_SOURCE_DIR}/cmake/WritePlaceoptPackage.cmake
   VERBATIM)
 
