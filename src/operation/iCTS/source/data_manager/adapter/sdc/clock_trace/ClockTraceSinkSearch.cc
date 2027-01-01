@@ -21,7 +21,6 @@
 #include <cstddef>
 #include <ranges>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -173,58 +172,26 @@ auto collectClockSinkChildren(const SdcLibertyCellLookup& liberty_cell_lookup, i
   return children;
 }
 
-auto reachesClockSink(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbNet* net, const CaseConstraintSet& case_constraints,
-                      std::unordered_map<idb::IdbNet*, bool>& memo) -> bool
+auto reachesClockSink(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbNet* net, const CaseConstraintSet& case_constraints) -> bool
 {
-  struct Frame
-  {
-    idb::IdbNet* net;
-    std::vector<idb::IdbNet*> children;
-    std::size_t next = 0U;
-  };
-  std::vector<Frame> stack;
-  std::unordered_set<idb::IdbNet*> visiting;
-  const auto push = [&](idb::IdbNet* current) -> void {
-    stack.push_back({current, collectClockSinkChildren(liberty_cell_lookup, current, case_constraints), 0U});
-    visiting.insert(current);
-  };
-  push(net);
-  while (!stack.empty()) {
-    auto& frame = stack.back();
-    if (NetHasDirectClockSinks(liberty_cell_lookup, frame.net)) {
-      memo[frame.net] = true;
-      visiting.erase(frame.net);
-      stack.pop_back();
-      continue;
-    }
-    bool advanced = false;
-    while (frame.next < frame.children.size()) {
-      auto* child = frame.children[frame.next++];
-      if (const auto found = memo.find(child); found != memo.end()) {
-        if (found->second) {
-          memo[frame.net] = true;
-          visiting.erase(frame.net);
-          stack.pop_back();
-          advanced = true;
-          break;
-        }
-        continue;
-      }
-      if (visiting.contains(child)) {
-        continue;
-      }
-      push(child);
-      advanced = true;
-      break;
-    }
-    if (advanced) {
-      continue;
-    }
-    memo[frame.net] = false;
-    visiting.erase(frame.net);
-    stack.pop_back();
+  if (net == nullptr) {
+    return false;
   }
-  return memo[net];
+  std::vector<idb::IdbNet*> stack{net};
+  std::unordered_set<idb::IdbNet*> visited{net};
+  while (!stack.empty()) {
+    auto* current = stack.back();
+    stack.pop_back();
+    if (NetHasDirectClockSinks(liberty_cell_lookup, current)) {
+      return true;
+    }
+    for (auto* child : collectClockSinkChildren(liberty_cell_lookup, current, case_constraints)) {
+      if (child != nullptr && visited.insert(child).second) {
+        stack.push_back(child);
+      }
+    }
+  }
+  return false;
 }
 
 }  // namespace
@@ -266,8 +233,7 @@ auto NetHasDirectClockSinks(const SdcLibertyCellLookup& liberty_cell_lookup, idb
 
 auto NetLeadsToClockSinks(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbNet* net, const CaseConstraintSet& case_constraints) -> bool
 {
-  std::unordered_map<idb::IdbNet*, bool> memo;
-  return reachesClockSink(liberty_cell_lookup, net, case_constraints, memo);
+  return reachesClockSink(liberty_cell_lookup, net, case_constraints);
 }
 
 }  // namespace icts::clock_trace

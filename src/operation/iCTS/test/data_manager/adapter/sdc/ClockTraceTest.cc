@@ -91,6 +91,9 @@ class ClockTraceFixtureInterface : public testing::Test
         term->set_direction(port.direction);
         term->set_type(port.type);
       }
+      if (port.type == idb::IdbConnectType::kPower || port.type == idb::IdbConnectType::kGround) {
+        continue;
+      }
 
       auto lib_port = std::make_unique<idb::LibPort>(port.name.c_str());
       lib_port->set_port_type(port.direction == idb::IdbConnectDirection::kOutput ? idb::LibPort::LibertyPortType::kOutput
@@ -610,6 +613,177 @@ TEST_F(ClockTraceFixtureInterface, MultipleResolvedSeedsDoNotCreateCompatibility
   EXPECT_NE(findRecord(build, "clk", "left", "accepted"), nullptr);
   EXPECT_NE(findRecord(build, "clk", "right", "accepted"), nullptr);
   EXPECT_TRUE(build.output.clock_targets.empty());
+}
+
+TEST_F(ClockTraceFixtureInterface, UnpinnedClockMuxReachesBufferedSinksAndIgnoresPgInoutPins)
+{
+  auto* source_master = addMaster("CLK_SOURCE", {{"Y", idb::IdbConnectDirection::kOutput}});
+  auto* mux_master = addMaster("MUX2_PG",
+                               {{"A"},
+                                {"B"},
+                                {"S"},
+                                {"Y", idb::IdbConnectDirection::kOutput},
+                                {"VDD", idb::IdbConnectDirection::kInOut, idb::IdbConnectType::kPower},
+                                {"VSS", idb::IdbConnectDirection::kInOut, idb::IdbConnectType::kGround},
+                                {"VNW", idb::IdbConnectDirection::kInOut, idb::IdbConnectType::kPower},
+                                {"VPW", idb::IdbConnectDirection::kInOut, idb::IdbConnectType::kGround}});
+  auto* mux_out = _lib_cells.at("MUX2_PG")->get_cell_port_or_port_bus("Y");
+  mux_out->set_func_expr_str("A&!S + B&S");
+  mux_out->set_func_expr(liberty_convert_expr(liberty_parse_expr("A&!S + B&S")));
+
+  auto* buffer_master = addMaster("BUF_PG",
+                                  {{"A"},
+                                   {"Y", idb::IdbConnectDirection::kOutput},
+                                   {"VDD", idb::IdbConnectDirection::kInOut, idb::IdbConnectType::kPower},
+                                   {"VSS", idb::IdbConnectDirection::kInOut, idb::IdbConnectType::kGround}},
+                                  LogicKind::kBuffer);
+  auto* sink_master = addMaster("DFF_X1", {{"CLK", idb::IdbConnectDirection::kInput, idb::IdbConnectType::kClock, true}});
+
+  auto* source = addInst("source", source_master);
+  auto* alt_source = addInst("alt_source", source_master);
+  auto* sel_source = addInst("sel_source", source_master);
+  auto* mux = addInst("clk_mux", mux_master);
+  auto* buf1 = addInst("buf1", buffer_master);
+  auto* buf2 = addInst("buf2", buffer_master);
+  auto* sink = addInst("sink", sink_master, true);
+
+  connect("root", {pin(source, "Y"), pin(mux, "B")});
+  connect("alt_in", {pin(alt_source, "Y"), pin(mux, "A")});
+  connect("sel_in", {pin(sel_source, "Y"), pin(mux, "S")});
+  connect("mux_out", {pin(mux, "Y"), pin(buf1, "A")});
+  connect("mid_clk", {pin(buf1, "Y"), pin(buf2, "A")});
+  connect("leaf_clk", {pin(buf2, "Y"), pin(sink, "CLK")});
+
+  const auto build = trace(clockData({primaryClock("clk", "root")}));
+
+  ASSERT_EQ(build.output.clock_targets.size(), 1U);
+  const auto& target = build.output.clock_targets.front();
+  EXPECT_EQ(target.clock_net_name, "root");
+  EXPECT_NE(findRecord(build, "clk", "leaf_clk", "accepted"), nullptr);
+  EXPECT_TRUE(build.summary.unowned_clock_like_records.empty());
+
+  const auto mux_step = std::ranges::find_if(target.propagation_steps, [](const auto& step) { return step.inst_name == "clk_mux"; });
+  ASSERT_NE(mux_step, target.propagation_steps.end());
+  EXPECT_EQ(mux_step->kind, icts::ClockTracePropagationKind::kClockMux);
+  EXPECT_EQ(mux_step->input_pin_name, "B");
+  EXPECT_EQ(mux_step->output_pin_name, "Y");
+
+  // Generated clock still stops at an unpinned mux even when sinks are behind buffers.
+  const auto gen_build = trace(clockData({primaryClock("master", "alt_in"), generatedClock("gen", "root", "master")}));
+  const auto* gen_stop = findRecord(gen_build, "gen", "mux_out", "trace_stop");
+  ASSERT_NE(gen_stop, nullptr);
+  EXPECT_EQ(gen_stop->target_kind, "clock_mux_select_undecidable_generated_clock");
+  EXPECT_EQ(findRecord(gen_build, "gen", "leaf_clk", "accepted"), nullptr);
+}
+
+TEST_F(ClockTraceFixtureInterface, CaseConstrainedMuxWithPgInoutPinsSelectsActiveInputThroughBufferedChain)
+{
+  auto* source_master = addMaster("CLK_SOURCE", {{"Y", idb::IdbConnectDirection::kOutput}});
+  auto* mux_master = addMaster("MUX2_PG",
+                               {{"A"},
+                                {"B"},
+                                {"S"},
+                                {"Y", idb::IdbConnectDirection::kOutput},
+                                {"VDD", idb::IdbConnectDirection::kInOut, idb::IdbConnectType::kPower},
+                                {"VSS", idb::IdbConnectDirection::kInOut, idb::IdbConnectType::kGround}});
+  auto* mux_out = _lib_cells.at("MUX2_PG")->get_cell_port_or_port_bus("Y");
+  mux_out->set_func_expr_str("A&!S + B&S");
+  mux_out->set_func_expr(liberty_convert_expr(liberty_parse_expr("A&!S + B&S")));
+
+  auto* buffer_master = addMaster("BUF_PG",
+                                  {{"A"},
+                                   {"Y", idb::IdbConnectDirection::kOutput},
+                                   {"VDD", idb::IdbConnectDirection::kInOut, idb::IdbConnectType::kPower},
+                                   {"VSS", idb::IdbConnectDirection::kInOut, idb::IdbConnectType::kGround}},
+                                  LogicKind::kBuffer);
+  auto* sink_master = addMaster("DFF_X1", {{"CLK", idb::IdbConnectDirection::kInput, idb::IdbConnectType::kClock, true}});
+
+  auto* src_a = addInst("src_a", source_master);
+  auto* src_b = addInst("src_b", source_master);
+  auto* src_s = addInst("src_s", source_master);
+  auto* mux = addInst("mode_mux", mux_master);
+  auto* buf = addInst("buf", buffer_master);
+  auto* sink = addInst("sink", sink_master, true);
+
+  connect("clk_a", {pin(src_a, "Y"), pin(mux, "A")});
+  connect("clk_b", {pin(src_b, "Y"), pin(mux, "B")});
+  connect("sel", {pin(src_s, "Y"), pin(mux, "S")});
+  connect("mux_out", {pin(mux, "Y"), pin(buf, "A")});
+  connect("leaf_clk", {pin(buf, "Y"), pin(sink, "CLK")});
+
+  auto data = clockData({primaryClock("clk_a", "clk_a"), primaryClock("clk_b", "clk_b")});
+  data.case_analyses.push_back(icts::SdcCaseAnalysis{
+      .value = icts::SdcCaseValue::kOne,
+      .objects = {{.kind = icts::SdcObjectKind::kPin, .name = "mode_mux/S"}},
+  });
+
+  const auto build = trace(data);
+  ASSERT_TRUE(build.ok()) << build.message;
+  ASSERT_EQ(build.output.clock_targets.size(), 1U);
+  EXPECT_EQ(build.output.clock_targets.front().clock_name, "clk_b");
+  EXPECT_NE(findRecord(build, "clk_b", "leaf_clk", "accepted"), nullptr);
+  EXPECT_EQ(findRecord(build, "clk_a", "leaf_clk", "accepted"), nullptr);
+  const auto mux_step = std::ranges::find_if(build.output.clock_targets.front().propagation_steps,
+                                             [](const auto& step) { return step.inst_name == "mode_mux"; });
+  ASSERT_NE(mux_step, build.output.clock_targets.front().propagation_steps.end());
+  EXPECT_EQ(mux_step->kind, icts::ClockTracePropagationKind::kModeSelectedMux);
+}
+
+TEST_F(ClockTraceFixtureInterface, CaseConstrainedCombGateWithPgInoutPinsReachesSinksThroughSinkSearch)
+{
+  auto* source_master = addMaster("CLK_SOURCE", {{"Y", idb::IdbConnectDirection::kOutput}});
+  auto* mux_master = addMaster("MUX2_PG",
+                               {{"A"},
+                                {"B"},
+                                {"S"},
+                                {"Y", idb::IdbConnectDirection::kOutput},
+                                {"VDD", idb::IdbConnectDirection::kInOut, idb::IdbConnectType::kPower},
+                                {"VSS", idb::IdbConnectDirection::kInOut, idb::IdbConnectType::kGround}});
+  auto* mux_out = _lib_cells.at("MUX2_PG")->get_cell_port_or_port_bus("Y");
+  mux_out->set_func_expr_str("A&!S + B&S");
+  mux_out->set_func_expr(liberty_convert_expr(liberty_parse_expr("A&!S + B&S")));
+
+  auto* gate_master = addMaster("AND2_PG",
+                                {{"A"},
+                                 {"B"},
+                                 {"Y", idb::IdbConnectDirection::kOutput},
+                                 {"VDD", idb::IdbConnectDirection::kInOut, idb::IdbConnectType::kPower},
+                                 {"VSS", idb::IdbConnectDirection::kInOut, idb::IdbConnectType::kGround}});
+  auto* gate_out = _lib_cells.at("AND2_PG")->get_cell_port_or_port_bus("Y");
+  gate_out->set_func_expr_str("A&B");
+  gate_out->set_func_expr(liberty_convert_expr(liberty_parse_expr("A&B")));
+
+  auto* sink_master = addMaster("DFF_X1", {{"CLK", idb::IdbConnectDirection::kInput, idb::IdbConnectType::kClock, true}});
+
+  auto* src_clk = addInst("src_clk", source_master);
+  auto* src_alt = addInst("src_alt", source_master);
+  auto* src_sel = addInst("src_sel", source_master);
+  auto* src_en = addInst("src_en", source_master);
+  auto* mux = addInst("clk_mux", mux_master);
+  auto* gate = addInst("en_gate", gate_master);
+  auto* sink = addInst("sink", sink_master, true);
+
+  connect("clk", {pin(src_clk, "Y"), pin(mux, "B")});
+  connect("alt", {pin(src_alt, "Y"), pin(mux, "A")});
+  connect("sel", {pin(src_sel, "Y"), pin(mux, "S")});
+  connect("mux_out", {pin(mux, "Y"), pin(gate, "A")});
+  connect("en", {pin(src_en, "Y"), pin(gate, "B")});
+  connect("gated_clk", {pin(gate, "Y"), pin(sink, "CLK")});
+
+  auto data = clockData({primaryClock("clk", "clk")});
+  data.case_analyses.push_back(icts::SdcCaseAnalysis{
+      .value = icts::SdcCaseValue::kOne,
+      .objects = {{.kind = icts::SdcObjectKind::kPin, .name = "en_gate/B"}},
+  });
+
+  const auto build = trace(data);
+  ASSERT_TRUE(build.ok()) << build.message;
+  const auto* mux_through = findRecord(build, "clk", "mux_out", "trace_through");
+  ASSERT_NE(mux_through, nullptr);
+  EXPECT_EQ(mux_through->target_kind, "clock_mux_select_undecidable");
+  const auto* stop = findRecord(build, "clk", "gated_clk", "trace_stop");
+  ASSERT_NE(stop, nullptr);
+  EXPECT_EQ(stop->target_kind, "case_constrained_comb_clock_gate");
 }
 
 }  // namespace
