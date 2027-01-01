@@ -18,10 +18,12 @@
 #include "FillerInserter.hpp"
 
 #include <algorithm>
+#include <boost/polygon/polygon.hpp>
 #include <cctype>
 #include <limits>
 #include <map>
 #include <memory>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -141,6 +143,66 @@ idb::IdbRect transformMasterRect(const idb::IdbRect& master_rect, int32_t inst_x
                              static_cast<int32_t>(master_h));
   tf.transformRect(&rect);
   return rect;
+}
+
+idb::IdbRect transformMasterPortViaRect(const idb::IdbRect& master_rect, int32_t via_cx, int32_t via_cy,
+                                        int32_t inst_x, int32_t inst_y, idb::IdbOrient orient,
+                                        uint32_t master_w, uint32_t master_h)
+{
+  // Match IdbPins::transformVia: port vias transform their center coordinate and keep
+  // their via enclosure rectangles unrotated in design space.
+  idb::IdbCoordinate<int32_t> center(inst_x + via_cx, inst_y + via_cy);
+  idb::IdbCoordinate<int32_t> origin(inst_x, inst_y);
+  idb::IdbOrientTransform tf(normalizeOrient(orient), &origin, static_cast<int32_t>(master_w),
+                             static_cast<int32_t>(master_h));
+  tf.transformCoordinate(&center);
+  idb::IdbRect rect(master_rect);
+  rect.moveByStep(center.get_x() - via_cx, center.get_y() - via_cy);
+  return rect;
+}
+
+std::vector<idb::IdbRect> mergeMaximalRects(const std::vector<idb::IdbRect>& rects)
+{
+  std::vector<idb::IdbRect> merged;
+  if (rects.empty()) {
+    return merged;
+  }
+  if (rects.size() == 1) {
+    if (rects[0].get_low_x() < rects[0].get_high_x() && rects[0].get_low_y() < rects[0].get_high_y()) {
+      merged.push_back(rects[0]);
+    }
+    return merged;
+  }
+
+  namespace gtl = boost::polygon;
+  using GtlRect = gtl::rectangle_data<int32_t>;
+  gtl::polygon_90_set_data<int32_t> polyset;
+  for (const idb::IdbRect& r : rects) {
+    const int32_t lx = std::min(r.get_low_x(), r.get_high_x());
+    const int32_t ly = std::min(r.get_low_y(), r.get_high_y());
+    const int32_t hx = std::max(r.get_low_x(), r.get_high_x());
+    const int32_t hy = std::max(r.get_low_y(), r.get_high_y());
+    if (lx < hx && ly < hy) {
+      polyset.insert(GtlRect(lx, ly, hx, hy));
+    }
+  }
+  std::vector<GtlRect> max_rects;
+  gtl::get_max_rectangles(max_rects, polyset);
+  merged.reserve(max_rects.size());
+  for (const GtlRect& gr : max_rects) {
+    merged.emplace_back(gtl::xl(gr), gtl::yl(gr), gtl::xh(gr), gtl::yh(gr));
+  }
+  return merged;
+}
+
+ecc::geometry::GeometryStoreOptions makeFillerStoreOptions()
+{
+  // Keep long FOLLOWPIN rails (up to ~16 mm) in the spatial grid instead of falling into
+  // the linear _large_by_layer bucket on every candidate site.
+  ecc::geometry::GeometryStoreOptions options;
+  options.spatial_index.tile_size = 8192;
+  options.spatial_index.max_tiles_per_shape = 2048;
+  return options;
 }
 
 ecc::geometry::OwnerId makeDerivedOwnerId(ecc::geometry::OwnerType parent_type, ecc::geometry::OwnerId parent_id)
@@ -330,10 +392,17 @@ idb::IdbSpecialNet* resolveFillerPGSpecialNet(idb::IdbDesign* design, idb::IdbTe
     return nullptr;
   }
   auto* snets = design->get_special_net_list();
+  const bool is_pwr = term->is_power() || term->get_type() == idb::IdbConnectType::kPower;
+  const bool is_gnd = term->is_ground() || term->get_type() == idb::IdbConnectType::kGround;
   idb::IdbSpecialNet* sn = snets->find_net(term->get_name());
-  if (sn == nullptr && (term->is_power() || term->get_type() == idb::IdbConnectType::kPower)) {
+  if (sn != nullptr
+      && ((is_pwr && sn->get_connect_type() == idb::IdbConnectType::kGround)
+          || (is_gnd && sn->get_connect_type() == idb::IdbConnectType::kPower))) {
+    sn = nullptr;
+  }
+  if (sn == nullptr && is_pwr) {
     sn = pg.default_pwr;
-  } else if (sn == nullptr && (term->is_ground() || term->get_type() == idb::IdbConnectType::kGround)) {
+  } else if (sn == nullptr && is_gnd) {
     sn = pg.default_gnd;
   }
   return sn;
@@ -345,6 +414,8 @@ idb::IdbSpecialNet* resolveFillerPGSpecialNet(idb::IdbDesign* design, idb::IdbTe
 class FillerDrcChecker
 {
  public:
+  FillerDrcChecker() : _store(makeFillerStoreOptions()) {}
+
   void init(idb::IdbDesign* design, idb::IdbLayout* layout, const FillerPGSpecialNets& pg_nets,
             const std::vector<FIMaster>& masters)
   {
@@ -405,6 +476,8 @@ class FillerDrcChecker
           }
           if (item->get_spacing_type() == idb::IdbLayerSpacingType::kSpacingDefault) {
             rmeta.min_spacing = std::max(rmeta.min_spacing, item->get_min_spacing());
+          } else if (item->get_spacing_type() == idb::IdbLayerSpacingType::kSpacingRange) {
+            rmeta.max_rule_width = std::max(rmeta.max_rule_width, item->get_min_width());
           }
           rmeta.max_spacing = std::max(rmeta.max_spacing, item->get_min_spacing());
         }
@@ -412,6 +485,7 @@ class FillerDrcChecker
       if (auto tbl = rlayer->get_spacing_table(); tbl && tbl->is_parallel() && tbl->get_parallel()) {
         auto par = tbl->get_parallel();
         for (int32_t w : par->get_width_list()) {
+          rmeta.max_rule_width = std::max(rmeta.max_rule_width, w);
           for (int32_t l : par->get_parallel_length_list()) {
             rmeta.max_spacing = std::max(rmeta.max_spacing, tbl->get_parallel_spacing(w, l));
           }
@@ -498,7 +572,9 @@ class FillerDrcChecker
       }
     }
     for (const LocalPGMetalRect& pg : mg.pg_metals) {
-      const idb::IdbRect placed = transformMasterRect(pg.rect, inst_x, inst_y, orient, mw, mh);
+      const idb::IdbRect placed =
+          pg.is_port_via ? transformMasterPortViaRect(pg.rect, pg.via_cx, pg.via_cy, inst_x, inst_y, orient, mw, mh)
+                         : transformMasterRect(pg.rect, inst_x, inst_y, orient, mw, mh);
       if (!isRoutingRectClear(pg.ridx, placed, &pg, 0)) {
         return false;
       }
@@ -510,7 +586,9 @@ class FillerDrcChecker
       }
     }
     for (const LocalPGCutRect& pg_cut : mg.pg_cuts) {
-      const idb::IdbRect placed = transformMasterRect(pg_cut.rect, inst_x, inst_y, orient, mw, mh);
+      const idb::IdbRect placed =
+          pg_cut.is_port_via ? transformMasterPortViaRect(pg_cut.rect, pg_cut.via_cx, pg_cut.via_cy, inst_x, inst_y, orient, mw, mh)
+                             : transformMasterRect(pg_cut.rect, inst_x, inst_y, orient, mw, mh);
       if (!isCutRectClear(pg_cut.cidx, placed, &pg_cut)) {
         return false;
       }
@@ -544,7 +622,9 @@ class FillerDrcChecker
       }
     }
     for (const LocalPGMetalRect& pg : mg.pg_metals) {
-      const idb::IdbRect placed = transformMasterRect(pg.rect, inst_x, inst_y, orient, mw, mh);
+      const idb::IdbRect placed =
+          pg.is_port_via ? transformMasterPortViaRect(pg.rect, pg.via_cx, pg.via_cy, inst_x, inst_y, orient, mw, mh)
+                         : transformMasterRect(pg.rect, inst_x, inst_y, orient, mw, mh);
       ecc::geometry::OwnerRef owner;
       if (pg.snet != nullptr) {
         owner.type = ecc::geometry::OwnerType::kSpecialWireSegment;
@@ -566,7 +646,9 @@ class FillerDrcChecker
       _store.add_rect(_cut_layers[obs_cut.cidx].geom_layer_id, rect32FromIdb(placed), owner);
     }
     for (const LocalPGCutRect& pg_cut : mg.pg_cuts) {
-      const idb::IdbRect placed = transformMasterRect(pg_cut.rect, inst_x, inst_y, orient, mw, mh);
+      const idb::IdbRect placed =
+          pg_cut.is_port_via ? transformMasterPortViaRect(pg_cut.rect, pg_cut.via_cx, pg_cut.via_cy, inst_x, inst_y, orient, mw, mh)
+                             : transformMasterRect(pg_cut.rect, inst_x, inst_y, orient, mw, mh);
       ecc::geometry::OwnerRef owner;
       if (pg_cut.snet != nullptr) {
         const auto snet_id = getOrRegisterSpecialNetOwnerId(pg_cut.snet);
@@ -589,6 +671,7 @@ class FillerDrcChecker
     int order = -1;
     int32_t min_spacing = 0;
     int32_t max_spacing = 0;
+    int32_t max_rule_width = 0;
   };
   struct CutLayerMeta
   {
@@ -624,6 +707,9 @@ class FillerDrcChecker
     std::string term_name;
     bool is_power = false;
     bool is_ground = false;
+    bool is_port_via = false;
+    int32_t via_cx = 0;
+    int32_t via_cy = 0;
   };
   struct LocalCutRect
   {
@@ -638,6 +724,9 @@ class FillerDrcChecker
     std::string term_name;
     bool is_power = false;
     bool is_ground = false;
+    bool is_port_via = false;
+    int32_t via_cx = 0;
+    int32_t via_cy = 0;
   };
   struct MasterGeom
   {
@@ -837,7 +926,7 @@ class FillerDrcChecker
     }
 
     auto pushPortShape = [&](idb::IdbLayerShape* shape, idb::IdbSpecialNet* sn, const std::string& tname, bool is_pwr,
-                             bool is_gnd) {
+                             bool is_gnd, bool is_port_via = false, int32_t via_cx = 0, int32_t via_cy = 0) {
       if (shape == nullptr || shape->get_layer() == nullptr) {
         return;
       }
@@ -850,7 +939,7 @@ class FillerDrcChecker
         }
         for (idb::IdbRect* r : shape->get_rect_list()) {
           if (r != nullptr) {
-            mg.pg_metals.push_back({rit->second, *r, sn, tname, is_pwr, is_gnd});
+            mg.pg_metals.push_back({rit->second, *r, sn, tname, is_pwr, is_gnd, is_port_via, via_cx, via_cy});
           }
         }
       } else if (layer->is_cut()) {
@@ -860,7 +949,7 @@ class FillerDrcChecker
         }
         for (idb::IdbRect* r : shape->get_rect_list()) {
           if (r != nullptr) {
-            mg.pg_cuts.push_back({cit->second, *r, sn, tname, is_pwr, is_gnd});
+            mg.pg_cuts.push_back({cit->second, *r, sn, tname, is_pwr, is_gnd, is_port_via, via_cx, via_cy});
           }
         }
       }
@@ -884,12 +973,15 @@ class FillerDrcChecker
           if (via == nullptr) {
             continue;
           }
+          const auto* coord = via->get_coordinate();
+          const int32_t vx = coord != nullptr ? coord->get_x() : 0;
+          const int32_t vy = coord != nullptr ? coord->get_y() : 0;
           idb::IdbLayerShape bsh = via->get_bottom_layer_shape();
           idb::IdbLayerShape tsh = via->get_top_layer_shape();
           idb::IdbLayerShape csh = via->get_cut_layer_shape();
-          pushPortShape(&bsh, sn, term->get_name(), is_pwr, is_gnd);
-          pushPortShape(&tsh, sn, term->get_name(), is_pwr, is_gnd);
-          pushPortShape(&csh, sn, term->get_name(), is_pwr, is_gnd);
+          pushPortShape(&bsh, sn, term->get_name(), is_pwr, is_gnd, true, vx, vy);
+          pushPortShape(&tsh, sn, term->get_name(), is_pwr, is_gnd, true, vx, vy);
+          pushPortShape(&csh, sn, term->get_name(), is_pwr, is_gnd, true, vx, vy);
         }
       }
     }
@@ -946,16 +1038,16 @@ class FillerDrcChecker
     if (auto net_it = _owner_to_net.find(okey); net_it != _owner_to_net.end() && net_it->second != nullptr) {
       return false;  // Never exempt signal-net metal or pins.
     }
-    if (exempt_snet != nullptr) {
-      auto sit = _owner_to_special_net.find(okey);
-      if (sit != _owner_to_special_net.end() && sit->second == exempt_snet) {
-        return true;
-      }
+    if (auto sit = _owner_to_special_net.find(okey); sit != _owner_to_special_net.end()) {
+      return exempt_snet != nullptr && sit->second == exempt_snet;
     }
-    if (isPinOwnerType(okey.type)) {
+    if (isPinOwnerType(okey.type) || okey.type == ecc::geometry::OwnerType::kVia) {
       auto pit = _owner_pg_tag.find(okey);
       if (pit != _owner_pg_tag.end()) {
         const PGPinTag& tag = pit->second;
+        if ((is_power && tag.is_ground) || (is_ground && tag.is_power)) {
+          return false;
+        }
         if ((!term_name.empty() && tag.term_name == term_name) || (is_power && tag.is_power)
             || (is_ground && tag.is_ground)) {
           return true;
@@ -965,6 +1057,18 @@ class FillerDrcChecker
     return false;
   }
 
+  std::pair<uint8_t, uint64_t> obstacleGroupKey(ecc::geometry::OwnerRef owner) const
+  {
+    const ecc::geometry::OwnerIndexKey okey{owner.type, owner.owner_id};
+    if (auto nit = _owner_to_net.find(okey); nit != _owner_to_net.end() && nit->second != nullptr) {
+      return {1U, reinterpret_cast<uint64_t>(nit->second)};
+    }
+    if (auto sit = _owner_to_special_net.find(okey); sit != _owner_to_special_net.end() && sit->second != nullptr) {
+      return {2U, reinterpret_cast<uint64_t>(sit->second)};
+    }
+    return {static_cast<uint8_t>(owner.type) + 16U, owner.owner_id};
+  }
+
   bool isRoutingRectClear(int ridx, const idb::IdbRect& placed, const LocalPGMetalRect* exempt_pg,
                           int32_t extra_obs_spacing) const
   {
@@ -972,9 +1076,11 @@ class FillerDrcChecker
       return true;
     }
     const auto& rmeta = _routing_layers[ridx];
-    const int32_t margin = std::max(rmeta.max_spacing, extra_obs_spacing) + 1;
+    const int32_t margin = std::max(rmeta.max_spacing, extra_obs_spacing) + std::max(rmeta.max_rule_width, 1) + 1;
     const ecc::geometry::Rect32 qbox{placed.get_low_x() - margin, placed.get_low_y() - margin,
                                      placed.get_high_x() + margin, placed.get_high_y() + margin};
+    using BucketKey = std::tuple<uint8_t, uint64_t, int32_t, int32_t>;
+    std::map<BucketKey, std::vector<idb::IdbRect>> grouped;
     for (ecc::geometry::ShapeId sid : _store.query_intersect(rmeta.geom_layer_id, qbox)) {
       const ecc::geometry::ShapeRecord* rec = _store.find_shape(sid);
       if (rec == nullptr || rec->state != ecc::geometry::ShapeState::kAlive || rec->kind != ecc::geometry::ShapeKind::kRect) {
@@ -1010,10 +1116,27 @@ class FillerDrcChecker
           ob_min_sp = oit->second;
         }
       }
-      const idb::IdbRect existing = idbRectFromRect32(rec->bbox);
-      const int32_t req = requiredRoutingSpacing(ridx, placed, existing, std::max(extra_obs_spacing, ob_min_sp), ob_eff_w);
-      if (!rectClearOfObstacle(placed, existing, req)) {
-        return false;
+      const auto gkey = obstacleGroupKey(owner);
+      grouped[{gkey.first, gkey.second, ob_min_sp, ob_eff_w}].push_back(idbRectFromRect32(rec->bbox));
+    }
+    for (const auto& [bkey, group_rects] : grouped) {
+      const int32_t ob_min_sp = std::get<2>(bkey);
+      const int32_t ob_eff_w = std::get<3>(bkey);
+      if (group_rects.size() == 1) {
+        const idb::IdbRect& existing = group_rects.front();
+        const int32_t req =
+            requiredRoutingSpacing(ridx, placed, existing, std::max(extra_obs_spacing, ob_min_sp), ob_eff_w);
+        if (!rectClearOfObstacle(placed, existing, req)) {
+          return false;
+        }
+        continue;
+      }
+      for (const idb::IdbRect& existing : mergeMaximalRects(group_rects)) {
+        const int32_t req =
+            requiredRoutingSpacing(ridx, placed, existing, std::max(extra_obs_spacing, ob_min_sp), ob_eff_w);
+        if (!rectClearOfObstacle(placed, existing, req)) {
+          return false;
+        }
       }
     }
     return true;
@@ -1313,12 +1436,18 @@ void FillerInserter::initFillerMasterList(FIModel& fi_model, idb::IdbLayout* idb
     fi_master.set_has_interior_geometry(masterHasInteriorMetalOrCut(idb_filler_master));
     fi_master_list.push_back(std::move(fi_master));
   }
-  std::sort(fi_master_list.begin(), fi_master_list.end(), [](const FIMaster& a, const FIMaster& b) {
-    if (a.get_width() != b.get_width()) {
-      return a.get_width() > b.get_width();
-    }
-    return a.get_name() < b.get_name();
-  });
+  if (explicit_list) {
+    // Preserve user priority among equal-width masters (e.g. "-filler FILLCAP8 FILL8").
+    std::stable_sort(fi_master_list.begin(), fi_master_list.end(),
+                     [](const FIMaster& a, const FIMaster& b) { return a.get_width() > b.get_width(); });
+  } else {
+    std::sort(fi_master_list.begin(), fi_master_list.end(), [](const FIMaster& a, const FIMaster& b) {
+      if (a.get_width() != b.get_width()) {
+        return a.get_width() > b.get_width();
+      }
+      return a.get_name() < b.get_name();
+    });
+  }
   fi_model.set_filler_master_list(fi_master_list);
   if (fi_model.get_filler_master_list().empty()) {
     MJLOG.error(Loc::current(), "The filler master list is empty!");

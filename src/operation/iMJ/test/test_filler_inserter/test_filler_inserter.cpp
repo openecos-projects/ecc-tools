@@ -918,6 +918,181 @@ END DESIGN
   std::filesystem::remove_all(work_dir);
   std::cout << "PASS: testNonLowestSingleLayerRailAdmittedAndMultiLayerRejected\n";
 }
+
+auto insertDecaps(const std::string& design, const std::string& fillers)
+{
+  const auto output = std::filesystem::temp_directory_path() / ("test_imj_decap_" + std::to_string(getpid()));
+  std::filesystem::create_directories(output);
+  const auto def = output / "decap.def";
+  std::ofstream(def) << R"(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN decap ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 10000 10000 ) ;
+)" << design << "END DESIGN\n";
+
+  dmInst->reset();
+  const auto lef = std::filesystem::path(__FILE__).parent_path() / "data/decap.lef";
+  require(dmInst->readLef(std::vector<std::string>{lef.string()}, false), "read decap LEF");
+  require(dmInst->readDef(def.string()), "read decap DEF");
+  MJI.initMJ({{"-temp_directory_path", output.string()}});
+  const auto stats = MJI.insertFiller({{"-filler", fillers}});
+  MJI.destroyMJ();
+  std::filesystem::remove_all(output);
+  return stats;
+}
+
+std::string masterAt(int32_t x, int32_t y)
+{
+  for (auto* instance : dmInst->get_idb_design()->get_instance_list()->get_instance_list()) {
+    auto* pos = instance->get_coordinate();
+    if (pos->get_x() == x && pos->get_y() == y) {
+      return instance->get_cell_master()->get_name();
+    }
+  }
+  return {};
+}
+
+void testDecapObsAvoidsSignalWireFallbackToPlainFill()
+{
+  const auto stats = insertDecaps(R"(ROW r CoreSite 1000 1000 N DO 17 BY 1 STEP 200 0 ;
+COMPONENTS 1 ;
+- gate GATE + PLACED ( 2600 1000 ) N ;
+END COMPONENTS
+NETS 1 ;
+- stub + USE SIGNAL + ROUTED M1 ( 1300 1500 ) ( 2000 1500 ) ;
+END NETS
+)", "FILLCAP8 FILL8");
+  require(masterAt(1000, 1000) == "FILL8", "signal wire intersects decap OBS");
+  require(masterAt(2800, 1000) == "FILLCAP8", "clean gap must preserve requested decap priority");
+  require(stats.inserted == 2 && stats.unfilled_sites == 0, "same-width fallback must fill both gaps");
+}
+
+void testDecapProtrudingPGPinAvoidsSignalWireAndSpacing()
+{
+  // The VSS finger ends at x=2470. The adjacent gate pin starts at x=2570.
+  const auto stats = insertDecaps(R"(ROW short_n CoreSite 1000 1000 N DO 8 BY 1 STEP 200 0 ;
+ROW short_fs CoreSite 1000 2800 FS DO 8 BY 1 STEP 200 0 ;
+ROW spacing CoreSite 1000 4600 N DO 8 BY 1 STEP 200 0 ;
+ROW clean CoreSite 1000 6400 FS DO 9 BY 1 STEP 200 0 ;
+COMPONENTS 1 ;
+- gate GATE + PLACED ( 2600 6400 ) FS ;
+END COMPONENTS
+SPECIALNETS 2 ;
+- VSS + USE GROUND
+  + ROUTED M1 300 + SHAPE FOLLOWPIN ( 0 1000 ) ( 10000 1000 )
+  NEW M1 300 + SHAPE FOLLOWPIN ( 0 4600 ) ( 10000 4600 )
+  NEW M1 300 + SHAPE FOLLOWPIN ( 0 8200 ) ( 10000 8200 ) ;
+- VDD + USE POWER
+  + ROUTED M1 300 + SHAPE FOLLOWPIN ( 0 2800 ) ( 10000 2800 )
+  NEW M1 300 + SHAPE FOLLOWPIN ( 0 6400 ) ( 10000 6400 ) ;
+END SPECIALNETS
+NETS 4 ;
+- ant_diode3_n + USE SIGNAL + ROUTED M1 ( 2200 1400 ) ( 2500 1400 ) ;
+- ant_diode3_fs + USE SIGNAL + ROUTED M1 ( 2200 4200 ) ( 2500 4200 ) ;
+- ant_diode5 + USE SIGNAL + ROUTED M1 ( 2200 5210 ) ( 2500 5210 ) ;
+- near ( gate A ) + USE SIGNAL ;
+END NETS
+)", "FILLCAP8_PG FILL8");
+  require(masterAt(1000, 1000) == "FILL8", "VSS finger shorts signal on N row");
+  require(masterAt(1000, 2800) == "FILL8", "mirrored VSS finger shorts signal on FS row");
+  require(masterAt(1000, 4600) == "FILL8", "40 DBU spacing to the signal stub violates 90 DBU minimum");
+  require(masterAt(1000, 6400) == "FILLCAP8_PG", "100 DBU pin spacing is legal for narrow shapes beside same-net rails");
+  require(stats.inserted == 4 && stats.unfilled_sites == 0, "expected all four gaps filled");
+}
+
+void testDecapSpacingUsesMergedWireWidth()
+{
+  // Symmetric 200+200 and asymmetric 250+150 strips both combine to 400 DBU width
+  // (requiring 140 DBU PRL spacing at a 100 DBU gap), even when the second strip starts
+  // 350 DBU away (> max_spacing + 2*width = 340 DBU).
+  const auto stats = insertDecaps(R"(ROW sym CoreSite 1000 1000 N DO 8 BY 1 STEP 200 0 ;
+ROW asym CoreSite 1000 4000 N DO 8 BY 1 STEP 200 0 ;
+COMPONENTS 0 ;
+END COMPONENTS
+NETS 2 ;
+- wide_sym + USE SIGNAL
+  + ROUTED M1 ( 2000 1620 ) RECT ( 0 0 600 200 )
+  NEW M1 ( 2000 1820 ) RECT ( 0 0 600 200 ) ;
+- wide_asym + USE SIGNAL
+  + ROUTED M1 ( 2000 4620 ) RECT ( 0 0 600 250 )
+  NEW M1 ( 2000 4870 ) RECT ( 0 0 600 150 ) ;
+END NETS
+)", "FILLCAP8_PG FILL8");
+  require(masterAt(1000, 1000) == "FILL8", "touching signal rectangles must use the combined PRL width");
+  require(masterAt(1000, 4000) == "FILL8", "asymmetric touching strip beyond 2*width must still merge for PRL width");
+  require(stats.inserted == 2 && stats.unfilled_sites == 0, "expected both rows filled with plain fallback");
+}
+
+void testAsymmetricPortViaOnMirroredRowAndPolarityConflict()
+{
+  // On FS row (origin y=1000, height=1800), port via center (800, 900) stays at (1800, 1900)
+  // and keeps V12_ASYM's unrotated M1 enclosure [1750..1850] x [1850..2150].
+  // A signal at y=2100 overlaps the real placed enclosure (while old flipped check expected y=[1650..1950]).
+  const auto stats1 = insertDecaps(R"(ROW fs_row CoreSite 1000 1000 FS DO 8 BY 1 STEP 200 0 ;
+COMPONENTS 0 ;
+END COMPONENTS
+NETS 1 ;
+- sig_top + USE SIGNAL + ROUTED M1 ( 1700 2100 ) ( 1950 2100 ) ;
+END NETS
+)", "FILLCAP8_ASYM_VIA FILL8");
+  require(masterAt(1000, 1000) == "FILL8", "asymmetric port via on FS row must match unrotated IdbPins geometry");
+  require(stats1.inserted == 1 && stats1.unfilled_sites == 0, "expected plain fallback for FS asymmetric port via");
+
+  // Ground terminal named 'VDD' must NOT be exempted against a USE POWER special net named 'VDD'.
+  const auto stats2 = insertDecaps(R"(ROW r CoreSite 1000 1000 N DO 8 BY 1 STEP 200 0 ;
+COMPONENTS 0 ;
+END COMPONENTS
+SPECIALNETS 1 ;
+- VDD + USE POWER
+  + ROUTED M1 200 ( 1500 1600 ) ( 1900 1600 ) ;
+END SPECIALNETS
+)", "FILLCAP8_POL_CONFLICT FILL8");
+  require(masterAt(1000, 1000) == "FILL8", "ground terminal named VDD must not exempt against POWER net VDD");
+  require(stats2.inserted == 1 && stats2.unfilled_sites == 0, "expected plain fallback on PG polarity conflict");
+}
+
+void testDecapViaAndCutSpacing()
+{
+  // Each candidate has a VSS port via centered at x=1800 and a cut OBS at x=1300.
+  const auto stats = insertDecaps(R"(ROW near_vss CoreSite 1000 1000 N DO 8 BY 1 STEP 200 0 ;
+ROW clean_vss CoreSite 1000 3000 N DO 8 BY 1 STEP 200 0 ;
+ROW signal CoreSite 1000 5000 N DO 8 BY 1 STEP 200 0 ;
+ROW obs CoreSite 1000 7000 N DO 8 BY 1 STEP 200 0 ;
+COMPONENTS 0 ;
+END COMPONENTS
+SPECIALNETS 1 ;
+- VSS + USE GROUND
+  + ROUTED M1 100 ( 1950 1900 ) V12
+  NEW M1 100 ( 2050 3900 ) V12
+  NEW M1 100 ( 1300 7900 ) V12 ;
+END SPECIALNETS
+NETS 1 ;
+- stub + USE SIGNAL + ROUTED M1 ( 2050 5900 ) V12 ;
+END NETS
+)", "FILLCAP8_VIA FILL8");
+  require(masterAt(1000, 1000) == "FILL8", "50 DBU gap violates same-net cut spacing");
+  require(masterAt(1000, 3000) == "FILLCAP8_VIA", "150 DBU gap satisfies same-net cut spacing");
+  require(masterAt(1000, 5000) == "FILL8", "150 DBU gap violates different-net cut spacing");
+  require(masterAt(1000, 7000) == "FILL8", "VSS via cannot overlap an OBS cut");
+  require(stats.inserted == 4 && stats.unfilled_sites == 0, "cut conflicts must allow plain filler fallback");
+}
+
+void testExplicitDecapOnlySkipsBlockedSiteWithoutAbandoningSegment()
+{
+  // FILLCAP4's nonzero LEF origin puts its OBS at (100,350)-(700,640) relative to the site.
+  const auto stats = insertDecaps(R"(ROW r CoreSite 1000 1000 N DO 12 BY 1 STEP 200 0 ;
+COMPONENTS 0 ;
+END COMPONENTS
+NETS 1 ;
+- stub + USE SIGNAL + ROUTED M1 ( 1050 1500 ) ( 1300 1500 ) ;
+END NETS
+)", "FILLCAP4");
+  require(stats.inserted == 2 && masterAt(1400, 1000) == "FILLCAP4" && masterAt(2200, 1000) == "FILLCAP4",
+          "decap-only insertion should resume at site 2 and fill through site 9");
+  require(stats.unfilled_sites == 4 && stats.short_gaps == 0, "count two skipped and two trailing sites exactly once");
+}
 }  // namespace
 
 int main(int argc, char** argv)
@@ -968,5 +1143,12 @@ int main(int argc, char** argv)
   testDecapDrcSafetyAndFallback();
   testHaloFenceSiteHeightSymmetryRespect();
   testNonLowestSingleLayerRailAdmittedAndMultiLayerRejected();
+  testDecapObsAvoidsSignalWireFallbackToPlainFill();
+  testDecapProtrudingPGPinAvoidsSignalWireAndSpacing();
+  testDecapSpacingUsesMergedWireWidth();
+  testAsymmetricPortViaOnMirroredRowAndPolarityConflict();
+  testDecapViaAndCutSpacing();
+  testExplicitDecapOnlySkipsBlockedSiteWithoutAbandoningSegment();
+  dmInst->reset();
   return 0;
 }
