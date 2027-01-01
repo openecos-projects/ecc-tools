@@ -729,6 +729,8 @@ bool OpenStaIncBackend::syncDesignDeltaToSta(const std::unordered_set<InstId>& e
       // never see stale parasitics.
       if (record_in_trial && !trial_stack_.empty()) {
         snapshotNetRcForActiveTrials(nid);
+      } else if (!record_in_trial && design_.currentTransactionId() != 0) {
+        materializeSpefNetIfNeeded(nid);
       }
       sta::Net* snet = net_to_sta_[nid];
       if (late_parasitics_) late_parasitics_->deleteParasitics(snet);
@@ -786,6 +788,12 @@ bool OpenStaIncBackend::syncDesignDeltaToSta(const std::unordered_set<InstId>& e
     any_dv_delta_applied = true;
     topo_changed_nets.insert(nid);
     newly_created_nets.insert(nid);
+    if (has_rc_tree_[0][nid] || pi_elmore_backups_[0][nid]) {
+      rc_dirty_[0][nid] = 1;
+    }
+    if (split_corner_parasitics_ && (has_rc_tree_[1][nid] || pi_elmore_backups_[1][nid])) {
+      rc_dirty_[1][nid] = 1;
+    }
     if (record_in_trial && !trial_stack_.empty()) {
       trial_stack_.back().had_structural_mutation = true;
       trial_stack_.back().structural_preamble_dirty = true;

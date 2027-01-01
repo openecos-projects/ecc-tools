@@ -486,8 +486,10 @@ class FillerDrcChecker
         auto par = tbl->get_parallel();
         for (int32_t w : par->get_width_list()) {
           rmeta.max_rule_width = std::max(rmeta.max_rule_width, w);
-          for (int32_t l : par->get_parallel_length_list()) {
-            rmeta.max_spacing = std::max(rmeta.max_spacing, tbl->get_parallel_spacing(w, l));
+        }
+        for (const auto& row : par->get_spacing_table()) {
+          for (int32_t val : row) {
+            rmeta.max_spacing = std::max(rmeta.max_spacing, val);
           }
         }
       }

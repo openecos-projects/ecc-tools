@@ -1184,8 +1184,11 @@ std::vector<RoutingObstacleBox> LocalStubRouter::queryMergedRoutingObstacles(int
         auto pit = _owner_pg_tag.find(okey);
         if (pit != _owner_pg_tag.end()) {
           const PGPinTag& tag = pit->second;
-          if ((!exempt_pg->term_name.empty() && tag.term_name == exempt_pg->term_name) ||
-              (exempt_pg->is_power && tag.is_power) || (exempt_pg->is_ground && tag.is_ground)) {
+          const bool polarity_conflict =
+              (exempt_pg->is_power && tag.is_ground) || (exempt_pg->is_ground && tag.is_power);
+          if (!polarity_conflict &&
+              ((!exempt_pg->term_name.empty() && tag.term_name == exempt_pg->term_name) ||
+               (exempt_pg->is_power && tag.is_power) || (exempt_pg->is_ground && tag.is_ground))) {
             continue;
           }
         }
@@ -1526,8 +1529,11 @@ bool LocalStubRouter::checkCutSetValid(const std::vector<CutShapeBox>& proposed_
             auto pit = _owner_pg_tag.find(okey);
             if (pit != _owner_pg_tag.end()) {
               const PGPinTag& tag = pit->second;
-              if ((!exempt_pg->term_name.empty() && tag.term_name == exempt_pg->term_name) ||
-                  (exempt_pg->is_power && tag.is_power) || (exempt_pg->is_ground && tag.is_ground)) {
+              const bool polarity_conflict =
+                  (exempt_pg->is_power && tag.is_ground) || (exempt_pg->is_ground && tag.is_power);
+              if (!polarity_conflict &&
+                  ((!exempt_pg->term_name.empty() && tag.term_name == exempt_pg->term_name) ||
+                   (exempt_pg->is_power && tag.is_power) || (exempt_pg->is_ground && tag.is_ground))) {
                 continue;
               }
             }
