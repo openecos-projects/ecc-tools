@@ -383,27 +383,6 @@ class PreCp2Transaction
 
 }  // namespace
 
-auto ClockOptPassState::runPreCp2WithCheckpoint(std::vector<ClockCheckpoint>& history, std::vector<Progress>& progress,
-                                                std::vector<ClockOptKey>& resized_clocks, const std::function<std::optional<OptimizationSummary>()>& resize,
-                                                bool cache_pre_resize_paths) -> std::optional<OptimizationSummary>
-{
-  if (!retained || !facts || !allLegal(*retained) || !retained_design->preexisting_clock_edits().gate_resizes.empty())
-    return std::nullopt;
-
-  // Electrical closure discards its checkpoint when CP1 was already legal.
-  const bool saved_pre_resize = (history.empty() || history.back().pass != 0U) && saveCheckpoint(0U, history, progress);
-  if (cache_pre_resize_paths)
-    progress.back().pre_resize_paths = facts->path_limits;
-  progress.back().resized_before = resized_clocks.size();
-  auto failure = resize();
-  if (saved_pre_resize && (failure || retained_design->preexisting_clock_edits().gate_resizes.empty())) {
-    history.pop_back();
-    // A rejected resize can already have advanced the timing floors.
-    restoreProgress(progress, &resized_clocks);
-  }
-  return failure;
-}
-
 auto runPreCp2GateResize(DataManager& manager, std::unique_ptr<Design>& retained_design, ClockLayout& layout, ClockPlacementCache* placement_cache,
                          ClockGateResizeBaseline* before_gate_resizes, std::vector<std::pair<std::string, std::string>>* resized_clocks,
                          ScopedFastStaContext& retained_context, std::optional<std::vector<ClockEvalState>>& retained, std::optional<ClockOptContext>& facts,

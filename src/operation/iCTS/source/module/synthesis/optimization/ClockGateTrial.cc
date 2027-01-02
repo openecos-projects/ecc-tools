@@ -32,6 +32,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include "ClockCheckpointDelta.hh"
 #include "ClockEvalState.hh"
 #include "ClockOptSession.hh"
 #include "ClockOptimizer.hh"
@@ -505,13 +506,25 @@ auto VerifyClockCheckpoints(std::unique_ptr<Design>& design, ClockLayout& layout
   while (!verify()) {
     if (history.empty())
       return false;
-    auto& last = history.back();
-    CTSLOG.info(Loc::current(), "Clock final rollback: checkpoint=", kCheckpoints.at(last.pass));
-    design = std::move(last.design);
-    if (last.rebuild_clock_dag)
-      (void) design->rebuildClockDAG();
-    layout = std::move(last.layout);
+    auto last = std::move(history.back());
     history.pop_back();
+    CTSLOG.info(Loc::current(), "Clock final rollback: checkpoint=", kCheckpoints.at(last.pass));
+    if (last.delta != nullptr) {
+      if (design == nullptr)
+        return false;
+      auto restored = ApplyClockCheckpointDelta(*design, layout, *last.delta);
+      if (!restored.has_value())
+        return false;
+      design = std::move(restored->first);
+      layout = std::move(restored->second);
+    } else {
+      if (last.design == nullptr)
+        return false;
+      design = std::move(last.design);
+      layout = std::move(last.layout);
+    }
+    if (last.rebuild_clock_dag && !design->get_clock_dag().is_valid() && !design->rebuildClockDAG())
+      return false;
   }
   return true;
 }
