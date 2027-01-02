@@ -10,7 +10,9 @@
 #include <stdexcept>
 #include <string>
 
+#include "DRCEngine.hpp"
 #include "DRCInterface.hpp"
+#include "DataManager.hpp"
 #include "RTInterface.hpp"
 #include "idm.h"
 #include "json.hpp"
@@ -377,6 +379,68 @@ int main()
 
   dmInst->reset();
   std::filesystem::remove_all(root);
-  std::cout << "PASS: irt_macro_pin_blockage_test (all 9 macro-notch & sole-layer blockage nets routed with 0 DRCs)\n";
+
+  // Regression: cut-layer macro OBS spacing (is_routing=false from iDRC) must be
+  // normalized at the iRT boundary to the below routing layer with origin_is_routing=false
+  // and expanded onto {0, +1} without crashing DRCEngine::filterViolationList().
+  {
+    const auto cut_root = std::filesystem::temp_directory_path() / ("irt-macro-cut-obs-" + std::to_string(getpid()));
+    std::filesystem::create_directories(cut_root);
+    std::string cut_lef = kSynthLef;
+    for (const char* m : {"M1", "M2", "M3", "M4"}) {
+      const std::string bad = std::string("    LAYER ") + m + " ;\n      SPACING ";
+      const std::string good = std::string("    LAYER ") + m + " SPACING ";
+      if (const auto p = cut_lef.find(bad); p != std::string::npos) {
+        cut_lef.replace(p, bad.size(), good);
+      }
+    }
+    const std::string anchor = "    LAYER M4 SPACING 0.150 ;\n      RECT 0.000 0.000 16.000 10.000 ;\n";
+    const auto pos = cut_lef.find(anchor);
+    require(pos != std::string::npos, "Failed to locate M4 OBS anchor in synthetic LEF");
+    cut_lef.insert(pos + anchor.size(),
+                   "    LAYER V1 SPACING 0.110 ;\n      RECT 0.000 0.000 16.000 10.000 ;\n"
+                   "    LAYER V2 SPACING 0.110 ;\n      RECT 0.000 0.000 16.000 10.000 ;\n");
+    const auto cut_lef_path = cut_root / "tech_macro_cut.lef";
+    const auto cut_def_path = cut_root / "design_cut.def";
+    writeTextFile(cut_lef_path, cut_lef);
+    writeTextFile(cut_def_path, buildSynthDef());
+
+    dmInst->reset();
+    require(dmInst->readLef({cut_lef_path.string()}, true), "Failed to read synthetic cut-OBS LEF");
+    require(dmInst->readDef(cut_def_path.string()), "Failed to read synthetic cut-OBS DEF");
+
+    std::map<std::string, std::any> cut_rt_config;
+    cut_rt_config["-temp_directory_path"] = (cut_root / "rt_tmp").string() + "/";
+    cut_rt_config["-thread_number"] = 2;
+    cut_rt_config["-bottom_routing_layer"] = std::string("M2");
+    cut_rt_config["-top_routing_layer"] = std::string("M5");
+    cut_rt_config["-output_inter_result"] = 0;
+
+    RTI.initRT(cut_rt_config);
+    // Inject a cut shape on V2 (cut_layer_idx=1, adjacent to M2=1 and M3=2) overlapping u_mem_bot
+    // at (12000, 4000)-(28000, 14000) to force a cut-layer kMacroObsSpacing violation through DRCEngine.
+    RTDE.init();
+    const std::vector<ids::Shape> result_shapes{RTI.getIDSShape(0, irt::LayerRect(15000, 8000, 15100, 8100, 1), false)};
+    const auto violations = RTDE.getViolationList({}, result_shapes, {0}, {}, {}, irt::DEProcType::kGet, irt::DENetType::kRouteHybrid);
+    RTDE.destroy();
+    std::set<int32_t> expanded_layers;
+    for (const auto& v : violations) {
+      if (v.get_violation_type() != irt::ViolationType::kMacroObsSpacing) {
+        continue;
+      }
+      require(v.get_is_routing(), "Normalized cut-layer violation must have is_routing=true");
+      require(!v.get_origin_is_routing(), "Normalized cut-layer violation must preserve origin_is_routing=false");
+      require(v.get_origin_layer_idx() == 1, "Expected V2 cut-layer violation origin below-routing layer M2 (idx=1)");
+      expanded_layers.insert(v.get_violation_shape().get_layer_idx());
+    }
+    require(expanded_layers == std::set<int32_t>({1, 2}), "Expected cut-layer kMacroObsSpacing expansion onto flanking layers {M2=1, M3=2}");
+
+    RTI.runRT();
+    RTI.destroyRT();
+    dmInst->reset();
+    std::filesystem::remove_all(cut_root);
+  }
+
+  std::cout << "PASS: irt_macro_pin_blockage_test (all 9 macro-notch & sole-layer blockage nets routed with 0 DRCs + cut-layer macro OBS normalized)\n";
   return 0;
 }
