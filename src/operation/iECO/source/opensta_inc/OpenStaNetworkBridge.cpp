@@ -626,6 +626,7 @@ bool OpenStaIncBackend::syncDesignDeltaToSta(const std::unordered_set<InstId>& e
       if (nid < tf.orig_net_slots && tf.saved_rc.find(nid) == tf.saved_rc.end()) {
         tf.saved_rc.emplace(nid, captureTrialRcSnapshot(nid));
       }
+      tf.saved_rc_invalidated = false;
       tf.touched_nets.insert(nid);
     }
   };

@@ -356,6 +356,7 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
     bool requires_full_timing = false;
     bool used_local_eval = false;
     bool used_full_drv = false;
+    bool saved_rc_invalidated = false;
     bool graph_snapshot_valid = false;
     bool sta_mutated_in_trial = false;
     bool genclk_invalidated = false;
@@ -532,6 +533,9 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
   bool recomputeVertexCheckEdgeDelays(sta::Vertex* ep_v);
   bool readRegClkQDelay(sta::Vertex* dv, std::array<std::array<float, 2>, 2>& out_d) const;
   bool canUseReadOnlyBaseline() const;
+  uint64_t currentSyncedTopoSeq() const {
+    return trial_stack_.empty() ? reconciled_topo_seq_ : trial_stack_.back().synced_topo_seq;
+  }
   sta::Scene* sceneFor(CornerMode mode) const;
   const sta::SceneSeq& scenesFor(CornerMode mode) const;
   sta::Vertex* pinVertex(PinId pin) const;

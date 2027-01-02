@@ -3,6 +3,21 @@
 
 #include <algorithm>
 #include <atomic>
+
+namespace ieco::opensta_detail {
+namespace {
+std::atomic<uint64_t> g_incremental_update_count{0};
+std::atomic<uint64_t> g_arrival_update_count{0};
+}  // namespace
+
+uint64_t debugIncrementalUpdateCount() {
+  return g_incremental_update_count.load(std::memory_order_relaxed);
+}
+
+uint64_t debugArrivalUpdateCount() {
+  return g_arrival_update_count.load(std::memory_order_relaxed);
+}
+}  // namespace ieco::opensta_detail
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -1844,8 +1859,15 @@ void OpenStaIncBackend::markDirtyInst(InstId inst) {
 
 void OpenStaIncBackend::updateIncremental() {
   if (!attached_) return;
-  const bool has_unseen_topo = design_.topologyMutationSeq() != reconciled_topo_seq_;
-  if (!has_unseen_topo && rollback_baseline_valid_ && dirty_insts_.empty() && dirty_nets_.empty()) return;
+  const bool has_unseen_topo = design_.topologyMutationSeq() != currentSyncedTopoSeq();
+  const bool trial_already_synced =
+      !trial_stack_.empty() && !trial_stack_.back().used_local_eval &&
+      !metrics_dirty_ && !requireds_dirty_ && sta_ && sta_->graph() && sta_->search() &&
+      sta_->search()->requiredsExist();
+  if (!has_unseen_topo && dirty_insts_.empty() && dirty_nets_.empty() &&
+      (trial_stack_.empty() ? rollback_baseline_valid_ : trial_already_synced)) {
+    return;
+  }
   rollback_baseline_valid_ = false;
   runIncrementalUpdateImpl(/*need_requireds=*/true);
   if (!attached_) return;
@@ -1866,7 +1888,8 @@ void OpenStaIncBackend::ensureTimingUpdated(bool need_requireds) const {
   if (!trial_stack_.empty() && trial_stack_.back().used_local_eval) return;
   if (!need_requireds && canUseReadOnlyBaseline()) return;
   auto* self = const_cast<OpenStaIncBackend*>(this);
-  if (design_.topologyMutationSeq() != reconciled_topo_seq_ || self->metrics_dirty_ || (need_requireds && self->requireds_dirty_)) {
+  if (design_.topologyMutationSeq() != currentSyncedTopoSeq() || self->metrics_dirty_ ||
+      (need_requireds && self->requireds_dirty_)) {
     self->rollback_baseline_valid_ = false;
     self->runIncrementalUpdateImpl(need_requireds);
   }
@@ -2882,6 +2905,8 @@ bool OpenStaIncBackend::syncIfTopologyStale() const {
   if (trial_stack_.empty()) {
     if (seq == reconciled_topo_seq_) return true;
     self->rollback_baseline_valid_ = false;
+    self->metrics_dirty_ = true;
+    self->requireds_dirty_ = true;
     self->runIncrementalUpdateImpl(/*need_requireds=*/false);
     return attached_ && sta_ != nullptr;
   }
@@ -2890,24 +2915,95 @@ bool OpenStaIncBackend::syncIfTopologyStale() const {
   if (seq == frame.synced_topo_seq) return true;
   std::unordered_set<InstId> insts;
   std::unordered_set<NetId> nets;
-  if (!collectUnseenTopology(design_, frame.synced_topo_seq, insts, nets, self->cached_is_clk_net_)) {
+  const bool log_covered =
+      collectUnseenTopology(design_, frame.synced_topo_seq, insts, nets, self->cached_is_clk_net_);
+  if (!log_covered) {
     frame.requires_full_timing = true;
     for (InstId iid = 0; iid < std::max<size_t>(design_.numInstSlots(), inst_to_sta_.size()); ++iid)
       insts.insert(iid);
     for (NetId nid = 0; nid < std::max<size_t>(design_.numNetSlots(), net_to_sta_.size()); ++nid)
       nets.insert(nid);
   }
+  bool any_actual_diff = false;
+  for (InstId iid : insts) {
+    if (iid == kInvalidId) continue;
+    const bool dv_alive = design_.isInstAlive(iid);
+    const MasterId cur_mid = dv_alive ? design_.instMaster(iid) : kInvalidId;
+    const bool is_phys = dv_alive && cur_mid != kInvalidId &&
+                         (design_.isMasterFiller(cur_mid) || design_.isMasterEndcap(cur_mid) ||
+                          design_.isMasterWelltap(cur_mid));
+    if (iid >= inst_to_sta_.size()) {
+      if (dv_alive && !is_phys) {
+        any_actual_diff = true;
+        break;
+      }
+      continue;
+    }
+    const bool sta_alive =
+        (inst_to_sta_[iid] != nullptr) && (frame.soft_deleted_insts.count(iid) == 0);
+    const bool should_exist = dv_alive && !is_phys;
+    if (should_exist != sta_alive || (should_exist && cur_mid != synced_inst_master_[iid])) {
+      any_actual_diff = true;
+      break;
+    }
+  }
+  if (!any_actual_diff) {
+    for (NetId nid : nets) {
+      if (nid == kInvalidId) continue;
+      const bool dv_alive = design_.isNetAlive(nid);
+      if (nid >= net_to_sta_.size()) {
+        if (dv_alive) {
+          any_actual_diff = true;
+          break;
+        }
+        continue;
+      }
+      const bool sta_alive = (net_to_sta_[nid] != nullptr);
+      if (dv_alive != sta_alive) {
+        any_actual_diff = true;
+        break;
+      }
+      if (dv_alive) {
+        const auto cur_pins = design_.netPins(nid);
+        if (cur_pins.size() != synced_net_pins_[nid].size()) {
+          any_actual_diff = true;
+          break;
+        }
+        for (PinId pid : cur_pins) {
+          if (pid >= synced_pin_net_.size() || synced_pin_net_[pid] != nid) {
+            any_actual_diff = true;
+            break;
+          }
+        }
+        if (any_actual_diff) break;
+      }
+    }
+  }
+  if (!any_actual_diff && log_covered) {
+    frame.synced_topo_seq = seq;
+    return true;
+  }
   frame.touched_insts.insert(insts.begin(), insts.end());
   frame.touched_nets.insert(nets.begin(), nets.end());
+  self->dirty_insts_.insert(insts.begin(), insts.end());
+  self->dirty_nets_.insert(nets.begin(), nets.end());
   frame.sta_mutated_in_trial = true;
+  if (any_actual_diff) {
+    frame.had_design_diff_at_eval = true;
+  }
   // Explicit link validation may detach and discard all trial frames.
   if (!self->syncDesignDeltaToSta(insts, nets, /*record_in_trial=*/true) || !attached_ || !sta_) return false;
+  self->metrics_dirty_ = true;
+  self->requireds_dirty_ = true;
+  frame.used_local_eval = false;
+  frame.graph_snapshot_valid = false;
   frame.synced_topo_seq = seq;
   return true;
 }
 
 void OpenStaIncBackend::runIncrementalUpdateImpl(bool need_requireds) {
   if (!attached_ || !sta_) return;
+  opensta_detail::g_incremental_update_count.fetch_add(1, std::memory_order_relaxed);
 
   // Capture dirty sets & pre-sync slot count before clearing so we can update DRV caches
   // incrementally in O(|touched|) without scanning 100k+ untouched pins!
@@ -2916,32 +3012,42 @@ void OpenStaIncBackend::runIncrementalUpdateImpl(bool need_requireds) {
   std::unordered_set<InstId> touched_insts = dirty_insts_;
   std::unordered_set<InstId> extra_insts;
   std::unordered_set<NetId> extra_nets;
-  if (!collectUnseenTopology(design_, reconciled_topo_seq_, extra_insts, extra_nets, cached_is_clk_net_)) {
+  const uint64_t synced_seq = currentSyncedTopoSeq();
+  bool topo_reconciled_all = false;
+  if (!collectUnseenTopology(design_, synced_seq, extra_insts, extra_nets, cached_is_clk_net_)) {
     reconcileReclaimedSlots();
     if (!attached_ || !sta_) return;
+    topo_reconciled_all = true;
   }
   touched_insts.insert(extra_insts.begin(), extra_insts.end());
   touched_nets.insert(extra_nets.begin(), extra_nets.end());
-  std::unordered_set<NetId> rc_mutated_nets;
-  for (NetId nid : touched_nets) {
-    if (nid < rc_dirty_[0].size() && (rc_dirty_[0][nid] || rc_dirty_[1][nid])) {
-      rc_mutated_nets.insert(nid);
-    }
-  }
 
   if (!syncDesignDeltaToSta(extra_insts, extra_nets, /*record_in_trial=*/!trial_stack_.empty(),
                             /*allow_fast_swap=*/false)) return;
+  bool need_arrivals =
+      metrics_dirty_ || topo_reconciled_all || !extra_insts.empty() || !extra_nets.empty() ||
+      !touched_insts.empty() || !touched_nets.empty() || (net_to_sta_.size() > prev_net_slots);
   if (trial_stack_.empty()) {
     reconciled_topo_seq_ = design_.topologyMutationSeq();
   } else {
     const bool any_prop_clk_net =
         propagated_clock_ || (has_generated_clocks_ && genclk_cache_.any_propagated_genclk);
     for (auto& tf : trial_stack_) {
-      commitFastEquivSwapInvalidations(tf);
-      for (const auto& [nid, snap] : tf.saved_rc) {
-        if (!isClockNetEffective(nid) || any_prop_clk_net) {
-          invalidateStaNet(nid, /*delete_reduced=*/false);
+      if (!tf.fast_equiv_swaps.empty()) {
+        commitFastEquivSwapInvalidations(tf);
+        need_arrivals = true;
+      }
+      if (!tf.saved_rc_invalidated && !tf.saved_rc.empty()) {
+        for (const auto& [nid, snap] : tf.saved_rc) {
+          if (!isClockNetEffective(nid) || any_prop_clk_net) {
+            invalidateStaNet(nid, /*delete_reduced=*/false);
+          }
         }
+        tf.saved_rc_invalidated = true;
+        need_arrivals = true;
+      }
+      if (tf.used_local_eval || tf.graph_snapshot_valid) {
+        need_arrivals = true;
       }
       tf.graph_snapshot_valid = false;
       tf.used_local_eval = false;
@@ -2958,18 +3064,24 @@ void OpenStaIncBackend::runIncrementalUpdateImpl(bool need_requireds) {
     touched_nets.insert(static_cast<NetId>(nid));
   }
 
-  refreshGeneratedClockMastersAndWaveforms();
-  sta_->updateTiming(/*full=*/false);
-  rebuildGenclkProtectionCache();
-  prev_paths_cleared_ = false;
-  syncClockNetCacheIfNeeded();
-  if (need_requireds) {
+  if (need_arrivals) {
+    opensta_detail::g_arrival_update_count.fetch_add(1, std::memory_order_relaxed);
+    refreshGeneratedClockMastersAndWaveforms();
+    sta_->updateTiming(/*full=*/false);
+    rebuildGenclkProtectionCache();
+    prev_paths_cleared_ = false;
+    syncClockNetCacheIfNeeded();
+    if (!need_requireds) {
+      requireds_dirty_ = true;
+    }
+    metrics_dirty_ = false;
+  }
+  if (need_requireds && (need_arrivals || requireds_dirty_ || !sta_->search()->requiredsExist())) {
     sta_->findRequireds();
     requireds_dirty_ = false;
   }
-  metrics_dirty_ = false;
 
-  if (!drv_sets_dirty_) {
+  if (need_arrivals && !drv_sets_dirty_) {
     // Exact slew-change-driven incremental DRV refresh in O(|actually affected nets/pins|):
     // handles high-fanout nets (>= 34 pins) without ever triggering a full-chip rebuildDrvViolSets().
     refreshDrvSetsIncremental(touched_nets, touched_insts, /*record_frame=*/nullptr);
@@ -4558,9 +4670,13 @@ uint64_t OpenStaIncBackend::beginTrialScope(std::span<const InstId> seed_insts) 
   // Establish a clean authoritative OpenSTA baseline (arrivals + requireds + DRV caches) ONCE
   // per committed state! Consecutive rolled-back trials reuse rollback_baseline_valid_ with ZERO
   // calls to sta_->updateTiming() or sta_->findRequireds()!
+  const bool parent_needs_flush =
+      !trial_stack_.empty() &&
+      (trial_stack_.back().used_local_eval || !trial_stack_.back().fast_equiv_swaps.empty() ||
+       (!trial_stack_.back().saved_rc_invalidated && !trial_stack_.back().saved_rc.empty()));
   if (!canUseReadOnlyBaseline()) {
-    if (design_.topologyMutationSeq() != reconciled_topo_seq_ || metrics_dirty_ ||
-        requireds_dirty_ || !sta_->search()->requiredsExist()) {
+    if (parent_needs_flush || design_.topologyMutationSeq() != currentSyncedTopoSeq() ||
+        metrics_dirty_ || requireds_dirty_ || !sta_->search()->requiredsExist()) {
       runIncrementalUpdateImpl(/*need_requireds=*/true);
       if (!attached_) return 0;
     }
@@ -4729,7 +4845,7 @@ TrialTimingResult OpenStaIncBackend::evaluateTrialScopeDetailed(uint64_t scope_i
   // Sync only local trial edits (including paused-EventBus edits!) into OpenSTA
   std::unordered_set<InstId> seed_set(frame.seed_insts.begin(), frame.seed_insts.end());
   auto extra_nets = frame.touched_nets;
-  if (!collectUnseenTopology(design_, reconciled_topo_seq_, seed_set, extra_nets, cached_is_clk_net_)) {
+  if (!collectUnseenTopology(design_, frame.synced_topo_seq, seed_set, extra_nets, cached_is_clk_net_)) {
     reconcileReclaimedSlots();
     if (!attached_ || !sta_) return {};
     frame.requires_full_timing = true;
@@ -4809,6 +4925,7 @@ TrialTimingResult OpenStaIncBackend::evaluateTrialScopeDetailed(uint64_t scope_i
         invalidateStaNet(nid, /*delete_reduced=*/false);
       }
     }
+    frame.saved_rc_invalidated = true;
     for (size_t nid = frame.orig_net_slots; nid < design_.numNetSlots(); ++nid) {
       const NetId cnid = static_cast<NetId>(nid);
       if (design_.isNetAlive(cnid) && (!isClockNetEffective(cnid) || any_prop_clk_net)) {
@@ -5121,7 +5238,7 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
         }
       }
     }
-    uint64_t restored_topo_seq = reconciled_topo_seq_;
+    uint64_t restored_topo_seq = currentSyncedTopoSeq();
     if (can_fast_rollback) {
       std::unordered_map<InstId, const FastEquivSwapRec*> sw_map;
       sw_map.reserve(frame.fast_equiv_swaps.size() * 2 + 4);
@@ -5140,8 +5257,8 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
       }
       // Both replaceMaster and its undo advance the topology log. Consume only
       // verified swaps, leaving unrelated (possibly paused) edits for normal sync.
-      if (can_fast_rollback && trial_stack_.empty() && !sw_map.empty()) {
-        auto since = reconciled_topo_seq_;
+      if (can_fast_rollback && !sw_map.empty()) {
+        auto since = currentSyncedTopoSeq();
         std::vector<InstId> insts;
         std::vector<NetId> nets;
         if (design_.collectTopologyMutationsSince(since, insts, nets) && nets.empty() &&
@@ -5238,7 +5355,11 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
           else fo_viol_nets_.erase(nid);
         }
         cached_metrics_ = frame.saved_metrics;
-        reconciled_topo_seq_ = restored_topo_seq;
+        if (trial_stack_.empty()) {
+          reconciled_topo_seq_ = restored_topo_seq;
+        } else {
+          trial_stack_.back().synced_topo_seq = restored_topo_seq;
+        }
         rollback_baseline_valid_ = true;
         metrics_dirty_ = false;
         requireds_dirty_ = false;
@@ -5538,6 +5659,8 @@ void OpenStaIncBackend::endTrialScope(uint64_t scope_id) {
       parent.used_full_drv |= frame.used_full_drv;
       parent.graph_snapshot_valid = false;
       parent.used_local_eval = false;
+      parent.saved_rc_invalidated = false;
+      parent.synced_topo_seq = std::max(parent.synced_topo_seq, frame.synced_topo_seq);
       for (InstId iid : frame.touched_insts) parent.touched_insts.insert(iid);
       for (NetId nid : frame.touched_nets) parent.touched_nets.insert(nid);
       for (InstId iid : frame.soft_deleted_insts) {
@@ -5739,9 +5862,15 @@ void OpenStaIncBackend::reconcileReclaimedSlots() {
 
   std::vector<InstId> mut_insts;
   std::vector<NetId> mut_nets;
-  auto since = reconciled_topo_seq_;
+  auto since = currentSyncedTopoSeq();
   const bool log_covered = design_.collectTopologyMutationsSince(since, mut_insts, mut_nets);
-  if (trial_stack_.empty()) reconciled_topo_seq_ = since;
+  auto publishSyncedSeq = [&]() {
+    if (trial_stack_.empty()) {
+      reconciled_topo_seq_ = since;
+    } else {
+      trial_stack_.back().synced_topo_seq = since;
+    }
+  };
 
   if (log_covered) {
     for (InstId iid : dirty_insts_) checkInstSlot(iid);
@@ -5767,11 +5896,13 @@ void OpenStaIncBackend::reconcileReclaimedSlots() {
   // tail slots, dirty entries, or clock-flag transitions remain, preserve caches!
   if (extra_insts.empty() && extra_nets.empty() && !has_reclaimed_tail && dirty_insts_.empty() &&
       dirty_nets_.empty() && !any_clock_flag_changed) {
+    publishSyncedSeq();
     return;
   }
 
   if (extra_insts.empty() && extra_nets.empty() && !has_reclaimed_tail && dirty_insts_.empty() &&
       dirty_nets_.empty() && any_clock_flag_changed) {
+    publishSyncedSeq();
     rollback_baseline_valid_ = false;
     metrics_dirty_ = true;
     drv_sets_dirty_ = true;
@@ -5781,6 +5912,7 @@ void OpenStaIncBackend::reconcileReclaimedSlots() {
   for (InstId iid : dirty_insts_) extra_insts.insert(iid);
   for (NetId nid : dirty_nets_) extra_nets.insert(nid);
   if (!syncDesignDeltaToSta(extra_insts, extra_nets, /*record_in_trial=*/!trial_stack_.empty())) return;
+  publishSyncedSeq();
   trimReclaimedTailSlots();
   dirty_insts_.clear();
   dirty_nets_.clear();
@@ -6955,6 +7087,7 @@ void OpenStaIncBackend::setNetRcTree(const NetRcTree& tree) {
     if (tree.net < frame.orig_net_slots && frame.saved_rc.find(tree.net) == frame.saved_rc.end()) {
       frame.saved_rc.emplace(tree.net, captureTrialRcSnapshot(tree.net));
     }
+    frame.saved_rc_invalidated = false;
     frame.touched_nets.insert(tree.net);
   }
 
@@ -6985,6 +7118,7 @@ void OpenStaIncBackend::setNetRcTreeForCorner(CornerMode mode, const NetRcTree& 
     if (tree.net < frame.orig_net_slots && frame.saved_rc.find(tree.net) == frame.saved_rc.end()) {
       frame.saved_rc.emplace(tree.net, captureTrialRcSnapshot(tree.net));
     }
+    frame.saved_rc_invalidated = false;
     frame.touched_nets.insert(tree.net);
   }
 
@@ -7007,6 +7141,7 @@ void OpenStaIncBackend::clearNetParasitics(NetId net) {
     if (net < frame.orig_net_slots && frame.saved_rc.find(net) == frame.saved_rc.end()) {
       frame.saved_rc.emplace(net, captureTrialRcSnapshot(net));
     }
+    frame.saved_rc_invalidated = false;
     frame.touched_nets.insert(net);
   }
   rc_trees_[0][net].reset();
