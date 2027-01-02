@@ -21,6 +21,11 @@
 #include "ieco/eco_session.hpp"
 #include "ieco_cell_classification.hpp"
 
+namespace ieco::opensta_detail {
+uint64_t debugIncrementalUpdateCount();
+uint64_t debugArrivalUpdateCount();
+}  // namespace ieco::opensta_detail
+
 namespace {
 
 namespace fs = std::filesystem;
@@ -1129,6 +1134,320 @@ NETS 13 ;
 END NETS
 END DESIGN
 )DEF");
+}
+
+void testTrialSyncedTopoSeqAndPausedSync(const fs::path& work_dir) {
+  using namespace ieco;
+  writeSwapFixture(work_dir);
+  const auto sdc = work_dir / "trial_synced_topo.sdc";
+  writeText(sdc,
+            "create_clock -name core -period 150 [get_ports clk]\n"
+            "set_input_delay -clock core 15 [get_ports {din rst}]\n"
+            "set_input_transition 20 [get_ports {din rst}]\n");
+  OpenStaAttachConfig cfg;
+  cfg.max_lib_paths = {(work_dir / "swap.lib").string()};
+  cfg.sdc_path = sdc.string();
+  cfg.thread_count = 1;
+
+  idb::IdbBuilder builder;
+  std::vector<std::string> lefs{(work_dir / "tech.lef").string(), (work_dir / "swap.lef").string()};
+  builder.buildLef(lefs);
+  builder.buildDef((work_dir / "swap.def").string());
+
+  EcoSession session;
+  auto& dv = session.design();
+  auto& tv = session.timing();
+  check(dv.attach(builder.get_def_service()->get_design(), builder.get_def_service()->get_layout()),
+        "trial_synced_topo attach design");
+  check(tv.attachFromOpenSta(cfg), "trial_synced_topo attach timing");
+  tv.updateIncremental();
+
+  const InstId ff = dv.findInst("FF");
+  const InstId latch = dv.findInst("L");
+  const InstId cap = dv.findInst("CAP");
+  const MasterId dff4 = dv.findMaster("DFFRNQ_X4");
+  const MasterId lhq4 = dv.findMaster("LHQ_X4");
+  check(ff != kInvalidId && latch != kInvalidId && cap != kInvalidId && dff4 != kInvalidId &&
+            lhq4 != kInvalidId,
+        "trial_synced_topo missing fixture objects");
+  const PinId ff_d = dv.findInstPin(ff, "D");
+  const PinId ff_q = dv.findInstPin(ff, "Q");
+  const PinId cap_d = dv.findInstPin(cap, "D");
+  const PinId latch_q = dv.findInstPin(latch, "Q");
+  const NetId q_net = dv.pinNet(ff_q);
+  const NetId l_net = dv.pinNet(latch_q);
+
+  const float base_cap_slack = tv.pinWorstSlack(cap_d, CornerMode::kLate);
+  const float base_latch_arr = tv.pinArrival(latch_q, CornerMode::kLate, RiseFall::kRise);
+
+  auto runReadOnlyQueries = [&](int rounds) {
+    float acc = 0.0f;
+    for (int r = 0; r < rounds; ++r) {
+      for (PinId pid : {ff_d, ff_q, cap_d, latch_q}) {
+        acc += tv.pinWorstSlack(pid, CornerMode::kLate);
+        acc += tv.pinWorstSlack(pid, CornerMode::kEarly);
+        acc += tv.pinSlew(pid, CornerMode::kLate, RiseFall::kRise);
+        acc += tv.pinArrival(pid, CornerMode::kLate, RiseFall::kRise);
+        acc += tv.pinRequired(pid, CornerMode::kLate, RiseFall::kRise);
+      }
+      acc += tv.globalMetrics().setup_wns;
+    }
+    check(std::isfinite(acc), "trial_synced_topo read-only queries produced non-finite value");
+  };
+
+  // (a1) 60+ read-only pin queries inside kFullIncremental TrialScope invoke
+  //      runIncrementalUpdateImpl 0 extra times after initial eval.
+  {
+    EcoTransaction tx(dv);
+    ScopedCallbackPause pause(session.eventBus());
+    TimingView::TrialScope scope(tv, std::span<const InstId>(&ff, 1));
+    check(dv.replaceMaster(ff, dff4), "trial_synced_topo replace FF failed");
+    const auto tr = scope.evaluateTrialDetailed(TrialAccuracy::kFullIncremental);
+    check(tr.valid && tr.actual_accuracy == TrialAccuracy::kFullIncremental,
+          "trial_synced_topo kFullIncremental eval failed");
+    const float trial_cap_slack = tv.pinWorstSlack(cap_d, CornerMode::kLate);
+    check(std::abs(trial_cap_slack - base_cap_slack) > 1e-12f,
+          "trial_synced_topo FF swap must change CAP/D slack");
+    const uint64_t inc_before = opensta_detail::debugIncrementalUpdateCount();
+    const uint64_t arr_before = opensta_detail::debugArrivalUpdateCount();
+    runReadOnlyQueries(5);
+    check(opensta_detail::debugIncrementalUpdateCount() == inc_before &&
+              opensta_detail::debugArrivalUpdateCount() == arr_before,
+          "read-only queries in kFullIncremental TrialScope must trigger 0 incremental updates");
+    tx.rollback();
+  }
+  tv.updateIncremental();
+  check(std::abs(tv.pinWorstSlack(cap_d, CornerMode::kLate) - base_cap_slack) < 1e-13f,
+        "trial_synced_topo (a1) rollback must restore exact baseline");
+
+  // (a2) Local-projection fallback (!used_local_eval, requireds_dirty=true) with saved_rc:
+  //      first slack query runs findRequireds ONCE with 0 redundant arrival updates, then
+  //      60+ subsequent read-only queries trigger 0 incremental updates.
+  {
+    EcoTransaction tx(dv);
+    ScopedCallbackPause pause(session.eventBus());
+    TimingView::TrialScope scope(tv, std::span<const InstId>(&latch, 1));
+    check(dv.replaceMaster(latch, lhq4), "trial_synced_topo replace latch failed");
+    NetRcTree rc;
+    rc.net = l_net;
+    rc.node_pins = {latch_q};
+    for (PinId pid : dv.netPins(l_net)) {
+      if (pid != latch_q && dv.isPinAlive(pid)) {
+        rc.segments.push_back({0, static_cast<uint32_t>(rc.node_pins.size()), 400.0, 2e-15});
+        rc.node_pins.push_back(pid);
+      }
+    }
+    rc.node_cap_f.assign(rc.node_pins.size(), 1e-15);
+    tv.setNetRcTree(rc);
+    const auto tr = scope.evaluateTrialDetailed(TrialAccuracy::kLocalProjection);
+    check(tr.valid, "trial_synced_topo fallback eval failed");
+    const uint64_t inc_before = opensta_detail::debugIncrementalUpdateCount();
+    const uint64_t arr_before = opensta_detail::debugArrivalUpdateCount();
+    (void)tv.pinWorstSlack(latch_q, CornerMode::kLate);
+    const uint64_t inc_after_first = opensta_detail::debugIncrementalUpdateCount();
+    const uint64_t arr_after_first = opensta_detail::debugArrivalUpdateCount();
+    check(inc_after_first <= inc_before + 1 && arr_after_first == arr_before,
+          "requireds materialization after fallback eval must not re-run arrival propagation");
+    runReadOnlyQueries(5);
+    check(opensta_detail::debugIncrementalUpdateCount() == inc_after_first,
+          "subsequent read-only queries in fallback TrialScope must trigger 0 incremental updates");
+    tx.rollback();
+  }
+  tv.updateIncremental();
+  check(std::abs(tv.pinArrival(latch_q, CornerMode::kLate, RiseFall::kRise) - base_latch_arr) <
+            1e-13f,
+        "trial_synced_topo (a2) rollback must restore exact latch arrival");
+
+  // (b1) syncIfTopologyStale() under paused EventBus inside a TrialScope marks timing dirty
+  //      so next pin query updates timing ONCE (fresh timing, not stale) and 0 extra times after.
+  {
+    EcoTransaction tx(dv);
+    ScopedCallbackPause pause(session.eventBus());
+    TimingView::TrialScope scope(tv, std::span<const InstId>(&ff, 1));
+    check(dv.replaceMaster(ff, dff4), "trial_synced_topo (b1) replace FF failed");
+    check(tv.netTotalCap(q_net, CornerMode::kLate) > 0.0f,
+          "trial_synced_topo (b1) netTotalCap must trigger syncIfTopologyStale");
+    const uint64_t inc_before = opensta_detail::debugIncrementalUpdateCount();
+    const float trial_slack = tv.pinWorstSlack(cap_d, CornerMode::kLate);
+    check(std::abs(trial_slack - base_cap_slack) > 1e-12f,
+          "trial_synced_topo (b1) timing must reflect paused-EventBus mutation after netTotalCap");
+    const uint64_t inc_after_first = opensta_detail::debugIncrementalUpdateCount();
+    check(inc_after_first == inc_before + 1,
+          "trial_synced_topo (b1) must run incremental update exactly once");
+    runReadOnlyQueries(5);
+    check(opensta_detail::debugIncrementalUpdateCount() == inc_after_first,
+          "trial_synced_topo (b1) subsequent queries must trigger 0 incremental updates");
+    tx.rollback();
+  }
+  tv.updateIncremental();
+  check(std::abs(tv.pinWorstSlack(cap_d, CornerMode::kLate) - base_cap_slack) < 1e-13f,
+        "trial_synced_topo (b1) rollback must restore exact baseline");
+
+  // (b2) Top-level syncIfTopologyStale() under paused EventBus must mark requireds dirty so
+  //      subsequent slack query sees updated timing and runs 0 extra updates thereafter.
+  {
+    EcoTransaction tx(dv);
+    ScopedCallbackPause pause(session.eventBus());
+    check(dv.replaceMaster(ff, dff4), "trial_synced_topo (b2) replace FF failed");
+    check(tv.netTotalCap(q_net, CornerMode::kLate) > 0.0f,
+          "trial_synced_topo (b2) top-level netTotalCap failed");
+    const float mutated_slack = tv.pinWorstSlack(cap_d, CornerMode::kLate);
+    check(std::abs(mutated_slack - base_cap_slack) > 1e-12f,
+          "trial_synced_topo (b2) top-level paused mutation must update slack after netTotalCap");
+    const uint64_t inc_after = opensta_detail::debugIncrementalUpdateCount();
+    runReadOnlyQueries(5);
+    check(opensta_detail::debugIncrementalUpdateCount() == inc_after,
+          "trial_synced_topo (b2) subsequent top-level queries must trigger 0 incremental updates");
+    tx.rollback();
+  }
+  tv.updateIncremental();
+  check(std::abs(tv.pinWorstSlack(cap_d, CornerMode::kLate) - base_cap_slack) < 1e-13f,
+        "trial_synced_topo (b2) rollback must restore exact baseline");
+
+  // (c) Nested TrialScope rollback & nested commit restore pre-trial timing cleanly.
+  {
+    EcoTransaction outer_tx(dv);
+    ScopedCallbackPause pause(session.eventBus());
+    TimingView::TrialScope outer_scope(tv, std::span<const InstId>(&ff, 1));
+    check(dv.replaceMaster(ff, dff4), "nested outer replace FF failed");
+    const auto outer_tr = outer_scope.evaluateTrialDetailed(TrialAccuracy::kFullIncremental);
+    check(outer_tr.valid, "nested outer eval failed");
+    const float outer_cap_slack = tv.pinWorstSlack(cap_d, CornerMode::kLate);
+    check(std::abs(outer_cap_slack - base_cap_slack) > 1e-12f,
+          "nested outer must change CAP/D slack");
+    const uint64_t outer_inc = opensta_detail::debugIncrementalUpdateCount();
+    runReadOnlyQueries(5);
+    check(opensta_detail::debugIncrementalUpdateCount() == outer_inc,
+          "nested outer read-only queries must trigger 0 incremental updates");
+
+    float inner_latch_arr = 0.0f;
+    {
+      EcoTransaction inner_tx(dv);
+      TimingView::TrialScope inner_scope(tv, std::span<const InstId>(&latch, 1));
+      check(dv.replaceMaster(latch, lhq4), "nested inner replace latch failed");
+      const auto inner_tr = inner_scope.evaluateTrialDetailed(TrialAccuracy::kFullIncremental);
+      check(inner_tr.valid, "nested inner eval failed");
+      inner_latch_arr = tv.pinArrival(latch_q, CornerMode::kLate, RiseFall::kRise);
+      check(std::abs(inner_latch_arr - base_latch_arr) > 1e-12f,
+            "nested inner must change latch arrival");
+      const uint64_t inner_inc = opensta_detail::debugIncrementalUpdateCount();
+      runReadOnlyQueries(5);
+      check(opensta_detail::debugIncrementalUpdateCount() == inner_inc,
+            "nested inner read-only queries must trigger 0 incremental updates");
+      inner_tx.rollback();
+    }
+    check(std::abs(tv.pinWorstSlack(cap_d, CornerMode::kLate) - outer_cap_slack) < 1e-13f &&
+              std::abs(tv.pinArrival(latch_q, CornerMode::kLate, RiseFall::kRise) -
+                       base_latch_arr) < 1e-13f,
+          "nested inner rollback must preserve outer edit and restore inner latch timing");
+    const uint64_t post_inner_rb_inc = opensta_detail::debugIncrementalUpdateCount();
+    runReadOnlyQueries(5);
+    check(opensta_detail::debugIncrementalUpdateCount() == post_inner_rb_inc,
+          "post-inner-rollback outer read-only queries must trigger 0 incremental updates");
+
+    {
+      EcoTransaction inner_tx2(dv);
+      TimingView::TrialScope inner_scope2(tv, std::span<const InstId>(&latch, 1));
+      check(dv.replaceMaster(latch, lhq4), "nested inner commit replace latch failed");
+      inner_tx2.commit();
+      inner_scope2.commit();
+    }
+    check(std::abs(tv.pinArrival(latch_q, CornerMode::kLate, RiseFall::kRise) - inner_latch_arr) <
+              1e-13f,
+          "nested inner commit must remain visible in outer TrialScope");
+    outer_tx.rollback();
+  }
+  tv.updateIncremental();
+  check(std::abs(tv.pinWorstSlack(cap_d, CornerMode::kLate) - base_cap_slack) < 1e-13f &&
+            std::abs(tv.pinArrival(latch_q, CornerMode::kLate, RiseFall::kRise) - base_latch_arr) <
+                1e-13f,
+        "nested outer rollback must restore exact pre-trial baseline");
+
+  // (d) Nested TrialScope opened after outer kLocalProjection fast-equiv swap under paused
+  //     EventBus must flush parent timing before child reads endpoint slack / globalMetricsDetailed.
+  {
+    EcoTransaction outer_tx(dv);
+    ScopedCallbackPause pause(session.eventBus());
+    TimingView::TrialScope outer_scope(tv, std::span<const InstId>(&ff, 1));
+    check(dv.replaceMaster(ff, dff4), "nested local outer replace FF failed");
+    const auto outer_loc = outer_scope.evaluateTrialDetailed(TrialAccuracy::kLocalProjection);
+    check(outer_loc.valid && outer_loc.actual_accuracy == TrialAccuracy::kLocalProjection,
+          "nested local outer must use kLocalProjection");
+    const float local_cap_slack = tv.pinWorstSlack(cap_d, CornerMode::kLate);
+    check(std::abs(local_cap_slack - base_cap_slack) > 1e-12f,
+          "nested local outer must change CAP/D slack");
+    {
+      TimingView::TrialScope inner_scope(tv, std::span<const InstId>(&latch, 1));
+      const float child_ep_slack = tv.endpointWorstSlack(cap_d, CornerMode::kLate);
+      check(std::abs(child_ep_slack - local_cap_slack) < 1e-12f,
+            "child TrialScope after outer kLocalProjection must see parent swap, not stale baseline");
+    }
+    outer_tx.rollback();
+  }
+  tv.updateIncremental();
+  check(std::abs(tv.pinWorstSlack(cap_d, CornerMode::kLate) - base_cap_slack) < 1e-13f,
+        "trial_synced_topo (d) rollback must restore exact baseline");
+
+  // (e) Canceled inner swap+rollback + uncommitted RC + netTotalCap inside open outer tx
+  //     must NOT implicitly commit speculative RC when the outer TrialScope ends.
+  {
+    const float base_q_elm = tv.elmoreDelay(dv.findInstPin(dv.findInst("LOGIC"), "A"),
+                                            CornerMode::kLate, RiseFall::kRise);
+    EcoTransaction outer_tx(dv);
+    ScopedCallbackPause pause(session.eventBus());
+    {
+      TimingView::TrialScope outer_scope(tv, std::span<const InstId>(&ff, 1));
+      {
+        EcoTransaction canceled_tx(dv);
+        check(dv.replaceMaster(ff, dff4), "canceled inner swap failed");
+        canceled_tx.rollback();
+      }
+      NetRcTree spec_rc;
+      spec_rc.net = q_net;
+      spec_rc.node_pins = {ff_q, dv.findInstPin(dv.findInst("LOGIC"), "A")};
+      spec_rc.node_cap_f = {20e-15, 20e-15};
+      spec_rc.segments = {{0, 1, 2000.0, 25e-15}};
+      tv.setNetRcTree(spec_rc);
+      check(tv.netTotalCap(q_net, CornerMode::kLate) > 0.0f,
+            "canceled swap netTotalCap failed");
+      // outer_scope ends uncommitted while outer_tx is still active -> must roll back spec_rc!
+    }
+    tv.updateIncremental();
+    const float after_elm = tv.elmoreDelay(dv.findInstPin(dv.findInst("LOGIC"), "A"),
+                                           CornerMode::kLate, RiseFall::kRise);
+    check(std::abs(after_elm - base_q_elm) < 1e-14f,
+          "canceled inner swap must not cause outer TrialScope to implicitly commit speculative RC");
+    outer_tx.rollback();
+  }
+
+  // (f) Paused-EventBus downsize + syncIfTopologyStale() (netTotalCap) must preserve DRV refresh
+  //     seeds so subsequent globalMetricsDetailed() sees the new cap/slew violations!
+  {
+    const InstId rst_drv = dv.findInst("RESET");
+    const NetId rst_net = dv.findNet("reset_n");
+    const MasterId bufx1 = dv.findMaster("BUFX1");
+    check(rst_drv != kInvalidId && rst_net != kInvalidId && bufx1 != kInvalidId,
+          "trial_synced_topo (f) missing RESET/reset_n/BUFX1");
+    const auto base_m = tv.globalMetricsDetailed();
+    const uint32_t base_drv = base_m.metrics.slew_violations + base_m.metrics.cap_violations;
+    EcoTransaction tx(dv);
+    ScopedCallbackPause pause(session.eventBus());
+    TimingView::TrialScope scope(tv, std::span<const InstId>(&rst_drv, 1));
+    check(dv.replaceMaster(rst_drv, bufx1), "trial_synced_topo (f) downsize RESET failed");
+    check(tv.netTotalCap(rst_net, CornerMode::kLate) > 0.0f,
+          "trial_synced_topo (f) netTotalCap failed");
+    const auto trial_m = tv.globalMetricsDetailed();
+    const uint32_t trial_drv = trial_m.metrics.slew_violations + trial_m.metrics.cap_violations;
+    check(trial_m.valid && trial_m.complete_drv && trial_drv > base_drv,
+          "paused syncIfTopologyStale() must preserve DRV refresh coverage (base=" +
+              std::to_string(base_drv) + ", trial=" + std::to_string(trial_drv) + ")");
+    tx.rollback();
+  }
+  tv.updateIncremental();
+
+  session.flushAllAndDetach();
+  std::cout << "[TrialSyncedTopoSeq] read-only query, paused syncIfTopologyStale & nested "
+               "TrialScope tests PASSED\n";
 }
 
 void testSequentialFastEquivSwap(const fs::path& work_dir) {
@@ -7368,6 +7687,7 @@ set_output_delay -clock clk 10.0 [get_ports dout]
     }
     sess_opensta.flushAllAndDetach();
     sess_ista.flushAllAndDetach();
+    testTrialSyncedTopoSeqAndPausedSync(work_dir);
     testSequentialFastEquivSwap(work_dir);
     testTransparentLatchLoopAndBorrowClassification(work_dir);
     testPinThreeStateAndSequentialSync(work_dir);
