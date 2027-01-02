@@ -768,4 +768,28 @@ auto Wrapper::queryBufferPorts(const std::string& cell_master) const -> std::opt
   return ports;
 }
 
+auto Wrapper::queryIntegratedClockGateControlsForTiming(const std::string& master, const std::string& clock_port, const std::string& output_port) const
+    -> std::optional<std::vector<std::string>>
+{
+  auto* cell = findLibertyCell(master);
+  if (cell == nullptr) {
+    return std::nullopt;
+  }
+  auto* clock = cell->get_cell_port_or_port_bus(clock_port.c_str());
+  auto* output = cell->get_cell_port_or_port_bus(output_port.c_str());
+  if (clock == nullptr || output == nullptr || !clock->get_clock_gate_clock_pin() || !output->get_clock_gate_out_pin()) {
+    return std::nullopt;
+  }
+  std::vector<std::string> controls;
+  for (const auto& port : cell->get_cell_ports()) {
+    if (port->get_clock_gate_enable_pin() || port->get_clock_gate_test_pin() || (port->isInput() != 0 && port.get() != clock)) {
+      // Unmodeled resize semantics still expose the physical control inputs.
+      // Include every remaining input so local timing and electrical checks
+      // cover the complete enable/test interface conservatively.
+      controls.emplace_back(port->get_port_name());
+    }
+  }
+  return controls.empty() ? std::nullopt : std::optional{std::move(controls)};
+}
+
 }  // namespace icts

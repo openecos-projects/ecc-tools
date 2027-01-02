@@ -22,6 +22,8 @@
 #include "FastSTAClockState.hh"
 #include "FastSTADirtyRegion.hh"
 #include "FastSTALogicAnalysis.hh"
+#include "FastSTATiming.hh"
+#include "fixture/FastSTATestModel.hh"
 #include "gtest/gtest.h"
 
 namespace icts {
@@ -318,6 +320,41 @@ TEST(FastSTALogicPreparationTest, ClockDomainSourceToLogicTargetCompletesOrderin
   ASSERT_EQ(context.logic_preparation->traversal.incoming.at(2U).size(), 1U);
   EXPECT_EQ(context.logic_preparation->traversal.incoming.at(2U).front().first, 1U);
   EXPECT_EQ(context.logic_preparation->traversal.nodes_by_level.size(), 4U);
+}
+
+TEST(FastSTALogicPreparationTest, JointGateTrialPreservesPathsAndCompactChecks)
+{
+  auto context = icts_test::MakeClockAndLogicContext();
+  context.editLogicGraph().launches.front().clock_node_id = 1U;
+  ASSERT_TRUE(FastStaTiming::update(context));
+  FastStaGateBatch reference;
+  FastStaClockPathCapture original{.clock_name = context.clock_name, .limits = {}, .batch = &reference};
+  for (const auto phase : {FastStaGateBatch::Phase::kInput, FastStaGateBatch::Phase::kReference}) {
+    reference.begin(phase, context.nodes.size());
+    ASSERT_TRUE(fast_sta::AnalyzeLogic(context, {}, std::span{&original, 1U}).complete());
+  }
+  ASSERT_FALSE(original.limits.checks.empty());
+  auto trial = reference;
+  trial.begin(FastStaGateBatch::Phase::kTrial, context.nodes.size());
+  FastStaClockPathCapture capture{.clock_name = context.clock_name, .limits = {}, .batch = &trial, .retain_gate_timing = true};
+  auto analysis = fast_sta::AnalyzeLogic(context, {}, std::span{&capture, 1U}, true, true, false);
+  ASSERT_TRUE(analysis.complete()) << analysis.diagnostic;
+  EXPECT_EQ(reference.phase, FastStaGateBatch::Phase::kReference);
+  EXPECT_EQ(trial.count, reference.count);
+  EXPECT_EQ(capture.limits.pins, original.limits.pins);
+  EXPECT_EQ(capture.limits.checks.size(), original.limits.checks.size());
+  EXPECT_EQ(capture.limits.windows.size(), original.limits.windows.size());
+  EXPECT_EQ(capture.limits.window_merges.size(), original.limits.window_merges.size());
+  ASSERT_FALSE(analysis.stored_checks.empty());
+  const auto expected = context.timing_relations;
+  fast_sta::PublishLogicAnalysis(context, std::move(analysis));
+  ASSERT_TRUE(context.compact_logic_timing);
+  const auto actual = context.materializeTimingRelations();
+  ASSERT_EQ(actual.size(), expected.size());
+  for (std::size_t i = 0; i < actual.size(); ++i) {
+    EXPECT_EQ(actual[i].relation_id, expected[i].relation_id);
+    EXPECT_EQ(actual[i].slack_ns, expected[i].slack_ns);
+  }
 }
 
 }  // namespace

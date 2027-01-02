@@ -1,3 +1,19 @@
+// ***************************************************************************************
+// Copyright (c) 2023-2025 Peng Cheng Laboratory
+// Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences
+// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+//
+// iEDA is licensed under Mulan PSL v2.
+// You can use this software according to the terms and conditions of the Mulan PSL v2.
+// You may obtain a copy of Mulan PSL v2 at:
+// http://license.coscl.org.cn/MulanPSL2
+//
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+// EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+// MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+//
+// See the Mulan PSL v2 for more details.
+// ***************************************************************************************
 // SPDX-License-Identifier: MulanPSL-2.0
 #pragma once
 
@@ -854,11 +870,23 @@ class ClockGateResizeFixture : public ClockSourceNormalizationFixtureInterface
     }
     const auto updated = _sta.measureClockGateResize(*incremental.context_id, target);
     const auto rebuilt = _sta.measureClockGateResize(*cold.context_id, target);
-    ASSERT_TRUE(updated.has_value());
-    ASSERT_TRUE(rebuilt.has_value());
+    if (!updated || !rebuilt) {
+      FAIL() << "Missing incremental or rebuilt gate measurements";
+    }
     EXPECT_EQ(*updated, *rebuilt);
-    EXPECT_TRUE(std::ranges::any_of(updated->relations, [](const auto& item) -> bool { return item.first.find("gating_setup") != std::string::npos; }));
-    EXPECT_TRUE(std::ranges::any_of(updated->relations, [](const auto& item) -> bool { return item.first.find("gating_hold") != std::string::npos; }));
+    const auto coi = _sta.evaluateHoldCoi(_source, target, _constraints, *_built, _clock_layout, incremental.context_id);
+    if (!coi) {
+      FAIL() << "Missing hold cone measurements";
+    }
+    for (const auto& [relation, slack] : updated->hold_slack_ns) {
+      const auto found = coi->hold_slack_ns.find(relation);
+      ASSERT_NE(found, coi->hold_slack_ns.end());
+      EXPECT_LE(std::abs(found->second - slack), 1.0e-12);
+    }
+    EXPECT_TRUE(std::ranges::any_of(
+        updated->relations, [](const auto& item) -> bool { return item.first.clock_gating && item.first.check == icts::FastStaTimingCheckKind::kSetup; }));
+    EXPECT_TRUE(std::ranges::any_of(
+        updated->relations, [](const auto& item) -> bool { return item.first.clock_gating && item.first.check == icts::FastStaTimingCheckKind::kHold; }));
     if (!integrated) {
       EXPECT_EQ(
           std::ranges::count_if(updated->hold_slack_ns,

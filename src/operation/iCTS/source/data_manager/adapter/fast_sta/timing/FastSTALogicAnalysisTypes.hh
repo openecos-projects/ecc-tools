@@ -2,6 +2,17 @@
 // Copyright (c) 2023-2025 Peng Cheng Laboratory
 // Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences
 // Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+//
+// iEDA is licensed under Mulan PSL v2.
+// You can use this software according to the terms and conditions of the Mulan PSL v2.
+// You may obtain a copy of Mulan PSL v2 at:
+// http://license.coscl.org.cn/MulanPSL2
+//
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+// EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+// MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+//
+// See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 /** @file FastSTALogicAnalysisTypes.hh @brief Internal logic-analysis data contracts. */
 #pragma once
@@ -27,6 +38,9 @@
 
 namespace icts {
 namespace fast_sta {
+inline constexpr auto kLogicHashCombineGoldenRatio = 0x9e3779b9U;
+inline constexpr auto kLogicHashCombineShiftLeft = 6U;
+inline constexpr auto kLogicHashCombineShiftRight = 2U;
 
 inline constexpr auto kCellResponsesSizeLimit = 48U;
 inline constexpr auto kLogicSlewRowSizeLimit = 104U;
@@ -240,7 +254,7 @@ struct LogicSlewSnapshot
   }
 };
 
-struct LogicResponseCache
+struct LogicDriverCache
 {
   struct DriverKey
   {
@@ -257,6 +271,12 @@ struct LogicResponseCache
   // the electrical inputs, so equal inputs can share responses across pins.
   mutable std::vector<std::vector<DriverEntry>> local_drivers{};
   std::optional<FastStaDriverResponseMemo::Frame> driver_memo = std::nullopt;
+  LogicDriverCache() = default;
+  explicit LogicDriverCache(const FastStaContext& context);
+};
+
+struct LogicResponseCache : LogicDriverCache
+{
   LogicScratchRows<CellResponses> cell_responses{};
   LogicScratchRows<std::array<double, 4U>> cell_slews{};
   std::vector<FastStaPointIndex> cell_response_index{};
@@ -268,8 +288,7 @@ struct LogicResponseCache
   LogicScratchRows<LoadEdges> load_delays{};
   LogicScratchRows<LoadEdges> load_slews{};
 
-  LogicResponseCache() = default;
-  explicit LogicResponseCache(const FastStaContext& context);
+  using LogicDriverCache::LogicDriverCache;
 
   // Arrival reduction uses the selected slew snapshot once all incoming
   // responses for a point are merged. Keep the delays and drop the electrical

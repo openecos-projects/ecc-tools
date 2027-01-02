@@ -455,7 +455,7 @@ struct LogicAnalysis : LogicTimingBuffers
 
   auto initialize(const FastStaContext& context, bool retain_tags, const std::vector<bool>* affected = nullptr, bool electrical_only = false,
                   bool paths_only = false, std::span<const unsigned char> complete_nets = {}, const LogicTraversal* traversal = nullptr,
-                  bool publish_compact = false) -> void
+                  bool publish_compact = false, bool include_all_clock_nodes = true, bool capture_windows = false) -> void
 
   // clang-format off
  {
@@ -463,7 +463,7 @@ struct LogicAnalysis : LogicTimingBuffers
     node_count = context.nodes.size();
     compact_publication = publish_compact;
     capture_paths_only = paths_only && !publish_compact; tagged = retain_tags; electrical_pass = electrical_only;
-    track_launch_merges = !electrical_pass && (capture_paths_only || FastStaEvents::hasClockCrprDivergence(context));
+    track_launch_merges = !electrical_pass && (capture_windows || capture_paths_only || FastStaEvents::hasClockCrprDivergence(context));
     if (track_launch_merges && context.nodes.size() <= CompactLaunchMerge::kMerge) {
       launch_merges = std::make_unique<LaunchMergeStore>();
     }
@@ -471,7 +471,7 @@ struct LogicAnalysis : LogicTimingBuffers
     if (affected != nullptr) {
       local_index.assign(context.nodes.size(), kInvalidFastStaPointIndex); count = 0U;
       for (FastStaNodeId node_id = 0U; node_id < context.nodes.size(); ++node_id) {
-        if (affected->at(node_id) || context.nodes.at(node_id).domain == FastStaNodeDomain::kClock) {
+        if (affected->at(node_id) || (include_all_clock_nodes && context.nodes.at(node_id).domain == FastStaNodeDomain::kClock)) {
           local_index.at(node_id) = FastStaPointIndexOf(count++);
         }
       }

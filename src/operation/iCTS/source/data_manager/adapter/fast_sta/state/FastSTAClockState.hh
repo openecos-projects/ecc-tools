@@ -36,6 +36,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -44,6 +45,7 @@
 
 #include "FastSTAClockNetParasitic.hh"
 #include "FastSTAClockTiming.hh"
+#include "FastSTANetLinks.hh"
 #include "FastSTAScopedViewCache.hh"
 #include "FastSTAStateRecords.hh"
 #include "FastSTATypes.hh"
@@ -120,138 +122,6 @@ class FastStaClockMatrix
 using FastStaTimingEdges = std::array<FastStaTimingPoint, 2U>;
 using FastStaLogicTags = FastStaClockMatrix<std::array<std::vector<FastStaTimingPoint>, 2U>>;
 using FastStaPinCaps = std::array<std::array<double, 2U>, 2U>;
-class FastStaOutputNets
-{
- public:
-  FastStaOutputNets() = default;
-  FastStaOutputNets(std::initializer_list<FastStaNetId> ids) { assign(ids); }
-  FastStaOutputNets(const FastStaOutputNets& other) { assign(other.values()); }
-  FastStaOutputNets(FastStaOutputNets&& other) noexcept : _value(std::exchange(other._value, kInvalidFastStaNetId)) {}
-  ~FastStaOutputNets() { clear(); }
-  auto operator=(const FastStaOutputNets& other) -> FastStaOutputNets&
-  {
-    if (this != &other) {
-      assign(other.values());
-    }
-    return *this;
-  }
-  auto operator=(FastStaOutputNets&& other) noexcept -> FastStaOutputNets&
-  {
-    if (this != &other) {
-      clear();
-      _value = std::exchange(other._value, kInvalidFastStaNetId);
-    }
-    return *this;
-  }
-  auto operator=(const std::vector<FastStaNetId>& ids) -> FastStaOutputNets&
-  {
-    assign(ids);
-    return *this;
-  }
-  auto operator=(std::initializer_list<FastStaNetId> ids) -> FastStaOutputNets&
-  {
-    assign(ids);
-    return *this;
-  }
-  [[nodiscard]] auto values() const -> std::span<const FastStaNetId>
-  {
-    if (isMultiple()) {
-      return std::span<const FastStaNetId>(*multipleValues());
-    }
-    return {&_value, _value == kInvalidFastStaNetId ? 0U : 1U};
-  }
-  [[nodiscard]] auto begin() const { return values().begin(); }
-  [[nodiscard]] auto end() const { return values().end(); }
-  [[nodiscard]] auto size() const -> std::size_t { return values().size(); }
-  [[nodiscard]] auto empty() const -> bool { return _value == kInvalidFastStaNetId; }
-  [[nodiscard]] auto front() const -> FastStaNetId { return values().front(); }
-  auto push_back(FastStaNetId id) -> void
-  {
-    if (isMultiple()) {
-      multipleValues()->push_back(id);
-    } else if (empty()) {
-      setSingle(id);
-    } else {
-      setMultiple(std::make_unique<NetList>(std::initializer_list<FastStaNetId>{_value, id}));
-    }
-  }
-  auto erase(FastStaNetId id) -> void
-  {
-    if (isMultiple()) {
-      auto* values = multipleValues();
-      std::erase(*values, id);
-      if (values->size() <= 1U) {
-        const auto remaining = values->empty() ? kInvalidFastStaNetId : values->front();
-        delete values;
-        setSingle(remaining);
-      }
-    } else if (_value == id) {
-      _value = kInvalidFastStaNetId;
-    }
-  }
-  auto clear() noexcept -> void
-  {
-    if (isMultiple()) {
-      delete multipleValues();
-    }
-    _value = kInvalidFastStaNetId;
-  }
-
- private:
-  using NetList = std::vector<FastStaNetId>;
-  static constexpr auto kListFlag = FastStaNetId{1} << (std::numeric_limits<FastStaNetId>::digits - 1U);
-  static_assert(sizeof(FastStaNetId) == sizeof(std::uintptr_t));
-  [[nodiscard]] auto isMultiple() const -> bool { return !empty() && (_value & kListFlag) != 0U; }
-  [[nodiscard]] auto multipleValues() const -> NetList* { return reinterpret_cast<NetList*>(_value & ~kListFlag); }
-  auto setSingle(FastStaNetId id) -> void
-  {
-    if (id != kInvalidFastStaNetId && id >= kListFlag) {
-      throw std::length_error("FastSTA output net index out of range");
-    }
-    _value = id;
-  }
-  auto setMultiple(std::unique_ptr<NetList> values) -> void
-  {
-    const auto address = reinterpret_cast<std::uintptr_t>(values.get());
-    if ((address & kListFlag) != 0U) {
-      throw std::overflow_error("FastSTA output net list address out of range");
-    }
-    clear();
-    _value = address | kListFlag;
-    (void) values.release();
-  }
-  auto assign(std::span<const FastStaNetId> ids) -> void
-  {
-    if (ids.size() > 1U) {
-      setMultiple(std::make_unique<NetList>(ids.begin(), ids.end()));
-    } else {
-      clear();
-      setSingle(ids.empty() ? kInvalidFastStaNetId : ids.front());
-    }
-  }
-  FastStaNetId _value = kInvalidFastStaNetId;
-};
-class FastStaIncomingNet
-{
- public:
-  FastStaIncomingNet() = default;
-  FastStaIncomingNet(FastStaNetId id) { *this = id; }
-  auto operator=(FastStaNetId id) -> FastStaIncomingNet&
-  {
-    if (id == kInvalidFastStaNetId) {
-      _id = kInvalidFastStaPointIndex;
-    } else if (id < kInvalidFastStaPointIndex) {
-      _id = static_cast<FastStaPointIndex>(id);
-    } else {
-      throw std::length_error("FastSTA incoming net index out of range");
-    }
-    return *this;
-  }
-  [[nodiscard]] operator FastStaNetId() const { return _id == kInvalidFastStaPointIndex ? kInvalidFastStaNetId : _id; }
-
- private:
-  FastStaPointIndex _id = kInvalidFastStaPointIndex;
-};
 struct FastStaPinModel
 {
   const std::string* master;
@@ -943,6 +813,15 @@ struct FastStaNodeLogicTags
   FastStaLogicTags late;
 };
 
+// Immutable index for Boolean-output pins on the resident input graph. The
+// string views point into resident node names, so a transaction can share the
+// compact CSR without rebuilding one heap vector per instance.
+struct FastStaFunctionPinIndex
+{
+  boost::container::flat_map<std::string_view, std::pair<std::size_t, std::size_t>> ranges;
+  std::vector<FastStaNodeId> pins;
+};
+
 struct FastStaContext
 {
   // Scoped views belong to this context's lifetime. The wrapper deliberately
@@ -956,6 +835,7 @@ struct FastStaContext
   }
   auto editLogicGraph() -> FastStaLogicGraph&
   {
+    arc_indices_by_from_node.reset();
     if (!_logic_graph) {
       _logic_graph = std::make_shared<FastStaLogicGraph>();
     } else if (!_logic_graph.unique()) {
@@ -1005,6 +885,7 @@ struct FastStaContext
   }
   Wrapper* wrapper = nullptr;
   std::shared_ptr<FastStaDriverResponseMemo> driver_response_memo;
+  std::shared_ptr<const FastStaFunctionPinIndex> function_pin_index;
   std::shared_ptr<const ClockWireTechnology> clock_wire_technology;
   std::shared_ptr<const ClockWireOccupancyMap> clock_wire_occupancy;
   std::shared_ptr<const FastStaClockWirePhysicalEnvironment> clock_wire_physical_environment;
@@ -1188,6 +1069,8 @@ struct FastStaContext
   std::vector<FastStaClockRouteGeometry> clock_routes;
   bool clock_routes_complete = true;
   std::shared_ptr<const FastStaLogicPreparation> logic_preparation;
+  // Lazily built index used to update only arcs leaving edited resident pins.
+  mutable std::shared_ptr<const std::vector<std::vector<std::size_t>>> arc_indices_by_from_node;
 
  private:
   std::shared_ptr<FastStaLogicGraph> _logic_graph;

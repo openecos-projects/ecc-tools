@@ -20,6 +20,7 @@
  */
 
 #include <array>
+#include <ranges>
 #include <string>
 #include <utility>
 #include <vector>
@@ -126,6 +127,69 @@ TEST(FastSTAHoldCoiTest, SimpleClockConeIsCertified)
   EXPECT_TRUE(result.certified);
   EXPECT_EQ(result.stats.selected_relation_count, 1U);
   EXPECT_GT(result.stats.workspace_bytes, 0U);
+}
+
+TEST(FastSTAHoldCoiTest, RestrictedAnalysisIndexExcludesUnrelatedClockNodes)
+{
+  auto context = MakeContext();
+  std::vector<bool> affected(context.nodes.size(), false);
+  affected[1U] = true;
+  fast_sta::LogicAnalysis analysis;
+  analysis.initialize(context, false, &affected, false, false, {}, &context.logic_preparation->traversal, false, false);
+  EXPECT_TRUE(analysis.includes(1U));
+  EXPECT_FALSE(analysis.includes(0U));
+  EXPECT_FALSE(analysis.includes(4U));
+}
+
+auto makeLatchContext() -> FastStaContext
+{
+  auto context = MakeContext();
+  const auto append_node = [&](std::string name, std::string instance, FastStaNodeDomain domain) -> FastStaNodeId {
+    const auto id = static_cast<FastStaNodeId>(context.nodes.size());
+    FastStaNode node;
+    node.setName(std::move(name));
+    node.setInstName(std::move(instance));
+    node.domain = domain;
+    context.node_id_by_name.emplace(node.name(), id);
+    context.nodes.push_back(std::move(node));
+    return id;
+  };
+  const auto dff_q = append_node("dff0/Q", "dff0", FastStaNodeDomain::kLogic);
+  const auto latch_d = append_node("lat0/D", "lat0", FastStaNodeDomain::kLogic);
+  const auto latch_q = append_node("lat0/Q", "lat0", FastStaNodeDomain::kLogic);
+  context.editLogicGraph().arcs.push_back({.from_node_id = static_cast<FastStaPointIndex>(dff_q), .to_node_id = static_cast<FastStaPointIndex>(latch_d)});
+  context.editLogicGraph().arcs.push_back({.from_node_id = static_cast<FastStaPointIndex>(latch_d), .to_node_id = static_cast<FastStaPointIndex>(latch_q)});
+  context.editLogicGraph().arcs.push_back({.from_node_id = static_cast<FastStaPointIndex>(latch_q), .to_node_id = 2U});
+  context.timing_relations.clear();
+  for (std::size_t index = 0U; index < 4U; ++index) {
+    auto& relation = context.timing_relations.emplace_back();
+    relation.relation_id = "clk|clk|dff0/Q|u2/D|hold|" + std::to_string(index);
+    relation.launch_node_id = index % 2U == 0U ? dff_q : latch_q;
+    relation.capture_node_id = 2U;
+    relation.launch_clock_node_id = 4U;
+    relation.capture_clock_node_id = 1U;
+    relation.check = FastStaTimingCheckKind::kHold;
+    relation.clock_gating = true;
+    relation.slack_ns = 0.257621 + static_cast<double>(index) * 1.0e-13;
+    relation.launch_clock_name = "clk";
+    relation.capture_clock_name = "clk";
+  }
+  context.logic_preparation = fast_sta::MakeLogicPreparation(context);
+  return context;
+}
+
+TEST(FastSTAHoldCoiTest, TransparentLatchWithUpstreamDffKeepsAllHoldRelations)
+{
+  auto context = makeLatchContext();
+  const FastStaGateResizeTarget target{.clock_pin = "u0/CLK", .output_pin = "u1/Y", .control_pins = {"u2/D"}, .changed_instances = {"icg0"}};
+  const auto result = BuildFastStaHoldCoiCertificate(context, {&target, 1U}, {});
+  ASSERT_TRUE(result.certified);
+  ASSERT_EQ(result.stats.selected_relation_count, 4U);
+  ASSERT_EQ(result.relation_ids.size(), 4U);
+  for (const auto& relation : context.timing_relations) {
+    EXPECT_NE(std::ranges::find(result.relation_ids, relation.relation_id), result.relation_ids.end());
+    EXPECT_NEAR(relation.slack_ns, 0.257621, 1.0e-12);
+  }
 }
 
 TEST(FastSTAHoldCoiTest, EmptyTargetsFallBack)

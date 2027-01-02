@@ -40,12 +40,15 @@
 #include <vector>
 
 #include "FastSTAClockNetParasitic.hh"
+#include "FastSTAClockOverlay.hh"
 #include "FastSTAClockState.hh"
 #include "FastSTALiberty.hh"
 #include "FastSTAParasitics.hh"
 #include "FastSTATypes.hh"
 #include "Logger.hh"
 #include "Monitor.hh"
+#include "design/ClockLayout.hh"
+#include "design/Design.hh"
 #include "io/Wrapper.hh"
 #include "liberty_model/FastSTALibertyModel.hh"
 #include "utility/Utility.hh"
@@ -589,6 +592,18 @@ void orderChecks(FastStaContext& context)
                            [](const auto& check) { return std::tuple{check.data_node_id, check.clock_node_id, check.clock_transition}; });
 }
 
+auto buildArcIndex(FastStaContext& context) -> void
+{
+  auto index = std::make_shared<std::vector<std::vector<std::size_t>>>(context.nodes.size());
+  for (std::size_t arc_id = 0U; arc_id < context.logicGraph().arcs.size(); ++arc_id) {
+    const auto from = context.logicGraph().arcs[arc_id].from_node_id;
+    if (from < index->size()) {
+      index->at(from).push_back(arc_id);
+    }
+  }
+  context.arc_indices_by_from_node = std::move(index);
+}
+
 }  // namespace
 
 auto AppendTimingGraph(const FastStaEnvironment& environment, const WrapperTimingGraph& graph, FastStaContext& context, std::string& failure_reason) -> bool
@@ -598,6 +613,7 @@ auto AppendTimingGraph(const FastStaEnvironment& environment, const WrapperTimin
     return false;
   }
   orderChecks(context);
+  buildArcIndex(context);
   for (auto& net : context.nets) {
     if (net.domain == FastStaNetDomain::kLogic && !net.signal_rc) {
       net.editClockState().max_fanout = std::max(0.0, environment.max_fanout);
@@ -631,6 +647,7 @@ auto AppendLiveTimingGraph(const FastStaEnvironment& environment, FastStaContext
     return false;
   }
   orderChecks(context);
+  buildArcIndex(context);
   if (build_occupancy) {
     context.clock_wire_occupancy = environment.wrapper->buildClockWireOccupancy(*context.clock_wire_technology, signal_bounds);
   }
@@ -640,6 +657,94 @@ auto AppendLiveTimingGraph(const FastStaEnvironment& environment, FastStaContext
               ", checks=", counts[4], ", graph_construction_runtime_s=", source.graph_construction_runtime_s,
               ", logic_rc_construction_runtime_s=", source.logic_rc_construction_runtime_s, ", snapshot_wall_s=", monitor.getElapsedSeconds(),
               ", snapshot_cpu_s=", monitor.getCPUSeconds(), ", phase=pre_synthesis.");
+  return true;
+}
+
+auto CollectClocks(const FastStaBuildInput& input) -> std::vector<const Clock*>
+{
+  std::vector<const Clock*> clocks;
+  if (input.clock != nullptr && !input.use_design_clock_order) {
+    clocks.push_back(input.clock);
+  }
+  if (input.committed_design != nullptr) {
+    for (const auto* clock : input.committed_design->get_clocks()) {
+      if (clock != nullptr && (input.use_design_clock_order || clock != input.clock)) {
+        clocks.push_back(clock);
+      }
+    }
+  }
+  return clocks;
+}
+
+auto CollectClockRouteGeometry(const ClockLayout& layout, std::size_t clock_index, const std::unordered_set<std::string>* dirty_nets)
+    -> FastStaClockRouteGeometry
+{
+  FastStaClockRouteGeometry geometry{.design_dbu_per_um = layout.get_design_dbu_per_um(), .clock_nets = {}};
+  const auto* clock = layout.findClock(clock_index);
+  if (clock == nullptr || (dirty_nets != nullptr && dirty_nets->empty())) {
+    return geometry;
+  }
+  geometry.clock_nets.reserve(dirty_nets == nullptr ? clock->nets.size() : std::min(clock->nets.size(), dirty_nets->size()));
+  for (const auto& net : clock->nets) {
+    if (dirty_nets != nullptr && !dirty_nets->contains(net.net_name)) {
+      continue;
+    }
+    FastStaClockNetRouteGeometry route{.net_name = net.net_name, .routed_segments = {}};
+    route.routed_segments.reserve(net.routed_segments.size());
+    for (const auto& segment : net.routed_segments) {
+      if (!segment.routed || segment.degraded) {
+        continue;
+      }
+      route.routed_segments.push_back(
+          FastStaRcSegment{.begin = {segment.begin.get_x(), segment.begin.get_y()}, .end = {segment.end.get_x(), segment.end.get_y()}});
+    }
+    if (!route.routed_segments.empty()) {
+      geometry.clock_nets.push_back(std::move(route));
+    }
+  }
+  return geometry;
+}
+
+auto CollectRoutes(const FastStaBuildInput& input, const std::unordered_set<std::string>* dirty_nets) -> std::vector<FastStaClockRouteGeometry>
+{
+  std::vector<FastStaClockRouteGeometry> routes;
+  if (input.committed_design != nullptr && input.committed_layout != nullptr) {
+    for (std::size_t index = 0U; index < input.committed_design->get_clocks().size(); ++index) {
+      routes.push_back(CollectClockRouteGeometry(*input.committed_layout, index, dirty_nets));
+    }
+  } else if (input.route_geometry != nullptr) {
+    routes.push_back(*input.route_geometry);
+  }
+  return routes;
+}
+
+auto RoutesMatch(const std::vector<FastStaClockRouteGeometry>& lhs, const std::vector<FastStaClockRouteGeometry>& rhs) -> bool
+{
+  if (lhs.size() != rhs.size()) {
+    return false;
+  }
+  for (std::size_t index = 0U; index < lhs.size(); ++index) {
+    const auto& first = lhs.at(index);
+    const auto& second = rhs.at(index);
+    if (first.design_dbu_per_um != second.design_dbu_per_um || first.clock_nets.size() != second.clock_nets.size()) {
+      return false;
+    }
+    for (std::size_t net_index = 0U; net_index < first.clock_nets.size(); ++net_index) {
+      const auto& first_net = first.clock_nets.at(net_index);
+      const auto& second_net = second.clock_nets.at(net_index);
+      if (first_net.net_name != second_net.net_name || first_net.routed_segments.size() != second_net.routed_segments.size()) {
+        return false;
+      }
+      for (std::size_t segment_index = 0U; segment_index < first_net.routed_segments.size(); ++segment_index) {
+        const auto& a = first_net.routed_segments.at(segment_index);
+        const auto& b = second_net.routed_segments.at(segment_index);
+        if (a.begin.x_dbu != b.begin.x_dbu || a.begin.y_dbu != b.begin.y_dbu || a.end.x_dbu != b.end.x_dbu || a.end.y_dbu != b.end.y_dbu
+            || a.resistance_ohm != b.resistance_ohm || a.capacitance_pf != b.capacitance_pf || a.electrical_values_valid != b.electrical_values_valid) {
+          return false;
+        }
+      }
+    }
+  }
   return true;
 }
 

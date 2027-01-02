@@ -266,31 +266,42 @@ FastStaContextStore::TimingEditState::TimingEditState(FastStaContext& context, c
     cold_state = std::make_unique<FastStaContext>(context);
     return;
   }
-  std::unordered_set<FastStaNodeId> node_ids(region->node_ids.begin(), region->node_ids.end());
-  std::unordered_set<FastStaNetId> net_ids(region->net_ids.begin(), region->net_ids.end());
-  nodes.reserve(node_ids.size());
-  for (const auto id : node_ids) {
-    nodes.emplace_back(id, context.nodes.at(id));
+  // Node and net IDs are compact integer indexes. Flat marks avoid building
+  // hash buckets and make the arc scan below a cache-friendly O(1) lookup.
+  std::vector<std::uint8_t> node_marks(context.nodes.size(), 0U);
+  std::vector<std::uint8_t> net_marks(context.nets.size(), 0U);
+  nodes.reserve(region->node_ids.size());
+  for (const auto id : region->node_ids) {
+    if (id < node_marks.size() && node_marks[id] == 0U) {
+      node_marks[id] = 1U;
+      nodes.emplace_back(id, context.nodes.at(id));
+    }
   }
-  for (const auto id : net_ids) {
-    nets.emplace_back(id, context.nets.at(id));
+  nets.reserve(region->net_ids.size());
+  for (const auto id : region->net_ids) {
+    if (id < net_marks.size() && net_marks[id] == 0U) {
+      net_marks[id] = 1U;
+      nets.emplace_back(id, context.nets.at(id));
+    }
   }
   if (preserve_power) {
     for (FastStaNodeId id = 0U; id < context.nodes.size(); ++id) {
-      if (context.nodes.at(id).hasSide() && !node_ids.contains(id)) {
-        const auto& node = context.nodes.at(id);
-        additional_node_power.push_back({id, {node.side().internal_power_w, node.side().leakage_power_w, node.side().area_um2}});
+      const auto& node = context.nodes.at(id);
+      if (!node.hasSide() || node_marks[id] != 0U) {
+        continue;
       }
+      additional_node_power.push_back({id, {node.side().internal_power_w, node.side().leakage_power_w, node.side().area_um2}});
     }
     for (FastStaNetId id = 0U; id < context.nets.size(); ++id) {
-      if (!net_ids.contains(id) && context.nets.at(id).domain == FastStaNetDomain::kClock) {
+      if (net_marks[id] == 0U && context.nets.at(id).domain == FastStaNetDomain::kClock) {
         additional_net_power.emplace_back(id, context.nets.at(id).clockState().switching_power_w);
       }
     }
   }
   for (std::size_t index = 0; index < context.logicGraph().arcs.size(); ++index) {
     const auto& arc = context.logicGraph().arcs.at(index);
-    if (node_ids.contains(arc.from_node_id) || node_ids.contains(arc.to_node_id)) {
+    if ((arc.from_node_id < node_marks.size() && node_marks[arc.from_node_id] != 0U)
+        || (arc.to_node_id < node_marks.size() && node_marks[arc.to_node_id] != 0U)) {
       arcs.emplace_back(index, arc);
     }
   }

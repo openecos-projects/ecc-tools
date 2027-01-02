@@ -1,7 +1,21 @@
+// ***************************************************************************************
+// Copyright (c) 2023-2025 Peng Cheng Laboratory
+// Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences
+// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+//
+// iEDA is licensed under Mulan PSL v2.
+// You can use this software according to the terms and conditions of the Mulan PSL v2.
+// You may obtain a copy of Mulan PSL v2 at:
+// http://license.coscl.org.cn/MulanPSL2
+//
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+// EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+// MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+//
+// See the Mulan PSL v2 for more details.
+// ***************************************************************************************
 /**
- * @file FastSTALogicPropagation.cc
  * @author Dawn Li (dawnli619215645@gmail.com)
- * @date 2026-09-13
  * @brief Seed and propagate logic arrival and slew with cached Liberty responses.
  */
 #include <omp.h>
@@ -15,8 +29,6 @@
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <cstddef>
 #include <exception>
-#include <limits>
-#include <memory>
 #include <mutex>
 #include <optional>
 #include <ranges>
@@ -44,10 +56,6 @@
 // clang-format off
 namespace icts::fast_sta {
 namespace {
-constexpr auto kHashCombineGoldenRatio = 0x9e3779b9U;
-constexpr auto kHashCombineShiftLeft = 6U;
-constexpr auto kHashCombineShiftRight = 2U;
-
 auto LogicArcMatches(const FastStaContext& context, const FastStaLibertyArc& candidate, const FastStaTimingArc& arc) -> bool
 {
   return candidate.from_port == context.symbol(arc.from_port) && candidate.to_port == context.symbol(arc.to_port) && !candidate.edge_triggered;
@@ -110,16 +118,6 @@ using LogicArcMemo = boost::unordered_flat_map<LogicArcKey, ResolvedLogicArc, bo
   }); return result;
 }
 }  // namespace
-auto LogicNetLoad(const FastStaContext& context, const FastStaNet& net) -> double
-{
-  auto pin_cap_pf = 0.0;
-  for (const auto node_id : context.netLoads(net)) {
-    if (node_id < context.nodes.size()) {
-      pin_cap_pf += std::max(0.0, context.nodes.at(node_id).inputCapPf());
-    }
-  }
-  return std::max({0.0, net.load_cap_pf, net.wire_cap_pf + pin_cap_pf});
-}
 namespace {
 auto outputLoad(const FastStaContext& context, FastStaNodeId node_id) -> double
 {
@@ -144,27 +142,26 @@ auto logicDriverPi(const FastStaContext& context, FastStaNodeId node_id, std::si
   }); return net_iter == output_nets.end() ? FastStaPiModel{.far_cap_pf = outputLoad(context, node_id)}
                                        : context.nets.at(*net_iter).driverPi(analysis_index, transition_index);
 }
-auto calculateDriver(const LogicResponseCache* cache, FastStaNodeId driver, const FastStaLibertyCell& cell, std::size_t arc, const FastStaPiModel& pi,
+struct DriverLookup { const LogicDriverCache* cache; FastStaNodeId driver; };
+auto calculateDriver(DriverLookup lookup, const FastStaLibertyCell& cell, std::size_t arc, const FastStaPiModel& pi,
                      FastStaTransition transition, double slew, const FastStaDriverTables* tables = nullptr) -> FastStaDmpDriverResult
 {
-  const auto& model = cell.timing_arcs.at(arc); const auto calculate = [&] {
+  const auto [cache, driver] = lookup;
+  const auto& model = cell.timing_arcs.at(arc); const auto calculate = [&]() -> FastStaDmpDriverResult {
     if (tables != nullptr) {
       return FastStaDmpCeff::calcDriverTiming(cell, model, pi, transition, slew, tables->by_transition[TransitionIndex(transition)]);
     }
     return FastStaDmpCeff::calcDriverTiming(cell, model, pi, transition, slew);
   };
-  if (cache == nullptr) {
-    return calculate();
-  }
-  if (cache->driver_memo) {
+  if (cache != nullptr && cache->driver_memo) {
     return cache->driver_memo->calculate(driver, cell, arc, pi, transition, slew);
   }
   const auto worker = static_cast<std::size_t>(omp_get_thread_num());
-  if (worker >= cache->local_drivers.size()) {
+  if (cache == nullptr || worker >= cache->local_drivers.size()) {
     return calculate();
   }
   auto& entries = cache->local_drivers[worker]; std::size_t hash = std::hash<const FastStaLibertyCell*>{}(&cell); const auto mix = [&](std::size_t value) {
-    hash ^= value + kHashCombineGoldenRatio + (hash << kHashCombineShiftLeft) + (hash >> kHashCombineShiftRight);
+    hash ^= value + kLogicHashCombineGoldenRatio + (hash << kLogicHashCombineShiftLeft) + (hash >> kLogicHashCombineShiftRight);
   };
   mix(arc);
   mix(static_cast<std::size_t>(transition));
@@ -172,7 +169,7 @@ auto calculateDriver(const LogicResponseCache* cache, FastStaNodeId driver, cons
   mix(std::hash<double>{}(pi.far_cap_pf));
   mix(std::hash<double>{}(pi.resistance_ohm));
   mix(std::hash<double>{}(slew));
-  auto& entry = entries[hash % entries.size()]; const LogicResponseCache::DriverKey key{&cell, arc, pi, transition, slew};
+  auto& entry = entries[hash % entries.size()]; const LogicDriverCache::DriverKey key{&cell, arc, pi, transition, slew};
   if (entry.first == key) {
     return entry.second;
   }
@@ -183,7 +180,7 @@ auto calculateDriver(const LogicResponseCache* cache, FastStaNodeId driver, cons
   return result;
 }
 auto logicDriverTiming(const FastStaContext& context, const FastStaTimingPoint& point, FastStaTransition transition, const FastStaPiModel& pi,
-                       const LogicResponseCache* cache) -> FastStaDmpDriverResult
+                       const LogicDriverCache* cache) -> FastStaDmpDriverResult
 {
   const auto has_slew_driver = point.slew_driver_model_index != kInvalidFastStaPointIndex && point.slew_driver_arc_variant_index != kInvalidFastStaPointIndex; const auto driver_model_index = has_slew_driver ? point.slew_driver_model_index : point.driver_model_index; const auto driver_arc_variant_index = has_slew_driver ? point.slew_driver_arc_variant_index : point.driver_arc_variant_index; const auto driver_input_slew_ns = has_slew_driver ? point.slew_driver_input_slew_ns : point.driver_input_slew_ns; const auto driver_is_launch = has_slew_driver ? point.slew_driver_is_launch : point.driver_is_launch; const FastStaLibertyArc* model = nullptr; const FastStaLibertyCell* cell = nullptr;
   FastStaNodeId driver = kInvalidFastStaNodeId;
@@ -217,13 +214,9 @@ auto logicDriverTiming(const FastStaContext& context, const FastStaTimingPoint& 
   if (model == nullptr || cell == nullptr) {
     return {};
   }
-  return calculateDriver(cache, driver, *cell, driver_arc_variant_index, pi, transition, driver_input_slew_ns);
+  return calculateDriver({cache, driver}, *cell, driver_arc_variant_index, pi, transition, driver_input_slew_ns);
 }
 }  // namespace
-auto ProposedDelta(const std::unordered_map<FastStaNodeId, double>& deltas, FastStaNodeId node_id) -> double
-{
-  const auto iter = deltas.find(node_id); return iter == deltas.end() ? 0.0 : iter->second;
-}
 namespace {
 auto mergeTimingPoint(FastStaTimingPoint& target, const FastStaTimingPoint& candidate, bool early, LogicAnalysis::LaunchMergeStore* merges) -> void
 {
@@ -363,7 +356,7 @@ auto SeedLogicTiming(const FastStaContext& context, const std::unordered_map<Fas
   }
   const auto seed_clock = [&](FastStaNodeId node_id) {
     const auto& node = context.nodes.at(node_id);
-    if (node.domain != FastStaNodeDomain::kClock || node.clock_inactive || node.case_value.has_value()) {
+    if (!result.includes(node_id) || node.domain != FastStaNodeDomain::kClock || node.clock_inactive || node.case_value.has_value()) {
       return;
     }
     for (const auto transition : {FastStaTransition::kRise, FastStaTransition::kFall}) {
@@ -437,7 +430,7 @@ auto SeedLogicTiming(const FastStaContext& context, const std::unordered_map<Fas
           if (!clock_timing.valid) {
             continue;
           }
-          const auto analysis_index = early ? 0U : 1U; const auto driver_pi = logicDriverPi(context, launch.output_node_id, analysis_index, TransitionIndex(transition)); const auto driver = calculateDriver(response_cache, launch.output_node_id, cell_iter->second, arc_index, driver_pi, transition, clock_timing.slew_ns);
+          const auto analysis_index = early ? 0U : 1U; const auto driver_pi = logicDriverPi(context, launch.output_node_id, analysis_index, TransitionIndex(transition)); const auto driver = calculateDriver({response_cache, launch.output_node_id}, cell_iter->second, arc_index, driver_pi, transition, clock_timing.slew_ns);
           if (!driver.valid) {
             continue;
           }
@@ -625,6 +618,11 @@ const auto propagateLogicTimingImpl = [](const FastStaContext& context, const Lo
   if (result.path_timing) {
     result.path_timing->sealing_launches = false;
   }
+  // Share driver results without allocating per-arc or per-load arrays for path capture.
+  std::optional<LogicDriverCache> path_drivers;
+  if (!response_cache && context.live_pins)
+    path_drivers.emplace(context);
+  const auto* driver_cache = path_drivers ? &*path_drivers : static_cast<const LogicDriverCache*>(response_cache);
   std::vector<std::vector<std::size_t>> first_load_slew_blocks; const bool needs_load_cache = response_cache != nullptr && response_cache->net_load_begin.begin() == response_cache->net_load_begin.end();
   if (needs_load_cache) {
     auto& arc_slots = response_cache->cell_response_index;
@@ -827,7 +825,7 @@ const auto propagateLogicTimingImpl = [](const FastStaContext& context, const Lo
                 const auto& net = context.nets[edge.model_index]; const auto slot = edge.load_index; const auto* signal = net.reducedSignal(); const auto delay
                     = signal ? signal->loads[slot][analysis_index][index]
                              : FindRcTerminalElmore(net.parasitic(), slot < net.loadRcNodes().size() ? net.loadRcNodes()[slot] : kInvalidFastStaRcNodeId,
-                                                    analysis_index, index); const auto* receiver = FindLoadLibertyCell(context, target_node_id); const auto wave = logicDriverTiming(context, source, transition, net.driverPi(analysis_index, index), nullptr);
+                                                    analysis_index, index); const auto* receiver = FindLoadLibertyCell(context, target_node_id); const auto wave = logicDriverTiming(context, source, transition, net.driverPi(analysis_index, index), driver_cache);
                 FastStaDmpLoadResult load;
                 if (wave.valid)
                   load = FastStaDmpCeff::calcLoadDelaySlew(wave, delay, receiver);
@@ -922,7 +920,7 @@ const auto propagateLogicTimingImpl = [](const FastStaContext& context, const Lo
                   driver_valid = response->valid;
                 } else {
                   const auto driver_pi = logicDriverPi(context, edge.to_node_id, analysis_index, TransitionIndex(output_transition));
-                  computed_driver = calculateDriver(response_cache, edge.to_node_id, *resolved->cell, arc_index, driver_pi, output_transition, source.slew_ns,
+                  computed_driver = calculateDriver({driver_cache, edge.to_node_id}, *resolved->cell, arc_index, driver_pi, output_transition, source.slew_ns,
                                                     &driver_tables);
                   gate_delay_ns = computed_driver.gate_delay_ns;
                   driver_slew_ns = computed_driver.driver_slew_ns;

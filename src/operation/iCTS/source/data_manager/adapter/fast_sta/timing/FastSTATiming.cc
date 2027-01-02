@@ -312,7 +312,8 @@ auto FastStaTiming::updateClockTopology(FastStaContext& context, const FastStaDi
                   ", rss_after_trim_mib=", memory.rss_after_mb);
     }
     const auto logic_started = std::chrono::steady_clock::now();
-    auto analysis = compact_trial_timing ? AnalyzeLogic(context, {}, inspect, true, true, require_power)
+    const bool publish = inspect.empty() || inspect.front().retain_gate_timing;
+    auto analysis = compact_trial_timing ? AnalyzeLogic(context, {}, inspect, publish, true, require_power)
                                          : AnalyzeLogicRegion(context, dirty_region, changed ? &*changed : nullptr, inspect, deferred != nullptr);
     if (!analysis.complete()) {
       context.timing_summary = {.status = FastStaTimingStatus::kUnsupported, .fallback_reason = analysis.diagnostic};
@@ -321,7 +322,7 @@ auto FastStaTiming::updateClockTopology(FastStaContext& context, const FastStaDi
     const auto logic_done = std::chrono::steady_clock::now();
     const auto propagation_s = analysis.propagation_runtime_s;
     const auto extraction_s = analysis.relation_extraction_runtime_s;
-    if (!inspect.empty()) {
+    if (!publish) {
       summary.updated_logic_node_count = analysis.updated_logic_node_count;
       summary.visited_logic_node_count = analysis.visited_logic_node_count;
     } else {

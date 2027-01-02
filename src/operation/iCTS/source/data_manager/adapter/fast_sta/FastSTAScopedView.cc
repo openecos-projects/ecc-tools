@@ -468,7 +468,7 @@ auto FastSTA::synchronizeClockContextBuildNormalized(FastStaContextId pending_id
     result = FastStaBuildResult{.failure_reason = "clock_context_build_unavailable"};
     return true;
   }
-  auto failure = FastStaBuilder::spliceClockContext(context, std::move(*build_context), *input.constraints, source_edits);
+  auto failure = FastStaBuilder::spliceClockContext(context, std::move(*build_context), *input.constraints, source_edits, input.deferred_signal_net_filter);
   if (!failure) {
     context.logic_preparation = logic_preparation;
   }
@@ -534,7 +534,8 @@ auto FastSTA::collectClockContextBuildInputs(FastStaContext& context, const Fast
       }
       nodes[id] = true;
       const auto record = [&](FastStaNetId net) -> void {
-        if (net < context.input_net_count && context.nets[net].domain == FastStaNetDomain::kLogic) {
+        if (net < context.input_net_count && context.nets[net].domain == FastStaNetDomain::kLogic
+            && (input.deferred_signal_net_filter == nullptr || input.deferred_signal_net_filter->contains(net))) {
           edited_signal_nets.insert(net);
         }
       };
@@ -542,6 +543,14 @@ auto FastSTA::collectClockContextBuildInputs(FastStaContext& context, const Fast
       std::ranges::for_each(node.output_net_ids, record);
     }
     nets.insert(edited_signal_nets.begin(), edited_signal_nets.end());
+  }
+  if (input.deferred_signal_net_filter != nullptr) {
+    for (const auto id : *input.deferred_signal_net_filter) {
+      if (id < context.input_net_count && context.nets.at(id).domain == FastStaNetDomain::kLogic) {
+        edited_signal_nets.insert(id);
+        nets.insert(id);
+      }
+    }
   }
   return journal_source_edits;
 }
@@ -741,7 +750,7 @@ auto FastSTA::synchronizeClockContextBuild(FastStaContextId pending_id, FastStaC
     old_net_domains.push_back(context.nets.at(id).domain);
   }
   const auto previous_launch_clocks = input.compact_trial_timing ? FastStaLaunchClockSnapshot{} : FastStaTiming::captureLaunchClocks(context);
-  auto failure = FastStaBuilder::spliceClockContext(context, std::move(*build_context), *input.constraints, source_edits);
+  auto failure = FastStaBuilder::spliceClockContext(context, std::move(*build_context), *input.constraints, source_edits, input.deferred_signal_net_filter);
   if (!failure.has_value()) {
     failure = prepareClockContextConstraints(context, nodes, original);
   }

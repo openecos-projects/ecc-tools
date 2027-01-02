@@ -36,7 +36,6 @@
 #include <vector>
 
 #include "Logger.hh"
-#include "config/Config.hh"
 #include "design/Clock.hh"
 #include "design/Design.hh"
 #include "design/InstEditAuthority.hh"
@@ -45,12 +44,9 @@
 #include "io/Wrapper.hh"
 #include "monitor/Monitor.hh"
 #include "routing/legalization/ClockCellPlacement.hh"
-#include "synthesis/clustering/ClusterSynthesizer.hh"
-#include "synthesis/model/RouteEstimator.hh"
 #include "synthesis/realization/BufferInsertion.hh"
 #include "synthesis/realization/ClockLayoutProjection.hh"
 #include "synthesis/realization/ClockNetlistOps.hh"
-#include "timing/FastSTAHoldCoi.hh"
 #include "utility/Utility.hh"
 
 namespace icts {
@@ -187,14 +183,15 @@ auto preservesOutputGeometry(const Wrapper& wrapper, const PreexistingInstEdit& 
   return old_metal && new_metal && std::ranges::equal(*old_metal, *new_metal, {}, shape, shape);
 }
 
-template <typename Value, typename Predicate>
-auto noRegression(const std::map<std::string, Value>& before, const std::map<std::string, Value>& after, const Predicate& valid,
-                  std::span<const std::string> retired = {}) -> bool
+template <typename Map, typename Predicate>
+auto noRegression(const Map& before, const Map& after, const Predicate& valid, std::span<const std::string> retired = {}) -> bool
 {
   auto found = after.begin();
   for (const auto& [key, value] : before) {
-    if (std::ranges::any_of(retired, [&](const auto& prefix) { return key.starts_with(prefix); })) {
-      continue;
+    if constexpr (std::is_same_v<typename Map::key_type, std::string>) {
+      if (std::ranges::any_of(retired, [&](const auto& prefix) -> bool { return key.starts_with(prefix); })) {
+        continue;
+      }
     }
     if (found == after.end() || found->first != key || !valid(value, found->second)) {
       return false;
@@ -215,35 +212,6 @@ struct GateTimingChecks
 
   auto passed() const -> bool { return electrical && pulse && hold && setup && skew && arrival; }
 };
-
-using CaptureCheck = std::array<std::string_view, 8U>;
-constexpr std::size_t kCaptureFieldCount = 11U;
-constexpr std::size_t kCaptureClockIndex = 0U;
-constexpr std::size_t kCaptureSourceIndex = 1U;
-constexpr std::size_t kCaptureCheckIndex = 3U;
-constexpr std::size_t kCaptureModeIndex = 4U;
-constexpr std::size_t kCaptureFromIndex = 5U;
-constexpr std::size_t kCaptureEndpointIndex = 7U;
-constexpr std::size_t kCaptureClockPinIndex = 8U;
-constexpr std::size_t kCaptureDataIndex = 10U;
-
-auto captureCheck(std::string_view identity) -> std::optional<CaptureCheck>
-{
-  // FastSTA reports the currently limiting launch for each capture check.
-  std::array<std::string_view, kCaptureFieldCount> fields;
-  for (auto& field : fields) {
-    field = identity.substr(0U, identity.find('|'));
-    identity.remove_prefix(field.size());
-    if (!identity.empty()) {
-      identity.remove_prefix(1U);
-    }
-  }
-  if (!identity.empty() || fields.back().empty() || (fields[kCaptureModeIndex] != "setup" && fields[kCaptureModeIndex] != "hold")) {
-    return std::nullopt;
-  }
-  return CaptureCheck{fields[kCaptureClockIndex], fields[kCaptureSourceIndex],   fields[kCaptureCheckIndex],    fields[kCaptureModeIndex],
-                      fields[kCaptureFromIndex],  fields[kCaptureEndpointIndex], fields[kCaptureClockPinIndex], fields[kCaptureDataIndex]};
-}
 
 auto compareGateTiming(const FastStaGateResizeMeasurements& before, const FastStaGateResizeMeasurements& after, double skew_bound_ns,
                        std::span<const std::string> retired = {}) -> GateTimingChecks
@@ -267,23 +235,20 @@ auto compareGateTiming(const FastStaGateResizeMeasurements& before, const FastSt
     const double skew_excess = to.directed_skew_ns - std::max(from.directed_skew_ns, skew_bound_ns);
     checks.skew &= skew_excess <= epsilon_ns || (!gate_hold && to.slack_ns >= skew_excess);
   };
-  std::map<CaptureCheck, std::array<std::optional<Relation>, 2U>> changed_witnesses;
-  const auto witness_changed = [&](std::string_view identity) {
-    if (const auto key = captureCheck(identity)) {
-      changed_witnesses.try_emplace(*key);
-    } else {
-      checks.hold = checks.setup = checks.skew = false;
-    }
-  };
+  using RelationKey = FastStaGateResizeMeasurements::RelationKey;
+  using WitnessKey = std::tuple<FastStaNodeId, FastStaNodeId, FastStaTimingCheckKind>;
+  std::map<WitnessKey, std::array<std::optional<Relation>, 2U>> changed_witnesses;
+  const auto witness_changed
+      = [&](const RelationKey& key) -> void { changed_witnesses.try_emplace({key.capture_clock_node_id, key.capture_node_id, key.check}); };
   auto previous = before.relations.begin();
   auto next = after.relations.begin();
   while (previous != before.relations.end() && next != after.relations.end()) {
     if (previous->first < next->first) {
-      witness_changed(previous++->first);
+      witness_changed((previous++)->first);
     } else if (next->first < previous->first) {
-      witness_changed(next++->first);
+      witness_changed((next++)->first);
     } else {
-      const bool gate_hold = before.hold_slack_ns.contains(previous->first);
+      const bool gate_hold = previous->first.clock_gating && previous->first.check == FastStaTimingCheckKind::kHold;
       compare(previous++->second, next++->second, gate_hold);
     }
   }
@@ -298,11 +263,9 @@ auto compareGateTiming(const FastStaGateResizeMeasurements& before, const FastSt
     // launch must still cover the same capture check and slack floor.
     const auto collect = [&](const auto& relations, std::size_t side) {
       for (const auto& [identity, relation] : relations) {
-        const auto key = captureCheck(identity);
-        const auto found = key ? changed_witnesses.find(*key) : changed_witnesses.end();
-        if (found == changed_witnesses.end()) {
+        const auto found = changed_witnesses.find({identity.capture_clock_node_id, identity.capture_node_id, identity.check});
+        if (found == changed_witnesses.end())
           continue;
-        }
         auto& bound = found->second[side];
         if (!bound) {
           bound = relation;
@@ -355,6 +318,41 @@ auto sinkArrivals(const FastSTA& sta, FastStaContextId context) -> SinkArrivals
   return arrivals;
 }
 
+struct TimingTrial
+{
+  ScopedFastStaContext* session = nullptr;
+  bool retained = false;
+
+  ~TimingTrial()
+  {
+    if (!retained)
+      session->reset();
+  }
+};
+
+auto synchronizeResize(FastSTA& sta, FastStaContextId source, ScopedFastStaContext& session, const FastStaBuildInput& input,
+                       std::optional<FastStaContextId> routes, const FastStaGateBatch* reference, ClockGateResize::PathTrial* trial) -> FastStaBuildResult
+{
+  if (trial != nullptr) {
+    trial->batch = *reference;
+    trial->batch.phase = FastStaGateBatch::Phase::kTrial;
+    FastStaClockPathCapture capture{.clock_name = input.clock->get_clock_name(), .limits = {}, .batch = &trial->batch, .retain_gate_timing = true};
+    auto result = sta.captureAllClockPathLimits(source, input, routes, std::span{&capture, 1U}, nullptr, &session);
+    if (result.ok())
+      trial->limits = std::move(capture.limits);
+    return result;
+  }
+  if (const auto active = session.id()) {
+    return sta.synchronizeClockContext(*active, input, routes);
+  }
+  auto pending = sta.beginContextTransaction(source);
+  if (!pending.context_id) {
+    return pending;
+  }
+  session = ScopedFastStaContext(&sta, *pending.context_id);
+  return sta.synchronizeClockContext(*pending.context_id, input, routes);
+}
+
 }  // namespace
 
 void detail::rankAndLimitGates(std::vector<GatePriority>& gates)
@@ -373,12 +371,19 @@ auto detail::gateTimeBudgetExpired(std::size_t eligible, std::size_t evaluated, 
   return eligible > kMaxPreCp2EvaluatedGates && evaluated > 0U && elapsed_seconds >= kMaxPreCp2WallSeconds;
 }
 
+auto ClockGateResize::isResizeGate(const ClockPropagationArc& arc) -> bool
+{
+  return arc.inst != nullptr && arc.origin == ClockPropagationOrigin::kTracedInput
+         && (arc.kind == ClockPropagationKind::kClockGate || (arc.kind == ClockPropagationKind::kClockMux && !arc.mode_selected_mux));
+}
+
 auto ClockGateResize::run(Wrapper& wrapper, FastSTA& sta, FastStaContextId source, const SdcClockData& constraints, double skew_bound_ns,
                           const std::string& clock_name, const std::string& clock_net_name, std::unique_ptr<Design>& retained, ClockLayout& layout,
                           ScopedFastStaContext& reusable_routes, ClockGateResizeBaseline* fallback, ClockPlacementCache* session_placement,
                           const RouteCertification& certify_bypass, const std::unordered_set<std::string>& balancing_cells,
                           const ResizeCertification& certify_resize, std::vector<ClockGateHoldCheck>* hold_checks, const SupplyHeadroom& supply_headroom,
-                          ScopedFastStaContext timing_session, const SupplyPrecheck& supply_precheck) -> std::size_t
+                          ScopedFastStaContext timing_session, const SupplyPrecheck& supply_precheck, const FastStaGateBatch* reference,
+                          std::optional<PathTrial>* accepted_paths) -> std::size_t
 {
   const auto* clock = retained == nullptr ? nullptr : retained->findClock(clock_name, clock_net_name);
   Monitor monitor;
@@ -415,8 +420,7 @@ auto ClockGateResize::run(Wrapper& wrapper, FastSTA& sta, FastStaContextId sourc
   }
   std::vector<detail::GatePriority> gates;
   for (const auto& arc : clock->get_propagation_arcs()) {
-    if (arc.inst != nullptr && arc.origin == ClockPropagationOrigin::kTracedInput
-        && (arc.kind == ClockPropagationKind::kClockGate || (arc.kind == ClockPropagationKind::kClockMux && !arc.mode_selected_mux))) {
+    if (isResizeGate(arc)) {
       gates.push_back(gatePriority(arc));
     }
   }
@@ -429,61 +433,47 @@ auto ClockGateResize::run(Wrapper& wrapper, FastSTA& sta, FastStaContextId sourc
   auto& placement_cache = session_placement == nullptr ? standalone_placement : *session_placement;
   ResizeMasterCache master_cache;
   const auto synchronize
-      = [&](FastStaContextId id, const Design& design, const ClockLayout& projection, std::optional<FastStaContextId> proposal_routes = std::nullopt,
-            const FastStaGateResizeMeasurements* incumbent = nullptr, bool bypass = false) {
-          (void) Utility::releaseMemory();
-          return timed(timing_time, [&] {
-            return sta.synchronizeClockContext(id,
-                                               {.clock = design.findClock(clock_name, clock_net_name),
-                                                .constraints = &constraints,
-                                                .require_power = false,
-                                                .committed_design = &design,
-                                                .committed_layout = &projection,
-                                                .propagate_all_clocks = true,
-                                                .compact_trial_timing = true,
-                                                .gate_trial_baseline = incumbent,
-                                                .gate_bypass_trial = bypass},
-                                               proposal_routes ? proposal_routes : reusable_routes.id());
-          });
-        };
-  const auto session_id = [&]() -> std::optional<FastStaContextId> {
-    if (!timing_session.id()) {
-      const auto pending = sta.beginContextTransaction(source);
-      if (pending.ok()) {
-        timing_session = ScopedFastStaContext(&sta, *pending.context_id);
-      }
+      = [&](const Design& design, const ClockLayout& projection, std::optional<FastStaContextId> proposal_routes = std::nullopt,
+            const FastStaGateResizeMeasurements* incumbent = nullptr, bool bypass = false, PathTrial* trial = nullptr) -> FastStaBuildResult {
+    if (proposal_routes) {
+      sta.retainClockProposalRoutes(*proposal_routes);
     }
-    return timing_session.id();
+    if (reusable_routes.id()) {
+      sta.retainClockProposalRoutes(*reusable_routes.id());
+    }
+    // Candidate synchronization keeps only the compact certified route
+    // views. Drop load-response samples from the preceding baseline and
+    // route certification before allocating candidate timing scratch.
+    sta.releaseDriverResponseLoadResponses();
+    (void) Utility::releaseMemory();
+    return timed(timing_time, [&]() -> FastStaBuildResult {
+      const FastStaBuildInput input{.clock = design.findClock(clock_name, clock_net_name),
+                                    .constraints = &constraints,
+                                    .require_power = false,
+                                    .committed_design = &design,
+                                    .committed_layout = &projection,
+                                    .propagate_all_clocks = true,
+                                    .use_design_clock_order = trial != nullptr,
+                                    .collect_clock_scopes = trial != nullptr,
+                                    .compact_trial_timing = true,
+                                    .gate_trial_baseline = incumbent,
+                                    .gate_bypass_trial = bypass};
+      const auto routes = proposal_routes ? proposal_routes : reusable_routes.id();
+      return synchronizeResize(sta, source, timing_session, input, routes, reference, trial);
+    });
   };
   const auto baseline_id = [&]() -> std::optional<FastStaContextId> {
-    const auto id = session_id();
-    if (id && !baseline_ready) {
-      baseline_ready = synchronize(*id, *retained, layout).ok();
-    }
-    return baseline_ready ? id : std::nullopt;
+    if (!baseline_ready)
+      baseline_ready = synchronize(*retained, layout).ok();
+    return baseline_ready ? timing_session.id() : std::nullopt;
   };
   const auto restore_session = [&]() {
-    if (baseline_ready) {
-      // Reuse the resident graph without keeping two complete logic
-      // publications live while verifying a replacement.
-      (void) sta.rollbackClockContextUpdate(*timing_session.id());
-      baseline_ready = false;
-    }
+    // The cached measurements own their values. Discard the pending graph
+    // and its publication before certifying the next pose.
+    timing_session.reset();
+    baseline_ready = false;
+    (void) Utility::releaseMemory();
   };
-  struct TimingTrial
-  {
-    FastSTA& sta;
-    FastStaContextId id;
-    bool retained = false;
-
-    ~TimingTrial()
-    {
-      if (!retained) {
-        (void) sta.rollbackClockContextUpdate(id);
-      }
-    }
-  };
-
   for (const auto& priority : gates) {
     if (detail::gateTimeBudgetExpired(eligible, evaluated, monitor.getElapsedSeconds()))
       break;
@@ -658,16 +648,13 @@ auto ClockGateResize::run(Wrapper& wrapper, FastSTA& sta, FastStaContextId sourc
       if (!ClockLayoutProjection::refreshNetGeometry(projected, *candidate, retained.get(), nullptr, &touched_nets).ok()) {
         return;
       }
-      const auto candidate_timing = session_id();
-      if (!candidate_timing) {
-        return;
-      }
-      const auto measured = synchronize(*candidate_timing, *candidate, projected, std::nullopt, &*baseline, true);
+      const auto measured = synchronize(*candidate, projected, std::nullopt, &*baseline, true);
+      const auto candidate_timing = timing_session.id();
       if (!measured.ok()) {
         CTSLOG.info(Loc::current(), "Clock gate buffer bypass rejected: gate=", name, ", buffer=", repeater_name, ", reason=", measured.failure_reason);
         return;
       }
-      TimingTrial trial{sta, *candidate_timing};
+      TimingTrial trial{&timing_session};
       const auto changed = sta.measureClockGateResize(*candidate_timing, target);
       const auto after_sinks = sinkArrivals(sta, *candidate_timing);
       const bool faster
@@ -692,6 +679,8 @@ auto ClockGateResize::run(Wrapper& wrapper, FastSTA& sta, FastStaContextId sourc
       }
       trial.retained = true;
       baseline_ready = true;
+      if (accepted_paths)
+        accepted_paths->reset();
       CTSLOG.info(Loc::current(), "Clock gate buffer bypass accepted: gate=", name, ", buffer=", repeater_name,
                   ", latest_gain_ns=", before_sinks.latest - after_sinks.latest,
                   ", late_rise_mean_gain_ns=", (before_sinks.rise_sum - after_sinks.rise_sum) / before_sinks.rise_count);
@@ -942,12 +931,14 @@ auto ClockGateResize::run(Wrapper& wrapper, FastSTA& sta, FastStaContextId sourc
         CTSLOG.info(Loc::current(), "Clock gate resize candidate rejected: gate=", name, ", routed=0, legalization=", legalization);
         return reject("routed");
       }
-      const auto candidate_timing = session_id();
-      if (!candidate_timing) {
-        return reject("candidate_context_unavailable");
-      }
+      std::optional<PathTrial> paths;
+      // Only the last gate can provide the final tree. Intermediate trials
+      // still receive full local timing and the final capture covers them all.
+      if (reference != nullptr && accepted_paths != nullptr && &priority == &gates.back())
+        paths.emplace();
       ++timing_trials;
-      const auto measured = synchronize(*candidate_timing, *candidate, projected, certified_routes.id(), &*baseline);
+      const auto measured = synchronize(*candidate, projected, certified_routes.id(), &*baseline, false, paths ? &*paths : nullptr);
+      const auto candidate_timing = timing_session.id();
       if (!measured.ok()) {
         if (measured.failure_reason == "clock_topology_analysis_failed:gate_trial_pulse_rejected") {
           CTSLOG.info(Loc::current(), "Clock gate resize candidate rejected: gate=", name, ", pulse=0");
@@ -956,7 +947,7 @@ auto ClockGateResize::run(Wrapper& wrapper, FastSTA& sta, FastStaContextId sourc
         CTSLOG.info(Loc::current(), "Clock gate resize context rejected: gate=", name, ", reason=", measured.failure_reason);
         return reject("candidate_context_unavailable");
       }
-      TimingTrial trial{sta, *candidate_timing};
+      TimingTrial trial{&timing_session};
       auto changed = sta.measureClockGateResize(*candidate_timing, target);
       if (!changed) {
         return reject("timing_unavailable");
@@ -985,7 +976,7 @@ auto ClockGateResize::run(Wrapper& wrapper, FastSTA& sta, FastStaContextId sourc
           });
           if (failed != baseline->relations.end()) {
             const auto measured = changed->relations.find(failed->first);
-            CTSLOG.info(loc, "Clock gate resize timing rejection: gate=", name, ", check=", check, ", relation=", failed->first,
+            CTSLOG.info(loc, "Clock gate resize timing rejection: gate=", name, ", check=", check, ", capture_node=", failed->first.capture_node_id,
                         ", before_ns=", std::invoke(value, failed->second),
                         ", after_ns=", measured == changed->relations.end() ? std::numeric_limits<double>::quiet_NaN() : std::invoke(value, measured->second));
           } else if (baseline->relations.size() != changed->relations.size()) {
@@ -1017,6 +1008,8 @@ auto ClockGateResize::run(Wrapper& wrapper, FastSTA& sta, FastStaContextId sourc
       }
       trial.retained = true;
       baseline_ready = true;
+      if (accepted_paths)
+        *accepted_paths = std::move(paths);
       retained = std::move(candidate);
       layout = std::move(projected);
       reusable_routes = std::move(certified_routes);

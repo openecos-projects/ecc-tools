@@ -2,6 +2,17 @@
 // Copyright (c) 2023-2025 Peng Cheng Laboratory
 // Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences
 // Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+//
+// iEDA is licensed under Mulan PSL v2.
+// You can use this software according to the terms and conditions of the Mulan PSL v2.
+// You may obtain a copy of Mulan PSL v2 at:
+// http://license.coscl.org.cn/MulanPSL2
+//
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+// EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+// MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+//
+// See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 /** @file ClockOptPassRunnerPreCp2.cc @brief Pre-CP2 gate resize transaction steps. */
 #include <algorithm>
@@ -26,7 +37,7 @@ class PreCp2Transaction
   PreCp2Transaction(DataManager& manager, std::unique_ptr<Design>& design, ClockLayout& layout, ClockPlacementCache* placement_cache,
                     ClockGateResizeBaseline* baseline, std::vector<std::pair<std::string, std::string>>* resized, ScopedFastStaContext& retained_context,
                     std::optional<std::vector<ClockEvalState>>& retained, std::optional<ClockOptContext>& facts, FastStaGateBatch& batch,
-                    std::map<std::pair<std::string, std::string>, std::vector<ClockGateHoldCheck>>& gate_checks)
+                    std::map<std::pair<std::string, std::string>, std::vector<ClockGateHoldCheck>>& gate_checks, ScopedFastStaContext& baseline_timing)
       : manager_(manager),
         design_(design),
         layout_(layout),
@@ -37,7 +48,8 @@ class PreCp2Transaction
         retained_(retained),
         facts_(facts),
         batch_(batch),
-        gate_checks_(gate_checks)
+        gate_checks_(gate_checks),
+        baseline_timing_(&baseline_timing)
   {
   }
 
@@ -60,10 +72,12 @@ class PreCp2Transaction
   ClockGateResizeBaseline* baseline_;
   std::vector<std::pair<std::string, std::string>>* resized_;
   ScopedFastStaContext& retained_context_;
+  std::optional<ClockGateResize::PathTrial> accepted_paths_;
   std::optional<std::vector<ClockEvalState>>& retained_;
   std::optional<ClockOptContext>& facts_;
   FastStaGateBatch& batch_;
   std::map<std::pair<std::string, std::string>, std::vector<ClockGateHoldCheck>>& gate_checks_;
+  ScopedFastStaContext* baseline_timing_;
   RouteLoads cp1_loads_;
   struct Cp1Driver
   {
@@ -115,7 +129,25 @@ class PreCp2Transaction
     }
     auto& facts = facts_.value();
     const auto* existing = design_->preexisting_clock_edits().gate_resizes.empty() && !cp1_loads_.empty() ? &cp1_loads_ : nullptr;
-    return certifyPreDelayGateResize(manager_, candidate, projection, facts, retained_context_.id(), routes, touched_nets, modified, existing);
+    if (!certifyPreDelayGateResize(manager_, candidate, projection, facts, retained_context_.id(), routes, touched_nets, modified, existing))
+      return false;
+    // Subsequent electrical checks only use branches and route loads. Free
+    // CP1's merge graph before allocating its replacement. A rejected search
+    // restores it from the unchanged tree before any optimization checkpoint.
+    if (design_->get_clocks().size() == 1U) {
+      if (!retained_ || retained_->empty()) {
+        return false;
+      }
+      facts.path_limits.clear();
+      auto& state = retained_.value().front();
+      decltype(state.clock_paths){}.swap(state.clock_paths);
+      decltype(state.window_violations){}.swap(state.window_violations);
+      decltype(state.raw_slack){}.swap(state.raw_slack);
+      if (routes.id())
+        retained_context_.reset();
+      placement_cache_->releaseInputInstances();
+    }
+    return true;
   }
 
   auto supplyHeadroom(std::string_view net) const -> std::optional<double>
@@ -250,14 +282,27 @@ class PreCp2Transaction
                             const std::unordered_set<std::string>& touched_nets) { return certifyCandidate(candidate, projection, routes, touched_nets); };
     const auto resize = [&](Design& candidate, ClockLayout& projection, ScopedFastStaContext& routes, const std::unordered_set<std::string>& touched_nets,
                             bool& modified) { return certifyResize(candidate, projection, routes, touched_nets, modified); };
-    if (ClockGateResize::run(
-            manager_.getWrapper(), manager_.getFastSTA(), *source, manager_.getTimingConstraints(), facts.environment.target_ns, name, net, design_, layout_,
-            retained_context_, baseline_, placement_cache_, bypass, facts.balancing_cells, resize, &checks,
-            [&](std::string_view supply) { return supplyHeadroom(supply); }, {},
-            [&](std::span<const PreexistingInstEdit> edits) { return supplyPrecheck(edits); })
-        != 0U) {
+    const auto* reference = design_->get_clocks().size() == 1U ? &batch_ : nullptr;
+    const auto accepted = ClockGateResize::run(
+        manager_.getWrapper(), manager_.getFastSTA(), *source, manager_.getTimingConstraints(), facts.environment.target_ns, name, net, design_, layout_,
+        retained_context_, baseline_, placement_cache_, bypass, facts.balancing_cells, resize, &checks,
+        [&](std::string_view supply) -> std::optional<double> { return supplyHeadroom(supply); }, std::move(*baseline_timing_),
+        [&](std::span<const PreexistingInstEdit> edits) -> bool { return supplyPrecheck(edits); }, reference, &accepted_paths_);
+    if (accepted != 0U) {
       gate_checks_.emplace(key, std::move(checks));
     }
+  }
+
+  auto restorePaths(ClockOptContext& facts, std::vector<ClockEvalState>& retained) -> std::optional<OptimizationSummary>
+  {
+    auto& paths = facts.path_limits;
+    paths.clear();
+    captureClockPaths(manager_, *design_, layout_, paths, retained_context_);
+    if (paths.size() != retained.size())
+      return makeFailureSummary("unified_opt_rollback_timing");
+    if (paths.size() == 1U)
+      EvaluateClockWindows(retained.front(), &paths.begin()->second);
+    return std::nullopt;
   }
 
   auto refreshTiming() -> std::optional<OptimizationSummary>
@@ -268,18 +313,26 @@ class PreCp2Transaction
     auto& retained = retained_.value();
     auto& facts = facts_.value();
     placement_cache_->releaseInputInstances();
-    if (gate_checks_.empty()) {
-      return std::nullopt;
-    }
+    if (gate_checks_.empty())
+      return facts.path_limits.empty() ? restorePaths(facts, retained) : std::nullopt;
     const auto memory = Utility::releaseMemory();
     CTSLOG.info(Loc::current(), "CTS after gate placement: rss_before_trim_mib=", memory.rss_before_mb, ", rss_after_trim_mib=", memory.rss_after_mb);
-    decltype(facts.path_limits) resized_paths;
     auto resized_routes = std::move(retained_context_);
     facts.path_limits.clear();
     (void) Utility::releaseMemory();
-    batch_.phase = FastStaGateBatch::Phase::kTrial;
-    captureClockPaths(manager_, *design_, layout_, resized_paths, resized_routes, &batch_);
-    facts.path_limits = std::move(resized_paths);
+    ClockGateResize::PathTrial* accepted = nullptr;
+    if (accepted_paths_) {
+      accepted = &*accepted_paths_;
+      extractClockPathLimits(*design_->get_clocks().front(), std::move(accepted_paths_->limits), facts.path_limits);
+    } else {
+      // A bypass or another clock changed the scope. Validate that complete
+      // tree against CP1, keeping rejected trial mutations private as well.
+      auto& trial = accepted_paths_.emplace();
+      accepted = &trial;
+      trial.batch = batch_;
+      trial.batch.phase = FastStaGateBatch::Phase::kTrial;
+      captureClockPaths(manager_, *design_, layout_, facts.path_limits, resized_routes, &trial.batch);
+    }
     ScopedFastStaContext resized_context;
     const std::unordered_set<std::string> unchanged_routes;
     auto resized = collect(manager_, *design_, layout_, facts, resized_context, resized_routes.id(), resized_routes.id() ? &unchanged_routes : nullptr);
@@ -290,19 +343,15 @@ class PreCp2Transaction
       if (!reserveRelocatedCells()) {
         return makeFailureSummary("unified_opt_gate_footprint_unavailable");
       }
+      batch_ = std::move(accepted->batch);
       return std::nullopt;
     }
     design_ = std::move(baseline_->design);
     layout_ = std::move(baseline_->layout);
     retained_context_ = std::move(baseline_->routes);
-    facts.path_limits.clear();
-    captureClockPaths(manager_, *design_, layout_, facts.path_limits, retained_context_);
-    if (facts.path_limits.size() != retained.size()) {
-      return makeFailureSummary("unified_opt_rollback_timing");
-    }
     gate_checks_.clear();
     CTSLOG.warn(Loc::current(), "Pre-CP2 clock gate sizing could not refresh certified timing");
-    return std::nullopt;
+    return restorePaths(facts, retained);
   }
 
   auto reserveRelocatedCells() -> bool
@@ -334,14 +383,35 @@ class PreCp2Transaction
 
 }  // namespace
 
+auto ClockOptPassState::runPreCp2WithCheckpoint(std::vector<ClockCheckpoint>& history, std::vector<Progress>& progress,
+                                                std::vector<ClockOptKey>& resized_clocks, const std::function<std::optional<OptimizationSummary>()>& resize,
+                                                bool cache_pre_resize_paths) -> std::optional<OptimizationSummary>
+{
+  if (!retained || !facts || !allLegal(*retained) || !retained_design->preexisting_clock_edits().gate_resizes.empty())
+    return std::nullopt;
+
+  // Electrical closure discards its checkpoint when CP1 was already legal.
+  const bool saved_pre_resize = (history.empty() || history.back().pass != 0U) && saveCheckpoint(0U, history, progress);
+  if (cache_pre_resize_paths)
+    progress.back().pre_resize_paths = facts->path_limits;
+  progress.back().resized_before = resized_clocks.size();
+  auto failure = resize();
+  if (saved_pre_resize && (failure || retained_design->preexisting_clock_edits().gate_resizes.empty())) {
+    history.pop_back();
+    // A rejected resize can already have advanced the timing floors.
+    restoreProgress(progress, &resized_clocks);
+  }
+  return failure;
+}
+
 auto runPreCp2GateResize(DataManager& manager, std::unique_ptr<Design>& retained_design, ClockLayout& layout, ClockPlacementCache* placement_cache,
                          ClockGateResizeBaseline* before_gate_resizes, std::vector<std::pair<std::string, std::string>>* resized_clocks,
                          ScopedFastStaContext& retained_context, std::optional<std::vector<ClockEvalState>>& retained, std::optional<ClockOptContext>& facts,
-                         FastStaGateBatch& batch, std::map<std::pair<std::string, std::string>, std::vector<ClockGateHoldCheck>>& gate_checks)
-    -> std::optional<OptimizationSummary>
+                         FastStaGateBatch& batch, std::map<std::pair<std::string, std::string>, std::vector<ClockGateHoldCheck>>& gate_checks,
+                         ScopedFastStaContext& baseline_timing) -> std::optional<OptimizationSummary>
 {
   return PreCp2Transaction(manager, retained_design, layout, placement_cache, before_gate_resizes, resized_clocks, retained_context, retained, facts, batch,
-                           gate_checks)
+                           gate_checks, baseline_timing)
       .run();
 }
 

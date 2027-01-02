@@ -61,7 +61,8 @@ class FastStaBuilder
                                       const FastStaContext* prepared_context = nullptr, const std::unordered_set<std::string>* dirty_nets = nullptr)
       -> BuildResult;
   static auto spliceClockContext(FastStaContext& context, FastStaContext overlay, const SdcClockData& constraints,
-                                 const PreexistingClockEdits* source_edits = nullptr) -> std::optional<std::string>;
+                                 const PreexistingClockEdits* source_edits = nullptr, const std::unordered_set<FastStaNetId>* signal_net_filter = nullptr)
+      -> std::optional<std::string>;
   static auto projectSourceEdits(Wrapper& wrapper, const PreexistingClockEdits& edits, WrapperTimingGraph& graph) -> std::optional<std::string>;
   static auto needsResidentSourceEdits(const FastStaContext& context, const PreexistingClockEdits& edits) -> bool;
   static auto projectResidentClockBridges(FastStaContext& context, const FastStaContext& authority, const Design* committed_design,

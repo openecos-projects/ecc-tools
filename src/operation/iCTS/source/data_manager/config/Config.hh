@@ -96,7 +96,7 @@ class Config
     _clock_gate_types.clear();
     _vt_class_order.clear();
     _wire_width = 0.0;
-    _enable_clock_gate_resize = false;
+    _enable_clock_gate_resize = true;
     _work_dir = "./result/cts";
     _log_file = "./result/cts/cts.log";
     _visualization_dir = "./result/cts/visualization";
@@ -139,7 +139,8 @@ class Config
   auto get_sdc_clock_transitions() const -> const std::map<std::string, double>& { return _sdc_clock_transition_ns; }
   auto get_clock_buf_tran(std::string_view clock_name) const -> double
   {
-    return std::min(_max_buf_tran, get_sdc_clock_transition_ns(clock_name).value_or(_max_buf_tran));
+    const auto transition = get_sdc_clock_transition_ns(clock_name);
+    return transition && std::isfinite(*transition) && *transition > 0.0 ? std::min(_max_buf_tran, *transition) : _max_buf_tran;
   }
   auto get_wire_width() const -> double { return _wire_width; }
   auto get_max_fanout() const -> unsigned { return _max_fanout; }
@@ -267,7 +268,7 @@ class Config
   std::vector<std::string> _clock_inverter_types;
   std::vector<std::string> _clock_gate_types;
   std::vector<std::string> _vt_class_order;
-  bool _enable_clock_gate_resize = false;
+  bool _enable_clock_gate_resize = true;
 
   // file
   std::string _work_dir = "./result/cts";

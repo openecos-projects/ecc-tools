@@ -53,6 +53,7 @@
 #include "IdbUnits.h"
 #include "Rect.hh"
 #include "SteinerTree.hh"
+#include "UnifiedClusterFixture.hh"
 #include "config/Config.hh"
 #include "design/Net.hh"
 #include "design/Pin.hh"
@@ -112,91 +113,11 @@ using icts::clustering::NearestGroups;
 using icts::clustering::PullDriverAnchors;
 using icts::clustering::TreeLevel;
 
-constexpr double kSourceSlew = 0.044;
-constexpr double kTolerance = 1e-10;
-
-auto makeTable(FastStaLibertyTableKind kind, FastStaTransition transition, double delay_factor) -> FastStaLibertyTable
-{
-  FastStaLibertyTable table{
-      .kind = kind,
-      .transition = transition,
-      .axes = {{FastStaLibertyAxisKind::kInputSlew, {0.0, 0.1, 0.5}}, {FastStaLibertyAxisKind::kOutputLoad, {0.0, 0.05, 0.2}}},
-      .values = {},
-  };
-  for (const double slew : table.axes[0].values) {
-    for (const double cap : table.axes[1].values) {
-      table.values.push_back(kind == FastStaLibertyTableKind::kCellDelay ? delay_factor * (0.04 + 0.10 * cap + 0.20 * slew) : 0.02 + 0.20 * cap + 0.50 * slew);
-    }
-  }
-  return table;
-}
-
-auto makeMaster(bool invert = false, double cap = 0.2, double delay_factor = 1.0) -> DriverMaster
-{
-  FastStaLibertyCell cell;
-  cell.cell_master = invert ? "TESTINV" : "TESTBUF";
-  cell.input_port = "A";
-  cell.output_port = "Y";
-  cell.input_cap_pf = 0.01;
-  cell.area_um2 = 1.0;
-  cell.input_slew_limit_ns = 0.5;
-  cell.output_slew_limit_ns = 0.5;
-  cell.output_cap_limit_pf = cap;
-  cell.timing_arc.positive_unate = !invert;
-  cell.timing_arc.negative_unate = invert;
-  for (const auto transition : {FastStaTransition::kRise, FastStaTransition::kFall}) {
-    cell.timing_arc.delay_tables.push_back(makeTable(FastStaLibertyTableKind::kCellDelay, transition, delay_factor));
-    cell.timing_arc.slew_tables.push_back(makeTable(FastStaLibertyTableKind::kOutputSlew, transition, delay_factor));
-  }
-  return {std::move(cell), {.width_dbu = 4, .height_dbu = 4, .input_offset_dbu = {0, 0}, .output_offset_dbu = {0, 0}, .site_name = "core"}};
-}
-
-class ClusterFixture
-{
- public:
-  ClusterFixture(const Point<int>& source, unsigned fanout, int side = 400, int row_pitch = 10)
-      : _source("clock", icts::PinType::kIn, source, nullptr, &_root, true)
-  {
-    _root.set_driver(&_source);
-    input.root_net = &_root;
-    input.masters = {makeMaster()};
-    input.source = {.point = source, .cap_limit_pf = 0.2, .slew_ns = {kSourceSlew, kSourceSlew}};
-    input.max_fanout = fanout;
-    input.max_cap_pf = 0.2;
-    input.max_slew_ns = 0.5;
-    input.route_rc.dbu_per_um = 10;
-    input.placement.core = {0, 0, side, side};
-    input.placement.rows.push_back({.name = "rows",
-                                    .site_name = "core",
-                                    .origin = {0, 0},
-                                    .count_x = side,
-                                    .count_y = side / row_pitch,
-                                    .pitch_x_dbu = 1,
-                                    .pitch_y_dbu = row_pitch,
-                                    .site_width_dbu = 1,
-                                    .site_height_dbu = 4});
-    input.object_name_prefix = "unified_test";
-  }
-
-  auto addLoad(Point<int> point, ClockLoad load = {}) -> Pin*
-  {
-    _pins.push_back(std::make_unique<Pin>("sink_" + std::to_string(_pins.size()), icts::PinType::kIn, point, nullptr, &_root));
-    load.pin = _pins.back().get();
-    load.access_geom.point = point;
-    load.pin_cap_pf = 0.01;
-    load.slew_limit_ns = 0.5;
-    input.loads.push_back(load);
-    _root.add_load(load.pin);
-    return load.pin;
-  }
-
-  ClusterSynthInput input;
-
- private:
-  icts::Net _root{"root"};
-  Pin _source;
-  std::vector<std::unique_ptr<Pin>> _pins;
-};
+using icts::clustering::test::ClusterFixture;
+using icts::clustering::test::kSourceSlew;
+using icts::clustering::test::kTolerance;
+using icts::clustering::test::makeMaster;
+using icts::clustering::test::makeTable;
 
 auto expectLegalMaterializedTree(const ClusterSynthInput& input, const icts::ClockBuildResult& result, const ClusterSynthMetrics& metrics) -> void
 {
@@ -654,9 +575,7 @@ TEST(UnifiedCluster, PricesHorizontalAndVerticalWireOnTheirOwnLayers)
       const Point<int> sink = layer.horizontal ? Point<int>{50, 10} : Point<int>{10, 50};
       const std::array loads{ClockLoad{.access_geom = {.point = sink}, .pin_cap_pf = 0.01}};
       const auto route = routing.measure({10, 10}, loads);
-      if (!route) {
-        FAIL() << "Missing axis-aligned route";
-      }
+      ASSERT_TRUE(route) << "Missing axis-aligned route";
       const auto width = width_override.value_or(static_cast<double>(layer.width_dbu) / tech->dbu_per_um);
       const double area = width * (4.0 + width);
       const double perimeter = 2.0 * (4.0 + 2.0 * width);
@@ -919,9 +838,8 @@ TEST(UnifiedCluster, IsoTransitionUsesTheFastestEqualCapacityBufferAndScalesWith
     for (auto* tables : {&cell.timing_arc.delay_tables, &cell.timing_arc.slew_tables}) {
       for (auto& table : *tables) {
         for (auto& axis : table.axes) {
-          for (double& knot : axis.values) {
-            knot *= axis.kind == FastStaLibertyAxisKind::kInputSlew ? time_scale : cap_scale;
-          }
+          const double scale = axis.kind == FastStaLibertyAxisKind::kInputSlew ? time_scale : cap_scale;
+          std::ranges::transform(axis.values, axis.values.begin(), [scale](double knot) -> double { return knot * scale; });
         }
         for (double& value : table.values) {
           value *= time_scale;
@@ -6183,8 +6101,7 @@ TEST(UnifiedCluster, IrreducibleBlockedTerminalUsesStrongestLegalLeafDriver)
   const auto result = ClusterSynthesizer::build(input, &metrics);
   ASSERT_TRUE(result.summary.success) << result.summary.failure_reason;
   EXPECT_EQ(metrics.terminal_count, 2U);
-  const bool used_strong = std::ranges::any_of(result.output.inserted_insts,
-                                               [](const auto& inst) { return inst->get_cell_master() == "STRONG_BUF"; });
+  const bool used_strong = std::ranges::any_of(result.output.inserted_insts, [](const auto& inst) -> bool { return inst->get_cell_master() == "STRONG_BUF"; });
   EXPECT_TRUE(used_strong);
 }
 
@@ -6922,7 +6839,8 @@ const auto run_uc_PrepareAppliesPerClockSdcTransitionBudgetWhenTighterThanMaxBuf
   icts::Net root_net("clk_net");
   root_net.set_driver(&source);
   root_net.set_loads({&load_pin});
-  const std::array<icts::ClockLoad, 1> loads{{{.access_geom = {.point = {2000, 500}}, .pin_cap_pf = 0.01, .slew_limit_ns = 0.15, .pin = &load_pin}}};
+  const std::array<icts::ClockLoad, 1> loads{
+      {{.access_geom = {.point = {2000, 500}}, .pin_cap_pf = 0.01, .slew_limit_ns = 0.5, .pin = &load_pin, .electrical = {.slew_ns = {0.5, 0.5}}}}};
   const icts::EdgeValues source_slew{0.03, 0.03};
 
   const auto tightened = icts::clustering::ClusterSynthesizer::prepare(wrapper, config, root_net, loads, source_slew, "tight", {}, "clk_tight", true);
@@ -6934,6 +6852,8 @@ const auto run_uc_PrepareAppliesPerClockSdcTransitionBudgetWhenTighterThanMaxBuf
   EXPECT_DOUBLE_EQ(*tightened->design_slew_ns, 0.5);
   ASSERT_EQ(tightened->loads.size(), 1U);
   EXPECT_DOUBLE_EQ(tightened->loads.front().slew_limit_ns, 0.15);
+  ASSERT_TRUE(tightened->loads.front().electrical.slew_ns[0]);
+  EXPECT_DOUBLE_EQ(*tightened->loads.front().electrical.slew_ns[0], 0.15);
 
   const auto unconstrained = icts::clustering::ClusterSynthesizer::prepare(wrapper, config, root_net, loads, source_slew, "other", {}, "clk_other", true);
   if (!unconstrained.has_value()) {
@@ -6941,7 +6861,9 @@ const auto run_uc_PrepareAppliesPerClockSdcTransitionBudgetWhenTighterThanMaxBuf
   }
   EXPECT_DOUBLE_EQ(unconstrained->max_slew_ns, 0.5);
   ASSERT_EQ(unconstrained->loads.size(), 1U);
-  EXPECT_DOUBLE_EQ(unconstrained->loads.front().slew_limit_ns, 0.15);
+  EXPECT_DOUBLE_EQ(unconstrained->loads.front().slew_limit_ns, 0.5);
+  ASSERT_TRUE(unconstrained->loads.front().electrical.slew_ns[0]);
+  EXPECT_DOUBLE_EQ(*unconstrained->loads.front().electrical.slew_ns[0], 0.5);
 };
 
 TEST(UnifiedCluster, PrepareAppliesPerClockSdcTransitionBudgetWhenTighterThanMaxBufTran)
@@ -9601,8 +9523,9 @@ TEST(UnifiedCluster, NonConvexMacroBanksPreserveOpenCoreChannelsInEscapeObstacle
              && probe.get_min_y() < box.get_max_y();
     });
   };
-  const auto covers_point
-      = [](const std::vector<icts::Rect<int>>& boxes, const Point<int>& pt) { return std::ranges::any_of(boxes, [&](const auto& box) { return box.contains(pt); }); };
+  const auto covers_point = [](const std::vector<icts::Rect<int>>& boxes, const Point<int>& pt) -> bool {
+    return std::ranges::any_of(boxes, [&](const auto& box) -> bool { return box.contains(pt); });
+  };
 
   // 1. L-shaped macro bank with narrow unplaceable 2-dbu gaps (<= min_cell_span = 4).
   {

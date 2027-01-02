@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "data_manager/config/Config.hh"
+#include "data_manager/constraints/ElectricalLimits.hh"
 #include "gtest/gtest.h"
 
 namespace icts_test {
@@ -60,6 +61,23 @@ TEST(ConfigTest, MissingOptionalValuesUseDefaults)
   EXPECT_DOUBLE_EQ(config.get_skew_bound(), 0.04);
   EXPECT_TRUE(config.get_warnings().empty());
   EXPECT_TRUE(config.get_last_error().empty());
+}
+
+TEST(ConfigTest, ClockTransitionTargetTightensOnlyDeclaredClock)
+{
+  icts::Config config;
+  config.set_max_buf_tran(0.5);
+  config.set_sdc_clock_transition_ns("core", 0.1);
+
+  EXPECT_DOUBLE_EQ(config.get_clock_buf_tran("core"), 0.1);
+  EXPECT_DOUBLE_EQ(config.get_clock_buf_tran("jtag_tck"), 0.5);
+}
+
+TEST(ConfigTest, EffectiveClockSlewTargetLeavesUndeclaredClockUnchanged)
+{
+  EXPECT_DOUBLE_EQ(icts::EffectiveClockSlewTarget(0.5, 0.1).value_or(0.0), 0.1);
+  EXPECT_DOUBLE_EQ(icts::EffectiveClockSlewTarget(0.5, std::nullopt).value_or(0.0), 0.5);
+  EXPECT_DOUBLE_EQ(icts::EffectiveClockSlewTarget(0.5, -1.0).value_or(0.0), 0.5);
 }
 
 TEST(ConfigTest, UnknownKeysWarnAndDoNotFail)
@@ -163,8 +181,7 @@ TEST(ConfigTest, SinkLatencyFileParsesOffsetsAndVirtualDelays)
     "u_early/CK": -0.10,
     "u_late/CK": 0.15
   })json");
-  const auto config_path = writeConfigFile("with_sink_latencies.json",
-                                           std::string("{\"sink_latency_file\": \"") + latency_path.string() + "\"}\n");
+  const auto config_path = writeConfigFile("with_sink_latencies.json", std::string(R"({"sink_latency_file": ")") + latency_path.string() + "\"}\n");
   icts::Config config;
 
   ASSERT_TRUE(config.init(config_path.string())) << config.get_last_error();
@@ -184,24 +201,23 @@ TEST(ConfigTest, MissingSinkLatencyFileFails)
   const auto missing_lat = writeConfigFile("dummy_marker.json", "{}").parent_path() / "no_such_latencies.json";
   std::error_code error_code;
   std::filesystem::remove(missing_lat, error_code);
-  const auto config_path = writeConfigFile("missing_sink_latencies.json",
-                                           std::string("{\"sink_latency_file\": \"") + missing_lat.string() + "\"}\n");
+  const auto config_path = writeConfigFile("missing_sink_latencies.json", std::string(R"({"sink_latency_file": ")") + missing_lat.string() + "\"}\n");
   icts::Config config;
 
   EXPECT_FALSE(config.init(config_path.string()));
   EXPECT_NE(config.get_last_error().find("failed to open sink_latency_file"), std::string::npos);
 }
 
-TEST(ConfigTest, EnableClockGateResizeDefaultsOffAndParsesBoolean)
+TEST(ConfigTest, EnableClockGateResizeDefaultsOnAndParsesBoolean)
 {
   const auto defaults_path = writeConfigFile("cg_defaults.json", "{}");
   icts::Config config;
   ASSERT_TRUE(config.init(defaults_path.string())) << config.get_last_error();
-  EXPECT_FALSE(config.get_enable_clock_gate_resize());
+  EXPECT_TRUE(config.get_enable_clock_gate_resize());
   EXPECT_TRUE(config.get_warnings().empty());
 
-  for (const auto& [json_val, expected] : std::vector<std::pair<std::string, bool>>{
-           {"true", true}, {"false", false}, {"\"true\"", true}, {"\"false\"", false}, {"1", true}, {"0", false}}) {
+  for (const auto& [json_val, expected] :
+       std::vector<std::pair<std::string, bool>>{{"true", true}, {"false", false}, {"\"true\"", true}, {"\"false\"", false}, {"1", true}, {"0", false}}) {
     const auto path = writeConfigFile("cg_opt.json", "{\"enable_clock_gate_resize\": " + json_val + "}\n");
     ASSERT_TRUE(config.init(path.string())) << config.get_last_error();
     EXPECT_EQ(config.get_enable_clock_gate_resize(), expected);

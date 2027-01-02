@@ -141,12 +141,17 @@ class FastSTA
       -> std::optional<std::array<double, 3U>>;
   auto measureClockGateResize(FastStaContextId context_id, const FastStaGateResizeTarget& target,
                               std::optional<double> bypass_skew_bound_ns = std::nullopt) const -> std::optional<FastStaGateResizeMeasurements>;
+  auto evaluateHoldCoi(FastStaContextId source, const FastStaGateResizeTarget& target, const SdcClockData& constraints, const Design& design,
+                       const ClockLayout& layout, std::optional<FastStaContextId> reusable_routes = std::nullopt)
+      -> std::optional<FastStaGateResizeMeasurements>;
+  // Drop memoized load responses while retaining the immutable timing graph.
+  auto releaseDriverResponseLoadResponses() -> void;
   auto collectHoldCoi(FastStaContextId context_id, std::span<const FastStaGateResizeTarget> targets, std::span<const std::string> required_relations = {}) const
       -> FastStaHoldCoiCertificate;
   auto contextRequiresPower(FastStaContextId context_id) const -> bool;
   auto contextTimingPolicy(FastStaContextId context_id) const -> std::optional<TimingContextPolicy>;
   auto measureClockGateLocalMargins(FastStaContextId context_id, const FastStaGateResizeTarget& target) const -> FastStaClockGateLocalMargins;
-  auto applyLocalElectricalMargins(FastStaContextId context_id, std::string_view output_pin, FastStaClockGateLocalMargins& result) const -> void;
+  auto applyLocalElectricalMargins(FastStaContextId context_id, const FastStaGateResizeTarget& target, FastStaClockGateLocalMargins& result) const -> void;
   [[nodiscard]] auto hasCombinationalClockGateTiming(FastStaContextId context_id, const FastStaGateResizeTarget& target) const -> bool;
   auto queryClockElectricalScope(FastStaContextId context_id) const -> std::optional<FastStaClockElectricalScope>;
   // Owned clock topology and committed early/late timing states. The graph is
@@ -164,8 +169,10 @@ class FastSTA
   // The cell that carries another clock into this clock root, such as a divider flop.
   auto resolveClockRootCell(FastStaContextId context_id, const std::string& output_pin) const -> std::optional<FastStaClockRootCell>;
   auto queryCapStatus(FastStaContextId context_id, FastStaNetId net_id) const -> std::optional<FastStaCapStatus>;
+  auto queryCapStatus(FastStaContextId context_id, std::string_view net_name) const -> std::optional<FastStaCapStatus>;
   auto queryFanoutStatus(FastStaContextId context_id, FastStaNetId net_id) const -> std::optional<FastStaFanoutStatus>;
   auto querySlewStatus(FastStaContextId context_id, FastStaNodeId node_id) const -> std::optional<FastStaSlewStatus>;
+  auto querySlewStatus(FastStaContextId context_id, std::string_view pin_name) const -> std::optional<FastStaSlewStatus>;
   auto collectSlewStatuses(FastStaContextId context_id, std::span<const FastStaNodeId> nodes) const -> std::optional<std::vector<FastStaSlewStatus>>;
   auto collectClockSlewLimits(FastStaContextId context_id, std::span<const FastStaNodeId> nodes) const -> std::optional<std::vector<FastStaClockSlewLimit>>;
   auto collectParasiticNetFacts(FastStaContextId context_id) const -> std::vector<FastStaParasiticNetFact>;

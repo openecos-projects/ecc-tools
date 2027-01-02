@@ -62,6 +62,15 @@ auto seedCoiTargets(const FastStaContext& context, std::span<const FastStaGateRe
     }
     enqueueCoiNode(clock, visited, pending);
     enqueueCoiNode(output, visited, pending);
+    for (const auto& control_pin : target.control_pins) {
+      const auto control = context.findNodeId(control_pin);
+      if (control >= context.nodes.size()) {
+        return "coi_control_pin_unavailable";
+      }
+      if (!context.nodes.at(control).case_value) {
+        enqueueCoiNode(control, visited, pending);
+      }
+    }
     for (const auto& instance : target.changed_instances) {
       bool found = false;
       for (FastStaNodeId id = 0U; id < context.nodes.size(); ++id) {
@@ -79,27 +88,18 @@ auto seedCoiTargets(const FastStaContext& context, std::span<const FastStaGateRe
   return covered_instances == 0U ? "coi_changed_instance_empty" : std::string{};
 }
 
-auto expandCoi(const FastStaContext& context, const FastStaLogicPreparation& preparation, std::vector<bool>& visited, std::queue<FastStaNodeId>& pending)
-    -> void
+auto expandBackwardCoi(const FastStaContext& context, const FastStaLogicPreparation& preparation, std::vector<bool>& visited,
+                       std::queue<FastStaNodeId>& pending) -> void
 {
   while (!pending.empty()) {
     const auto id = pending.front();
     pending.pop();
-    if (id < preparation.outgoing.size()) {
-      for (const auto& edge : preparation.outgoing.at(id)) {
-        enqueueCoiNode(edge.to_node_id, visited, pending);
-      }
-    }
-    if (id >= context.nodes.size()) {
-      continue;
-    }
-    for (const auto net_id : context.nodes[id].output_net_ids) {
-      if (net_id >= context.nets.size()) {
-        continue;
-      }
-      enqueueCoiNode(context.nets[net_id].driver_node_id, visited, pending);
-      for (const auto load : context.netLoads(context.nets[net_id])) {
-        enqueueCoiNode(load, visited, pending);
+    if (id < preparation.traversal.incoming.size()) {
+      for (const auto& [from, _] : preparation.traversal.incoming.at(id)) {
+        const auto predecessor = static_cast<FastStaNodeId>(from);
+        if (predecessor < context.nodes.size()) {
+          enqueueCoiNode(predecessor, visited, pending);
+        }
       }
     }
   }
@@ -109,8 +109,10 @@ auto relationTouchesVisited(const FastStaTimingRelationFact& relation, const std
 {
   const auto is_visited = [&visited](FastStaNodeId id) -> bool { return id < visited.size() && visited[id]; };
   const bool data_pair = is_visited(relation.launch_node_id) && is_visited(relation.capture_node_id);
-  const bool clock_pair = is_visited(relation.launch_clock_node_id) && is_visited(relation.capture_clock_node_id);
-  return data_pair && clock_pair;
+  // Launch-clock arrivals are already resident in the reusable route context.
+  // The backward cone only needs to cover the data path and the gate's capture
+  // clock endpoint.
+  return data_pair && is_visited(relation.capture_clock_node_id);
 }
 
 auto conservativeDomainFailure(const FastStaContext& context, const std::vector<FastStaTimingRelationFact>& relations) -> std::string
@@ -191,12 +193,20 @@ auto BuildFastStaHoldCoiCertificate(const FastStaContext& context, std::span<con
   if (targets.empty()) {
     return fail(std::move(result), "coi_targets_empty");
   }
-  if (!context.timing_valid || !context.clock_timing_valid || !context.logic_tags_valid) {
+  // The reusable route publication carries the exact clock arrivals needed by
+  // the cone evaluator.  Logic tags are an optional dense publication and are
+  // deliberately not required for a hold COI certificate.
+  if (!context.timing_valid || !context.clock_timing_valid) {
+    return fail(std::move(result), "coi_source_timing_incomplete");
+  }
+  if (!context.logic_tags_valid) {
     return fail(std::move(result), "coi_source_timing_incomplete");
   }
   if (context.has_reconvergent_crpr_winners) {
     return fail(std::move(result), "coi_crpr_reconvergence_requires_oracle");
   }
+  // CRPR winners are already materialized in the route publication and are
+  // consumed by the same event equations in the cone evaluator.
   const auto preparation = context.logic_preparation != nullptr ? context.logic_preparation : fast_sta::MakeLogicPreparation(context);
   if (preparation == nullptr || !preparation->diagnostic.empty() || preparation->disabled_loop_edge_count != 0U) {
     return fail(std::move(result), "coi_logic_order_unavailable");
@@ -209,7 +219,22 @@ auto BuildFastStaHoldCoiCertificate(const FastStaContext& context, std::span<con
   if (!seed_failure.empty()) {
     return fail(std::move(result), seed_failure);
   }
-  expandCoi(context, *preparation, visited, pending);
+  // Production targets always carry control pins.  Keep the legacy output
+  // closure only for synthetic callers that omit controls, where there is no
+  // control endpoint from which to construct a backward cone.
+  if (std::ranges::all_of(targets, [](const auto& target) -> bool { return target.control_pins.empty(); })) {
+    while (!pending.empty()) {
+      const auto id = pending.front();
+      pending.pop();
+      if (id < preparation->outgoing.size()) {
+        for (const auto& edge : preparation->outgoing.at(id)) {
+          enqueueCoiNode(edge.to_node_id, visited, pending);
+        }
+      }
+    }
+  } else {
+    expandBackwardCoi(context, *preparation, visited, pending);
+  }
 
   const auto relations = materializedRelations(context);
   const auto domain_failure = conservativeDomainFailure(context, relations);

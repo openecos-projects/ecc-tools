@@ -40,6 +40,46 @@
 #include "utility/Utility.hh"
 
 namespace icts::clustering {
+namespace {
+auto preparePhysicalFacts(ClusterPreparation& facts, Wrapper& wrapper, const Config& config) -> std::optional<std::string>
+{
+  const auto width = config.get_wire_width() > 0.0 ? std::optional{config.get_wire_width()} : std::nullopt;
+  const auto& layers = config.get_routing_layers();
+  if (layers.empty()) {
+    return "wire RC: no configured routing layers";
+  }
+  const auto technology = wrapper.queryClockWireTechnology(static_cast<int>(layers.front()), layers, &config);
+  ClockRouteSegmentRc route_rc;
+  try {
+    route_rc = wrapper.queryConfiguredClockRouteSegmentRcAffine(config, technology ? &*technology : nullptr);
+  } catch (const CtsError& error) {
+    return std::string("wire RC: ") + error.what();
+  }
+  const std::array coefficients{route_rc.resistance_per_um_ohm, route_rc.capacitance_per_um_pf, route_rc.timing_capacitance_per_um_pf,
+                                route_rc.capacitance_end_pf, route_rc.timing_capacitance_end_pf};
+  if (route_rc.dbu_per_um <= 0 || !std::ranges::all_of(coefficients, [](double value) -> bool { return std::isfinite(value) && value >= 0.0; })) {
+    return "wire RC: invalid DBU scale or affine R/C coefficients";
+  }
+  const auto occupancy = technology ? wrapper.queryClockWireOccupancy(*technology) : nullptr;
+  CTSLOG.info(Loc::current(), "CTS cluster memory: stage=wire_occupancy, rss_mib=", Utility::currentRssMb().value_or(0.0));
+  auto physical = ClusterPhysicalFacts{
+      .route_rc = route_rc,
+      .occupancy = occupancy,
+      .technology = technology ? std::make_shared<const ClockWireTechnology>(*technology) : nullptr,
+      .obstructions = wrapper.queryClockRouteObstructions(layers, width, ClockMacroBypassPolicy::kCapacityAwareUpperBypass),
+      .pin_access_obstructions = technology ? wrapper.queryClockPinAccessObstructions(*technology, width) : ClockRouteObstructions{},
+      .routing = nullptr,
+  };
+  physical.statistics_dir = config.get_statistics_dir();
+  physical.routing = std::make_shared<const RouteEstimator>(physical.route_rc, physical.obstructions, physical.pin_access_obstructions, physical.occupancy,
+                                                            physical.technology);
+  physical.minimum_route_pitch_dbu = physical.routing->minimumRoutePitchDbu();
+  facts.physical = std::make_shared<const ClusterPhysicalFacts>(std::move(physical));
+  CTSLOG.info(Loc::current(), "CTS cluster memory: stage=cluster_spatial_environment, rss_mib=", Utility::currentRssMb().value_or(0.0));
+  return std::nullopt;
+}
+}  // namespace
+
 auto ClusterSynthesizer::prepare(Wrapper& wrapper, const Config& config, Net& root_net, std::span<const ClockLoad> loads, const EdgeValues& source_slew_ns,
                                  const std::string& object_name_prefix, const ScopedElectricalLimits& limits, std::string_view clock_name, bool use_slew_target,
                                  ClusterPreparation* cache, std::string* diagnostic) -> std::optional<ClusterSynthInput>
@@ -68,9 +108,7 @@ auto ClusterSynthesizer::prepare(Wrapper& wrapper, const Config& config, Net& ro
   const double design_limit = config.has_sdc_max_transition() ? config.get_sdc_max_transition_ns() : config.get_max_buf_tran();
   double slew = design_limit;
   if (use_slew_target) {
-    if (const auto clock_tran = config.get_sdc_clock_transition_ns(clock_name); clock_tran.has_value() && std::isfinite(*clock_tran) && *clock_tran > 0.0) {
-      slew = std::min(slew, *clock_tran);
-    }
+    slew = EffectiveClockSlewTarget(UsableElectricalLimit(design_limit), config.get_sdc_clock_transition_ns(clock_name)).value_or(design_limit);
   }
   if (!placement) {
     return fail("placement: iDB core, row/site, placed footprint or placement restriction is invalid");
@@ -104,39 +142,9 @@ auto ClusterSynthesizer::prepare(Wrapper& wrapper, const Config& config, Net& ro
     }
   }
   if (!facts.physical) {
-    const auto width = config.get_wire_width() > 0.0 ? std::optional{config.get_wire_width()} : std::nullopt;
-    const auto& layers = config.get_routing_layers();
-    if (layers.empty()) {
-      return fail("wire RC: no configured routing layers");
+    if (auto error = preparePhysicalFacts(facts, wrapper, config)) {
+      return fail(std::move(*error));
     }
-    const auto technology = wrapper.queryClockWireTechnology(static_cast<int>(layers.front()), layers, &config);
-    ClockRouteSegmentRc route_rc;
-    try {
-      route_rc = wrapper.queryConfiguredClockRouteSegmentRcAffine(config, technology ? &*technology : nullptr);
-    } catch (const CtsError& error) {
-      return fail(std::string("wire RC: ") + error.what());
-    }
-    const std::array coefficients{route_rc.resistance_per_um_ohm, route_rc.capacitance_per_um_pf, route_rc.timing_capacitance_per_um_pf,
-                                  route_rc.capacitance_end_pf, route_rc.timing_capacitance_end_pf};
-    if (route_rc.dbu_per_um <= 0 || !std::ranges::all_of(coefficients, [](double value) { return std::isfinite(value) && value >= 0.0; })) {
-      return fail("wire RC: invalid DBU scale or affine R/C coefficients");
-    }
-    const auto occupancy = technology ? wrapper.queryClockWireOccupancy(*technology) : nullptr;
-    CTSLOG.info(Loc::current(), "CTS cluster memory: stage=wire_occupancy, rss_mib=", Utility::currentRssMb().value_or(0.0));
-    auto physical = ClusterPhysicalFacts{
-        .route_rc = route_rc,
-        .occupancy = occupancy,
-        .technology = technology ? std::make_shared<const ClockWireTechnology>(*technology) : nullptr,
-        .obstructions = wrapper.queryClockRouteObstructions(layers, width, ClockMacroBypassPolicy::kCapacityAwareUpperBypass),
-        .pin_access_obstructions = technology ? wrapper.queryClockPinAccessObstructions(*technology, width) : ClockRouteObstructions{},
-        .routing = nullptr,
-    };
-    physical.statistics_dir = config.get_statistics_dir();
-    physical.routing = std::make_shared<const RouteEstimator>(physical.route_rc, physical.obstructions, physical.pin_access_obstructions, physical.occupancy,
-                                                              physical.technology);
-    physical.minimum_route_pitch_dbu = physical.routing->minimumRoutePitchDbu();
-    facts.physical = std::make_shared<const ClusterPhysicalFacts>(std::move(physical));
-    CTSLOG.info(Loc::current(), "CTS cluster memory: stage=cluster_spatial_environment, rss_mib=", Utility::currentRssMb().value_or(0.0));
   }
   const auto& physical = *facts.physical;
   const auto& technology = physical.technology;
@@ -171,6 +179,17 @@ auto ClusterSynthesizer::prepare(Wrapper& wrapper, const Config& config, Net& ro
       .object_name_prefix = object_name_prefix,
       .minimum_route_pitch_dbu = physical.minimum_route_pitch_dbu,
   };
+  if (use_slew_target) {
+    for (auto& load : input.loads) {
+      if (load.kind != LoadKind::kSinkFF) {
+        continue;
+      }
+      load.slew_limit_ns = std::min(load.slew_limit_ns, slew);
+      for (auto& edge : load.electrical.slew_ns) {
+        edge = std::min(edge.value_or(slew), slew);
+      }
+    }
+  }
   if (technology && !technology->vias.empty()) {
     input.source.pin_layers = wrapper.queryClockPinLayers(*source);
     std::map<std::pair<std::string_view, std::string_view>, std::vector<int32_t>> pin_layers;
@@ -246,13 +265,6 @@ auto ClusterSynthesizer::prepare(Wrapper& wrapper, const Config& config, Net& ro
       if (auto model = StageTimingModel::calibrateTopology(*cached_masters, input.route_rc, input.max_cap_pf, input.max_slew_ns, design_limit)) {
         timing = std::make_shared<const StageTimingModel>(std::move(*model));
       } else {
-        for (const auto& driver : *cached_masters) {
-          const auto& cell = driver.liberty;
-          const auto& arc = cell.timing_arc;
-          CTSLOG.warn(Loc::current(), "Stage timing calibration: master=", cell.cell_master, " library=", cell.library_name,
-                      " input_cap_pf=", cell.input_cap_pf, " conditional=", arc.conditional, " when=", arc.when, " positive_unate=", arc.positive_unate,
-                      " negative_unate=", arc.negative_unate, " delay_tables=", arc.delay_tables.size(), " slew_tables=", arc.slew_tables.size());
-        }
         return fail("StageTimingModel::calibrate: no self-consistent Liberty stage at max_cap_pf=" + std::to_string(input.max_cap_pf)
                     + " max_slew_ns=" + std::to_string(input.max_slew_ns));
       }
