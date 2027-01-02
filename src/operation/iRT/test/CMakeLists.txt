@@ -64,7 +64,7 @@ if(BUILD_TESTING)
 
     add_executable(irt_macro_pin_blockage_test
         ${IRT_TEST}/irt_macro_pin_blockage_test.cpp)
-    target_link_libraries(irt_macro_pin_blockage_test PRIVATE irt_interface idrc_interface idm)
+    target_link_libraries(irt_macro_pin_blockage_test PRIVATE irt_interface irt_drc_engine idrc_interface idm)
     target_compile_options(irt_macro_pin_blockage_test PRIVATE -UNDEBUG)
     add_test(NAME irt_macro_pin_blockage_test COMMAND irt_macro_pin_blockage_test)
 

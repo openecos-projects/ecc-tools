@@ -3422,16 +3422,31 @@ std::vector<Violation> RTInterface::getViolationList(const std::vector<ids::Shap
     ids_violation_list
         = DRCI.getViolationList(ids_env_shape_list, ids_result_shape_list, ids_check_type_set, ids_check_region_list, options, check_default_macro);
   }
+  const auto& cut_to_adjacent_routing_map = RTDM.getDatabase().get_cut_to_adjacent_routing_map();
   std::vector<Violation> violation_list;
+  violation_list.reserve(ids_violation_list.size());
   for (ids::Violation& ids_violation : ids_violation_list) {
+    int32_t layer_idx = ids_violation.layer_idx;
+    bool is_routing = ids_violation.is_routing;
+    const bool origin_is_routing = is_routing;
+    if (!is_routing) {
+      if (const auto adj_it = cut_to_adjacent_routing_map.find(layer_idx);
+          adj_it != cut_to_adjacent_routing_map.end() && !adj_it->second.empty()) {
+        layer_idx = *std::min_element(adj_it->second.begin(), adj_it->second.end());
+        is_routing = true;
+      }
+    }
     EXTLayerRect ext_layer_rect;
     ext_layer_rect.set_real_ll(ids_violation.ll_x, ids_violation.ll_y);
     ext_layer_rect.set_real_ur(ids_violation.ur_x, ids_violation.ur_y);
-    ext_layer_rect.set_layer_idx(ids_violation.layer_idx);
+    ext_layer_rect.set_layer_idx(layer_idx);
     Violation violation;
     violation.set_violation_type(GetViolationTypeByName()(ids_violation.violation_type));
     violation.set_violation_shape(ext_layer_rect);
-    violation.set_is_routing(ids_violation.is_routing);
+    violation.set_is_routing(is_routing);
+    if (!origin_is_routing && is_routing) {
+      violation.set_origin_layer(layer_idx, false);
+    }
     violation.set_violation_net_set(ids_violation.violation_net_set);
     violation.set_required_size(ids_violation.required_size);
     violation_list.push_back(violation);

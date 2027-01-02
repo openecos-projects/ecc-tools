@@ -275,7 +275,8 @@ std::vector<Violation> DRCEngine::getExpandedViolationList(DENetType net_type, V
         break;
       case ViolationType::kMacroObsSpacing:
         new_real_rect = enlargeRect(new_real_rect, violation.get_required_size());
-        layer_routing_list = expandLayer(violation, {-1, 0, +1});
+        layer_routing_list
+            = expandLayer(violation, violation.get_origin_is_routing() ? std::vector<int32_t>{-1, 0, +1} : std::vector<int32_t>{0, +1});
         break;
       case ViolationType::kMaximumWidth:
         break;
