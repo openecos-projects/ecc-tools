@@ -49,6 +49,7 @@ struct InstEditContext;
 
 namespace optimization {
 class ClockPlacementJournal;
+struct ClockCheckpointDeltaDesignAccess;
 }
 
 struct DesignTopologyRetirementStatus
@@ -194,6 +195,7 @@ class Design
   friend class ClockRowRepair;
   friend auto ApplyClockCellPlacementPlan(Design&, const ClockCellPlacementPlan&, ClockPlacementCache*) -> ClockCellPlacementStatus;
   friend class optimization::ClockPlacementJournal;
+  friend struct optimization::ClockCheckpointDeltaDesignAccess;
   auto stageClockGateResize(const Clock& clock, const PreexistingInstEdit& edit, bool gate, const std::map<std::string, Point<int>>& pin_locations) -> bool;
 
   friend struct DesignClockGraphTestAccess;

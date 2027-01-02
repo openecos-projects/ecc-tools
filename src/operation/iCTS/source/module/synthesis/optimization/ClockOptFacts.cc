@@ -495,6 +495,57 @@ auto writeCapacitance(const std::filesystem::path& path, const Design& design, c
   return static_cast<bool>(output);
 }
 
+auto buildClockRouteEstimator(DataManager& manager) -> std::unique_ptr<icts::RouteEstimator>
+{
+  auto& wrapper = manager.getWrapper();
+  const auto& config = manager.getConfig();
+  const auto width = config.get_wire_width() > 0.0 ? std::optional{config.get_wire_width()} : std::nullopt;
+  const auto& layers = config.get_routing_layers();
+  const auto technology = wrapper.queryClockWireTechnology(static_cast<int>(layers.front()), layers, &config);
+  return std::make_unique<icts::RouteEstimator>(
+      wrapper.queryConfiguredClockRouteSegmentRcAffine(config, technology ? &*technology : nullptr), wrapper.queryClockRouteObstructions(layers, width),
+      technology ? wrapper.queryClockPinAccessObstructions(*technology, width) : ClockRouteObstructions{},
+      technology ? wrapper.queryClockWireOccupancy(*technology) : nullptr, technology ? std::make_shared<const ClockWireTechnology>(*technology) : nullptr);
+}
+
+auto copyPathLimitChecksOnly(const decltype(ClockOptContext::path_limits)& source) -> decltype(ClockOptContext::path_limits)
+{
+  decltype(ClockOptContext::path_limits) light;
+  for (const auto& [key, limits] : source) {
+    auto& dst = light[key];
+    dst.pins = limits.pins;
+    dst.checks = limits.checks;
+  }
+  return light;
+}
+
+auto stripPathLimitWindows(decltype(ClockOptContext::path_limits)& limits_map) -> void
+{
+  for (auto& [key, limits] : limits_map) {
+    std::vector<FastStaWindowCheck>{}.swap(limits.windows);
+    std::vector<CompactLaunchMerge>{}.swap(limits.window_merges);
+  }
+}
+
+auto shouldPreservePathLimitsOnRestore(const decltype(ClockOptContext::path_limits)& current, const decltype(ClockOptContext::path_limits)& saved) -> bool
+{
+  if (current.size() != saved.size())
+    return false;
+  bool has_windows = false;
+  const auto check_equal = [](const FastStaClockPathLimit& lhs, const FastStaClockPathLimit& rhs) -> bool {
+    return lhs.late_pin == rhs.late_pin && lhs.early_pin == rhs.early_pin && lhs.late_edge == rhs.late_edge && lhs.early_edge == rhs.early_edge
+           && lhs.slack_at_zero_skew_ns == rhs.slack_at_zero_skew_ns && lhs.kind == rhs.kind && lhs.role == rhs.role && lhs.gate_check == rhs.gate_check
+           && lhs.asynchronous == rhs.asynchronous;
+  };
+  for (const auto& [key, saved_limits] : saved) {
+    const auto it = current.find(key);
+    if (it == current.end() || it->second.pins != saved_limits.pins || !std::ranges::equal(it->second.checks, saved_limits.checks, check_equal))
+      return false;
+    has_windows |= !it->second.windows.empty() || !it->second.window_merges.empty();
+  }
+  return has_windows;
+}
+
 auto captureFacts(DataManager& manager, ClockPlacementCache* cache) -> std::optional<ClockOptContext>
 {
   auto& wrapper = manager.getWrapper();
@@ -504,14 +555,8 @@ auto captureFacts(DataManager& manager, ClockPlacementCache* cache) -> std::opti
   if (!placement) {
     return std::nullopt;
   }
-  const auto width = config.get_wire_width() > 0.0 ? std::optional{config.get_wire_width()} : std::nullopt;
-  const auto& layers = config.get_routing_layers();
-  const auto technology = wrapper.queryClockWireTechnology(static_cast<int>(layers.front()), layers, &config);
   ClockOptContext facts{
-      .routing = std::make_unique<icts::RouteEstimator>(
-          wrapper.queryConfiguredClockRouteSegmentRcAffine(config, technology ? &*technology : nullptr), wrapper.queryClockRouteObstructions(layers, width),
-          technology ? wrapper.queryClockPinAccessObstructions(*technology, width) : ClockRouteObstructions{},
-          technology ? wrapper.queryClockWireOccupancy(*technology) : nullptr, technology ? std::make_shared<const ClockWireTechnology>(*technology) : nullptr),
+      .routing = buildClockRouteEstimator(manager),
       .masters = {},
       .fixed_cells = {},
       .receiver_cells = {},

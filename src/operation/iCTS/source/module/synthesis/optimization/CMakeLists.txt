@@ -2,6 +2,8 @@ add_library(
   icts_source_module_synthesis_optimization
   STATIC
   AreaRecovery.cc
+  ClockCheckpointDelta.cc
+  ClockCheckpointDeltaApply.cc
   ClockEditDelta.cc
   ClockEditDeltaMove.cc
   ClockEditDeltaMerge.cc

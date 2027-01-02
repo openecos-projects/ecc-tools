@@ -43,11 +43,17 @@ namespace icts::optimization {
 
 auto CollectRemainingGateResizeSources(const PreexistingClockEdits& edits) -> std::unordered_set<std::string>;
 
+struct ClockCheckpointDelta;
+
 struct ClockCheckpoint
 {
-  unsigned pass;
+  ClockCheckpoint() = default;
+  ClockCheckpoint(unsigned pass, std::unique_ptr<Design> design, ClockLayout layout, bool rebuild_clock_dag = false);
+
+  unsigned pass = 0U;
   std::unique_ptr<Design> design;
   ClockLayout layout;
+  std::shared_ptr<const ClockCheckpointDelta> delta;
   bool rebuild_clock_dag = false;
 };
 

@@ -91,6 +91,10 @@ auto report(const Design&, const std::vector<ClockEvalState>&, Checkpoint, doubl
 auto reportPreservedClockBoundaryTiming(const Design&, const ClockEvalState&) -> void;
 auto reportCheckpointDepth(const Design&, const ClockEvalState&, std::string_view = "Unified optimization retained") -> void;
 auto writeCapacitance(const std::filesystem::path&, const Design&, const ClockLayout&, const std::vector<ClockEvalState>&) -> bool;
+auto buildClockRouteEstimator(DataManager&) -> std::unique_ptr<icts::RouteEstimator>;
+auto copyPathLimitChecksOnly(const decltype(ClockOptContext::path_limits)&) -> decltype(ClockOptContext::path_limits);
+auto stripPathLimitWindows(decltype(ClockOptContext::path_limits)&) -> void;
+auto shouldPreservePathLimitsOnRestore(const decltype(ClockOptContext::path_limits)&, const decltype(ClockOptContext::path_limits)&) -> bool;
 auto captureFacts(DataManager&, ClockPlacementCache*) -> std::optional<ClockOptContext>;
 auto countViolations(const std::vector<ClockEvalState>&) -> std::size_t;
 auto countPlacementOnlyEdits(const Design&) -> std::size_t;
@@ -134,7 +138,7 @@ auto runCheckpoint(Checkpoint, ClockTreeModel&, const ClockEvalState&, double, L
 auto areaCeiling(Checkpoint, const ClockEvalState&, const ClockOptEnv&, double) -> double;
 auto ExceedsSkewTarget(const TimingWindow&, double) -> bool;
 auto RunClockGateLeakageRecoveryProduction(DataManager&, std::unique_ptr<Design>&, ClockLayout&, std::optional<std::vector<ClockEvalState>>&,
-                                           std::optional<ClockOptContext>&, ScopedFastStaContext&) -> bool;
+                                           std::optional<ClockOptContext>&, ScopedFastStaContext&, bool* = nullptr) -> bool;
 auto runOptimizeClockTree(DataManager&, std::unique_ptr<Design>&, ClockLayout&, bool, ScopedFastStaContext*, ClockPlacementCache*,
                           std::unordered_set<std::string>*, ClockGateResizeBaseline*, std::vector<std::pair<std::string, std::string>>*, ScopedFastStaContext*)
     -> OptimizationSummary;
@@ -226,6 +230,7 @@ struct ClockOptPassState
     std::map<ClockOptKey, std::vector<ClockGateHoldCheck>> gate_checks;
     std::vector<decltype(FastStaGateBatch::State::retained)> floors;
     std::vector<std::uint64_t> negative_keys;
+    std::vector<bool> windows_complete;
     std::optional<decltype(ClockOptContext::path_limits)> pre_resize_paths;
     std::optional<std::size_t> resized_before;
   };
@@ -266,12 +271,16 @@ struct ClockOptPassState
   auto tryBatch(Checkpoint, std::vector<bool>&, std::vector<DelayRetry>&) -> EditCounts;
   auto refineAccess(Checkpoint, std::size_t, std::size_t) -> EditCounts;
   auto saveCheckpoint(unsigned pass, std::vector<ClockCheckpoint>& history, std::vector<Progress>& progress) const -> bool;
-  auto advanceWithCheckpoint(Checkpoint checkpoint, std::vector<ClockCheckpoint>& history, std::vector<Progress>& progress) -> EditCounts;
+  auto advanceWithCheckpoint(Checkpoint checkpoint, std::vector<ClockCheckpoint>& history, std::vector<Progress>& progress, bool compact = true) -> EditCounts;
   auto runPreCp2WithCheckpoint(std::vector<ClockCheckpoint>& history, std::vector<Progress>& progress, std::vector<ClockOptKey>& resized_clocks,
                                const std::function<std::optional<OptimizationSummary>()>& resize, bool cache_pre_resize_paths = true)
       -> std::optional<OptimizationSummary>;
   auto restoreProgress(std::vector<Progress>& progress, std::vector<ClockOptKey>* resized_clocks = nullptr) -> bool;
   auto advance(Checkpoint) -> EditCounts;
 };
+
+auto ReleaseTransientOptimizationState(DataManager& manager, std::optional<ClockOptContext>& facts, std::optional<std::vector<ClockEvalState>>& retained,
+                                       std::vector<ClockOptPassState::Progress>& progress, ScopedFastStaContext& retained_context,
+                                       ScopedFastStaContext* final_routes, ClockPlacementCache* placement_cache) -> void;
 
 }  // namespace icts::optimization

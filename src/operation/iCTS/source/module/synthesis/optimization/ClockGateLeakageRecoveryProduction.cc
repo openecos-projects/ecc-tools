@@ -585,8 +585,11 @@ auto collectRecoveryRequests(DataManager& manager, std::unique_ptr<Design>& reta
 
 auto RunClockGateLeakageRecoveryProduction(DataManager& manager, std::unique_ptr<Design>& retained_design, ClockLayout& layout,
                                            std::optional<std::vector<ClockEvalState>>& retained, std::optional<ClockOptContext>& facts,
-                                           ScopedFastStaContext& retained_context) -> bool
+                                           ScopedFastStaContext& retained_context, bool* modified) -> bool
 {
+  if (modified != nullptr) {
+    *modified = false;
+  }
   if (!manager.getConfig().get_enable_clock_gate_resize()) {
     EmitLogTable(Loc::current(), "CTS Clock Leakage Recovery", {"Property", "Value"},
                  {{"total_gates", "0"},
@@ -623,6 +626,9 @@ auto RunClockGateLeakageRecoveryProduction(DataManager& manager, std::unique_ptr
                 ", reason=", result.reason.empty() ? "accepted" : result.reason);
     return result;
   });
+  if (modified != nullptr) {
+    *modified = stats.accepted > 0U;
+  }
   std::ostringstream filter_summary;
   for (const auto& [reason, count] : trial.candidate_filter_rejections) {
     if (!filter_summary.str().empty()) {

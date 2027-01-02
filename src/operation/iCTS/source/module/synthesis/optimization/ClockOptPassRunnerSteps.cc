@@ -29,6 +29,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include "ClockCheckpointDelta.hh"
 #include "ClockOptSession.hh"
 #include "Logger.hh"
 #include "Monitor.hh"
@@ -44,66 +45,6 @@
 #include "utility/Utility.hh"
 
 namespace icts::optimization {
-
-auto ClockOptPassState::saveCheckpoint(unsigned pass, std::vector<ClockCheckpoint>& history, std::vector<Progress>& progress) const -> bool
-{
-  if (!retained || !facts || !allLegal(*retained))
-    return false;
-  history.push_back({pass, retained_design->clone(Design::ClockGraphClone::kDeferRebuild), layout, retained_design->get_clock_dag().is_built()});
-  auto& saved = progress.emplace_back();
-  saved.edits = accepted_edits;
-  saved.optimized = clock_optimized;
-  saved.balancing = facts->balancing_cells;
-  saved.placement = facts->environment.placement;
-  saved.gate_checks = gate_checks;
-  // Trials only clear flags on reference negatives. The ordered groups, pages and
-  // one-based negative indices stay fixed, so no transient FastSTA pointers are needed.
-  for (const auto& [group, state] : batch.groups) {
-    saved.floors.push_back(state.retained);
-    for (const auto& [high, page] : state.pages)
-      for (const auto& [index, slack] : page.negatives)
-        saved.negative_keys.push_back(page.keys.at(index - 1U));
-  }
-  return true;
-}
-
-auto ClockOptPassState::advanceWithCheckpoint(Checkpoint checkpoint, std::vector<ClockCheckpoint>& history, std::vector<Progress>& progress) -> EditCounts
-{
-  const bool saved = saveCheckpoint(static_cast<unsigned>(checkpoint) - 1U, history, progress);
-  const auto edits = advance(checkpoint);
-  if (saved && !edits.physical) {
-    history.pop_back();
-    progress.pop_back();
-  }
-  return edits;
-}
-
-auto ClockOptPassState::restoreProgress(std::vector<Progress>& progress, std::vector<ClockOptKey>* resized_clocks) -> bool
-{
-  if (!facts || progress.empty())
-    return false;
-  auto saved = std::move(progress.back());
-  progress.pop_back();
-  accepted_edits = saved.edits;
-  clock_optimized = std::move(saved.optimized);
-  facts->balancing_cells = std::move(saved.balancing);
-  facts->environment.placement = std::move(saved.placement);
-  gate_checks = std::move(saved.gate_checks);
-  batch.recovered.clear();
-  std::size_t floor = 0U, negative = 0U;
-  for (auto& [group, state] : batch.groups) {
-    state.retained = saved.floors.at(floor++);
-    for (auto& [high, page] : state.pages)
-      for (const auto& [index, slack] : page.negatives)
-        page.keys.at(index - 1U) = saved.negative_keys.at(negative++);
-  }
-  if (saved.pre_resize_paths)
-    facts->path_limits = std::move(*saved.pre_resize_paths);
-  if (saved.resized_before && resized_clocks != nullptr && retained_design->preexisting_clock_edits().gate_resizes.empty()
-      && resized_clocks->size() > *saved.resized_before)
-    resized_clocks->resize(*saved.resized_before);
-  return true;
-}
 
 namespace {
 
@@ -568,6 +509,12 @@ class PassRunnerTransaction
     return true;
   }
 
+  auto willRunPreCp2() const -> bool
+  {
+    return manager_.getConfig().get_enable_clock_gate_resize() && !gate_trial_fell_back_ && before_gate_resizes_ != nullptr && placement_cache_ != nullptr
+           && resized_clocks_ != nullptr;
+  }
+
   auto makePass() -> void
   {
     trial_ = std::make_unique<ClockOptTrialState>(ClockOptTrialState{manager_,
@@ -602,14 +549,13 @@ class PassRunnerTransaction
                           accepted_edits_,  delay_area_limit_, cp2_area_,       skew_depth_limit_,   skew_area_limit_, recovered_area_,
                           gate_checks_,     *trial_,           apply_peers_,    combine_pin_access_, routed_loads_,    record_area_,
                           setup_witnesses_, preserves_hold_,   preserves_setup_});
-    if (pass_->advanceWithCheckpoint(kCheckpointPlan.front(), history_, progress_).physical != 0U)
+    if (pass_->advanceWithCheckpoint(kCheckpointPlan.front(), history_, progress_, !willRunPreCp2()).physical != 0U)
       pre_cp2_timing_.reset();
   }
 
   auto runPreCp2() -> std::optional<OptimizationSummary>
   {
-    if (!manager_.getConfig().get_enable_clock_gate_resize() || gate_trial_fell_back_ || before_gate_resizes_ == nullptr || placement_cache_ == nullptr
-        || resized_clocks_ == nullptr) {
+    if (!willRunPreCp2()) {
       return std::nullopt;
     }
     auto initial_timing = std::move(pre_cp2_timing_);
@@ -622,7 +568,9 @@ class PassRunnerTransaction
     auto failure = pass_->runPreCp2WithCheckpoint(history_, progress_, *resized_clocks_, resize, false);
     if (!failure && new_checkpoint && !history_.empty() && history_.front().pass == 0U && before_gate_resizes_->design
         && !retained_design_->preexisting_clock_edits().gate_resizes.empty()) {
-      history_.front() = {0U, std::move(before_gate_resizes_->design), std::move(before_gate_resizes_->layout)};
+      const bool had_dag = before_gate_resizes_->design->get_clock_dag().is_built();
+      history_.front() = {0U, std::move(before_gate_resizes_->design), std::move(before_gate_resizes_->layout), had_dag};
+      (void) CompactClockCheckpoint(history_.front(), *retained_design_, layout_);
       shared_resize_baseline_ = true;
     }
     return failure;
@@ -670,27 +618,63 @@ class PassRunnerTransaction
   }
   auto runCheckpointsWithProgress() -> bool
   {
-    if (!retained_.has_value() || !facts_.has_value()) {
+    if (!retained_.has_value() || !facts_.has_value())
       return false;
-    }
     for (const auto checkpoint : std::span(kCheckpointPlan).subspan(1)) {
-      pass_->advanceWithCheckpoint(checkpoint, history_, progress_);
-      if (checkpoint == Checkpoint::kPowerAreaRecovery
-          && !RunClockGateLeakageRecoveryProduction(manager_, retained_design_, layout_, retained_, facts_, retained_context_))
+      if (checkpoint != Checkpoint::kPowerAreaRecovery) {
+        pass_->advanceWithCheckpoint(checkpoint, history_, progress_);
+        continue;
+      }
+      const bool saved = pass_->saveCheckpoint(static_cast<unsigned>(checkpoint) - 1U, history_, progress_);
+      const auto edits = pass_->advance(checkpoint);
+      const auto* before_leakage_design = retained_design_.get();
+      bool leakage_accepted = false;
+      if (!RunClockGateLeakageRecoveryProduction(manager_, retained_design_, layout_, retained_, facts_, retained_context_, &leakage_accepted))
         return false;
+      const bool leakage_modified = leakage_accepted || retained_design_.get() != before_leakage_design;
+      if (saved) {
+        if (edits.physical == 0U && !leakage_modified) {
+          history_.pop_back();
+          progress_.pop_back();
+        } else {
+          (void) CompactClockCheckpoint(history_.back(), *retained_design_, layout_);
+        }
+      }
     }
     if (before_gate_resizes_)
       before_gate_resizes_->routes.reset();
     return true;
   }
 
+  auto ensureFactsRouting() -> bool
+  {
+    if (!facts_.has_value())
+      return false;
+    if (!facts_->routing) {
+      facts_->routing = buildClockRouteEstimator(manager_);
+      facts_->environment.routing = facts_->routing.get();
+    }
+    return facts_->routing != nullptr;
+  }
+
+  auto releaseTransientBeforeFinalTiming() -> void
+  {
+    ReleaseTransientOptimizationState(manager_, facts_, retained_, progress_, retained_context_, final_routes_, placement_cache_);
+  }
+
   auto restoreHistoryStateWithProgress(ClockOptContext& facts, const std::vector<ClockEvalState>& retained) -> bool
   {
-    if (!pass_->restoreProgress(progress_, resized_clocks_))
+    if (progress_.empty())
+      return false;
+    const auto windows_complete = progress_.back().windows_complete;
+    if (!pass_->restoreProgress(progress_, resized_clocks_) || !ensureFactsRouting())
       return false;
     retained_context_.reset();
-    if (placement_cache_ && !placement_cache_->refreshOccupied(*retained_design_, manager_.getWrapper()))
-      return false;
+    if (placement_cache_ != nullptr) {
+      if (!placement_cache_->refreshOccupied(*retained_design_, manager_.getWrapper()))
+        return false;
+      facts.environment.placement = placement_cache_->preparedOccupied(manager_.getWrapper());
+    }
     auto& paths = facts.path_limits;
     paths.clear();
     captureClockPaths(manager_, *retained_design_, layout_, paths, retained_context_);
@@ -699,33 +683,34 @@ class PassRunnerTransaction
     auto restored = collect(manager_, *retained_design_, layout_, facts, retained_context_);
     if (!restored || !allLegal(*restored))
       return false;
+    for (std::size_t i = 0; i < restored->size() && i < windows_complete.size(); ++i)
+      (*restored)[i].windows_complete = windows_complete[i];
     retained_ = std::move(restored);
     return true;
   }
 
   auto verifyHistoryWithProgress() -> std::optional<OptimizationSummary>
   {
-    if (!retained_.has_value() || !facts_.has_value()) {
+    if (!retained_.has_value() || !facts_.has_value())
       return makeFailureSummary("unified_opt_whole_tree_timing_failed");
-    }
     auto& facts = facts_.value();
+    if (!history_.empty() && history_.back().delta == nullptr)
+      (void) CompactClockCheckpoint(history_.back(), *retained_design_, layout_);
+    releaseTransientBeforeFinalTiming();
     const auto verify = [&]() {
-      if (progress_.size() != history_.size() && !restoreHistoryStateWithProgress(*facts_, *retained_))
-        return false;
-      if (retained_context_.id())
-        manager_.getFastSTA().extractClockProposalRoutes(*retained_context_.id(), *retained_design_, layout_);
+      if (progress_.size() != history_.size()) {
+        if (!restoreHistoryStateWithProgress(*facts_, *retained_))
+          return false;
+        releaseTransientBeforeFinalTiming();
+      }
       batch_.phase = Phase::kFinal;
       batch_.holds.clear();
       if (!retained_design_->preexisting_clock_edits().gate_resizes.empty()) {
-        for (const auto& [clock, checks] : gate_checks_) {
-          for (const auto& check : checks) {
+        for (const auto& [clock, checks] : gate_checks_)
+          for (const auto& check : checks)
             for (const auto& [key, slack] : check.minimum_slack_ns)
               batch_.holds.emplace(key, slack);
-          }
-        }
       }
-      facts.path_limits.clear();
-      (void) Utility::releaseMemory();
       path_limits_.clear();
       if (final_timing_ != nullptr)
         final_timing_->reset();
@@ -736,8 +721,15 @@ class PassRunnerTransaction
     if (!VerifyClockCheckpoints(retained_design_, layout_, history_, verify))
       return makeFailureSummary("unified_opt_whole_tree_timing_failed");
     if (shared_resize_baseline_ && !history_.empty() && history_.front().pass == 0U && !retained_design_->preexisting_clock_edits().gate_resizes.empty()) {
-      before_gate_resizes_->design = std::move(history_.front().design);
-      before_gate_resizes_->layout = std::move(history_.front().layout);
+      if (history_.front().design != nullptr) {
+        before_gate_resizes_->design = std::move(history_.front().design);
+        before_gate_resizes_->layout = std::move(history_.front().layout);
+      } else if (auto baseline = ReconstructCheckpointSnapshot(*retained_design_, layout_, history_, 0U); baseline.has_value()) {
+        before_gate_resizes_->design = std::move(baseline->first);
+        before_gate_resizes_->layout = std::move(baseline->second);
+      } else {
+        return makeFailureSummary("unified_opt_whole_tree_timing_failed");
+      }
     }
     final_target_ns_ = facts.environment.target_ns;
     if (balancing_cells_ != nullptr)
@@ -749,12 +741,9 @@ class PassRunnerTransaction
     archived_nets_ = 0U;
     for (const auto& clock : layout_.get_clocks())
       archived_nets_ += clock.nets.size();
-    if (final_routes_ != nullptr)
-      final_routes_->reset();
-    path_limits_.clear(), facts.routing.reset(), trial_.reset(), pass_.reset(), history_.clear(), progress_.clear();
-    if (placement_cache_ != nullptr)
-      placement_cache_->release(), placement_cache_ = nullptr;
-    retained_context_.reset(), (void) Utility::releaseMemory();
+    path_limits_.clear(), facts.path_limits.clear(), pass_.reset(), trial_.reset(), history_.clear(), progress_.clear();
+    releaseTransientBeforeFinalTiming();
+    placement_cache_ = nullptr;
     CTSLOG.info(Loc::current(), "Retained row shifts: cells=", countPlacementOnlyEdits(*retained_design_));
     return std::nullopt;
   }
@@ -789,11 +778,11 @@ class PassRunnerTransaction
     }
     const auto optimized_clock_count = static_cast<std::size_t>(std::count(clock_optimized_.begin(), clock_optimized_.end(), true));
     const auto clock_count = retained.size();
+    pass_.reset();
+    trial_.reset();
     retained_context_.reset();
     retained_.reset();
     facts_.reset();
-    trial_.reset();
-    pass_.reset();
     history_.clear();
     progress_.clear();
     if (placement_cache_ != nullptr)
