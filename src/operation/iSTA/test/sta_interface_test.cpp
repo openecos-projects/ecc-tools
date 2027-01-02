@@ -138,6 +138,14 @@ int main()
           "model preparation executed a full numeric timing phase");
   require(structural_model.sparse.enabled && !structural_model.pins.empty(), "model-only export did not publish the structural sparse model");
   require(structural_model.min_launches.size() == 2 && structural_model.min_contexts.size() == 4, "model-only export lost the min launch/endpoint rules");
+  const auto structural_max_only = sta.exportTimingModel(/*include_min=*/false);
+  require(structural_max_only.sparse.enabled && !structural_max_only.sparse_min.enabled,
+          "max-only model export must enable sparse max and skip sparse_min");
+  require(structural_max_only.min_launches.empty() && structural_max_only.min_contexts.empty(),
+          "max-only model export must skip min launch/context export");
+  require(structural_max_only.sparse.states.size() == structural_model.sparse.states.size()
+              && structural_max_only.sparse.checks.size() == structural_model.sparse.checks.size(),
+          "max-only model export must preserve identical max sparse model");
   for (const auto& seed : structural_model.min_launches)
     require(seed.start_point == "in" && seed.arrival_ps == structural_model.time_unit_ps, "model-only min seed lost the SDC input delay");
   for (const auto& pin : structural_model.pins) {

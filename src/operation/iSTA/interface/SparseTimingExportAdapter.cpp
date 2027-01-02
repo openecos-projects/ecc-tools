@@ -634,4 +634,9 @@ void SparseTimingExportAdapter::compileModel(TimingData& snapshot)
   compileSparse(snapshot, true, true, AnalysisType::kMin);
 }
 
+void SparseTimingExportAdapter::compileModelMaxOnly(TimingData& snapshot)
+{
+  compileSparse(snapshot, true, true, AnalysisType::kMax);
+}
+
 }  // namespace ista

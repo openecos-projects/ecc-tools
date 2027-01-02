@@ -47,8 +47,9 @@ class STAInterface
   // The returned value owns its data and remains usable after destroySTA().
   TimingData exportTimingData();
   // Export the structural model after prepareTimingModel() without running
-  // numeric clock/data/required propagation.
-  TimingData exportTimingModel();
+  // numeric clock/data/required propagation. When include_min is false, skips
+  // min-context export and min sparse compilation.
+  TimingData exportTimingModel(bool include_min = true);
   // Export the clock network and source-rise late physical timing from the
   // current completed timing run. The returned graph owns all strings.
   ClockTreeGraphData exportClockTreeGraph();

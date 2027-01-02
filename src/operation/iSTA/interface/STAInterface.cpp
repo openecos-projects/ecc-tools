@@ -379,7 +379,7 @@ TimingData STAInterface::exportTimingData()
   return snapshot;
 }
 
-TimingData STAInterface::exportTimingModel()
+TimingData STAInterface::exportTimingModel(bool include_min)
 {
   if (!isModelReady()) {
     throw std::runtime_error("timing model export requires initialized and prepared structural timing model");
@@ -391,9 +391,13 @@ TimingData STAInterface::exportTimingModel()
               ", diagnostics=", snapshot.diagnostics.size(), "; phase ", monitor.getStatsInfo());
   seedStructuralElectricalInputs(snapshot, STADM.getDatabase());
   STALOG.info(Loc::current(), "Structural electrical seeds ready; phase ", monitor.getStatsInfo());
-  exportMinTimingModel(snapshot, STADM.getDatabase(), STADM.getConfig());
-  STALOG.info(Loc::current(), "Structural min contexts ready: contexts=", snapshot.min_contexts.size(), "; phase ", monitor.getStatsInfo());
-  SparseTimingExportAdapter::compileModel(snapshot);
+  if (include_min) {
+    exportMinTimingModel(snapshot, STADM.getDatabase(), STADM.getConfig());
+    STALOG.info(Loc::current(), "Structural min contexts ready: contexts=", snapshot.min_contexts.size(), "; phase ", monitor.getStatsInfo());
+    SparseTimingExportAdapter::compileModel(snapshot);
+  } else {
+    SparseTimingExportAdapter::compileModelMaxOnly(snapshot);
+  }
   STALOG.info(Loc::current(), "Structural max/min sparse snapshots ready: states=", snapshot.sparse.states.size(), "/", snapshot.sparse_min.states.size(),
               "; phase ", monitor.getStatsInfo());
   snapshot.diagnostics.push_back("preparation_mode=model_only; numeric timing values are not reference data");

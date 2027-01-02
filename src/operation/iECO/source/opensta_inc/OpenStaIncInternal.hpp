@@ -294,6 +294,14 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
     std::array<float, 2> late_slew = {opensta_detail::kNegInf, opensta_detail::kNegInf};
   };
 
+  struct RegLaunchEdgeSnap {
+    sta::Vertex* from_v = nullptr;
+    bool is_set_clr = false;
+    std::array<std::array<float, 2>, 2> delay = {
+        {{opensta_detail::kNegInf, opensta_detail::kNegInf},
+         {opensta_detail::kPosInf, opensta_detail::kPosInf}}};
+  };
+
   struct TrialFrame {
     uint64_t scope_id = 0;
     uint64_t orig_tx_id = 0;
@@ -302,6 +310,7 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
     std::vector<SeedPose> seed_poses;
     std::unordered_set<InstId> touched_insts;
     std::unordered_set<NetId> touched_nets;
+    std::unordered_set<NetId> structurally_mutated_nets;
     std::unordered_map<NetId, SavedRcSnapshot> saved_rc;
     std::unordered_map<PinId, SavedPinSlewState> saved_slew_viol;
     std::unordered_map<NetId, bool> saved_cap_viol;
@@ -318,7 +327,7 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
     std::unordered_map<PinId, std::array<std::array<float, 2>, 2>> local_pin_arr;
     std::unordered_map<PinId, std::array<std::array<float, 2>, 2>> local_pin_req;
     std::unordered_map<PinId, std::array<std::array<PinPathTiming, 2>, 2>> local_pin_worst;
-    std::unordered_map<sta::Vertex*, std::array<std::array<float, 2>, 2>> saved_reg_clk_q_delay;
+    std::unordered_map<sta::Vertex*, std::vector<RegLaunchEdgeSnap>> saved_reg_clk_q_delay;
     std::unordered_map<InstId, std::pair<PointDbu, Orient>> saved_inst_loc;
     size_t orig_inst_slots = 0;
     size_t orig_net_slots = 0;
@@ -503,7 +512,7 @@ class OpenStaIncBackend final : public ITimingBackend, public DesignEventListene
   float readPinSlewDirect(PinId pin, CornerMode mode, RiseFall rf) const;
   bool evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out_metrics);
   bool recomputeVertexCheckEdgeDelays(sta::Vertex* ep_v);
-  bool readRegClkQDelay(sta::Vertex* dv, std::array<std::array<float, 2>, 2>& out_d) const;
+  bool readRegClkQDelay(sta::Vertex* dv, std::vector<RegLaunchEdgeSnap>& out_edges) const;
   bool canUseReadOnlyBaseline() const;
   sta::Scene* sceneFor(CornerMode mode) const;
   const sta::SceneSeq& scenesFor(CornerMode mode) const;

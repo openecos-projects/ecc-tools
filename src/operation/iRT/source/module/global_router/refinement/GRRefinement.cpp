@@ -790,7 +790,7 @@ GRParallelProposal GRParallelCandidates::generate(size_t index, size_t lane)
   GRMazeWireLimit wire_limit(x_centers_, y_centers_, max_wire);
   std::optional<GRSearchBounds> bounds;
   if (!net.get_pin_list().empty()) {
-    const bool cap_margin = (nets_.size() > kGRMegaNetThreshold && net.get_pin_list().size() > 2) || congested_large_grid_;
+    const bool cap_margin = (grIsMegaScale(nets_.size(), grid_) && net.get_pin_list().size() > 2) || congested_large_grid_;
     bounds = mazeSearchBounds(net.get_pin_list(), x_centers_, y_centers_, max_wire, cap_margin);
   }
   for (int generation = 0; generation < 2; ++generation) {
@@ -829,7 +829,7 @@ GRParallelProposal GRParallelCandidates::take(size_t net, GRPendingQueue& pendin
   }
 
   if (!issued_[net]) {
-    const bool mega = nets_.size() > kGRMegaNetThreshold;
+    const bool mega = grIsMegaScale(nets_.size(), grid_);
     const size_t workers = workers_.size();
     if (mega && issued_.size() >= 16 * workers) {
       issued_.clear();
@@ -1665,7 +1665,7 @@ void GRRefiner::smoothCongestion()
   constexpr double relative_tolerance = 0.01;
   GRRefinementTermination termination(relative_tolerance);
   std::string_view stop_reason;
-  const bool mega = nets_.size() > kGRMegaNetThreshold;
+  const bool mega = grIsMegaScale(nets_.size(), grid_);
   // Keep large-footprint failure witnesses on small designs because reuse controls live batch issuance.
   GRSearchDependencies dependencies(grid_.getXSize(), grid_.getYSize(), grid_.getBottomLayerIdx(), grid_.getTopLayerIdx(), nets_.size(), mega);
   GRFastRefinement policy;
@@ -1953,7 +1953,9 @@ void GRRefiner::smoothCongestion()
     if (mega && stop_reason.empty()) {
       const double ovf_drop = before.overflow - now.overflow;
       const double press_gain = GRRefinementTermination::relativeGain(before.pressure, now.pressure);
-      if (ovf_drop < 1.0 && press_gain < relative_tolerance) {
+      if (entry_overflow <= GRParams::kEpsilon && rounds >= 1) {
+        stop_reason = "mega_scale_zero_overflow_cap";
+      } else if (ovf_drop < 1.0 && press_gain < relative_tolerance) {
         stop_reason = "mega_scale_diminishing_returns";
       } else if (rounds >= 2) {
         stop_reason = "mega_scale_sweep_limit";
@@ -1975,7 +1977,7 @@ void GRRefiner::smoothCongestion()
 void GRRefiner::cleanOverflow()
 {
   ensureScratch(1);
-  const bool mega = nets_.size() > kGRMegaNetThreshold;
+  const bool mega = grIsMegaScale(nets_.size(), grid_);
   constexpr size_t max_attempts = 20000;
   const auto seeds = collectSeeds(grid_, params_, workers_);
   auto& worker = *scratch_.front();
@@ -2076,7 +2078,7 @@ std::vector<GRTree> GRRefiner::worstCandidates(size_t i, WorkerScratch& worker, 
 {
   const auto& net = nets_[i];
   const auto wire = current_wire_[i];
-  const bool mega = nets_.size() > kGRMegaNetThreshold;
+  const bool mega = grIsMegaScale(nets_.size(), grid_);
   const bool congested_large_grid = static_cast<size_t>(grid_.getXSize()) * static_cast<size_t>(grid_.getYSize()) > 65536 && overflow_ > 500.0;
   std::optional<GRSearchBounds> bounds;
   if (!net.get_pin_list().empty()) {
@@ -2231,7 +2233,7 @@ std::map<size_t, std::vector<GRPatchBox>> GRRefiner::invite(const GRWorstResourc
     auto& value = ledger.emplace_back(GRReliefEdge{grid_.getWireEdge(edge).getUsableSupply(), trial.demandAt(edge), trial.hiddenAt(edge), {}});
     risk_.forEachOwner(edge, [&](size_t i) {
       const size_t pins = nets_[i].get_pin_list().size();
-      if (trial.members.contains(i) || pins < 2 || (nets_.size() > kGRMegaNetThreshold && pins > 64)) {
+      if (trial.members.contains(i) || pins < 2 || (grIsMegaScale(nets_.size(), grid_) && pins > 64)) {
         return;
       }
       const auto& fp = risk_.get(i);
@@ -2500,7 +2502,7 @@ void GRRefiner::repairWorstNets()
 {
   ensureScratch(1);
   Monitor monitor;
-  const bool mega = nets_.size() > kGRMegaNetThreshold;
+  const bool mega = grIsMegaScale(nets_.size(), grid_);
   constexpr size_t max_attempts = 20000;
   const auto worst_entry_wire = current_wire_;
   const auto previous_total = total_wire_;

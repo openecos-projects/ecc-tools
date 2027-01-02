@@ -306,8 +306,9 @@ void destroyPlaceTiming();
 bool placeTimingActive();
 
 /// Timing export of the active session for geometry (PyPlaceDB with
-/// with_sta). model_only selects exportTimingModel over exportTimingData.
-python_interface::PlaceDBTiming buildPlaceDBTiming(const python_interface::PlaceDB& geometry, bool model_only);
+/// with_sta). model_only selects exportTimingModel over exportTimingData;
+/// include_min controls whether min-context & sparse_min are exported in model_only mode.
+python_interface::PlaceDBTiming buildPlaceDBTiming(const python_interface::PlaceDB& geometry, bool model_only, bool include_min = true);
 
 /// Routability export (PyPlaceDB with with_routability) over geometry's die
 /// box for a num_routing_grids_x by num_routing_grids_y grid.

@@ -10,6 +10,34 @@
 #include <string_view>
 
 namespace ecc::replay {
+inline bool isReplayDisabled() noexcept
+{
+  const auto* value = std::getenv("ECC_DISABLE_REPLAY");
+  if (!value || !*value)
+    return false;
+  std::string_view sv(value);
+  auto is_space = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+  while (!sv.empty() && is_space(sv.front()))
+    sv.remove_prefix(1);
+  while (!sv.empty() && is_space(sv.back()))
+    sv.remove_suffix(1);
+  if (sv.empty())
+    return false;
+  auto eq_icase = [&](std::string_view target) {
+    if (sv.size() != target.size())
+      return false;
+    for (size_t i = 0; i < sv.size(); ++i) {
+      char a = sv[i];
+      if (a >= 'A' && a <= 'Z')
+        a = static_cast<char>(a - 'A' + 'a');
+      if (a != target[i])
+        return false;
+    }
+    return true;
+  };
+  return eq_icase("1") || eq_icase("true") || eq_icase("yes") || eq_icase("on");
+}
+
 inline std::string_view captureOffsetSetting() noexcept
 {
   const auto* setting = std::getenv("ECC_REPLAY_OFFSET_NS");

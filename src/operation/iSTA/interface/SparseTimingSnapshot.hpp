@@ -91,6 +91,7 @@ class SparseTimingExportAdapter
  public:
   static void compile(TimingData& snapshot);
   static void compileModel(TimingData& snapshot);
+  static void compileModelMaxOnly(TimingData& snapshot);
 };
 
 }  // namespace ista

@@ -62,6 +62,10 @@ void reset() noexcept
 
 bool enabled() noexcept
 {
+  if (isReplayDisabled()) {
+    reset();
+    return false;
+  }
   const auto* path = std::getenv("ECC_REPLAY_CAPTURE_DIR");
   if (path && *path)
     return true;
@@ -118,12 +122,18 @@ Json geometry(idb::IdbDesign& design, idb::IdbLayout& layout)
   ecc::replay::ShapeKeys keys;
   for (const auto& shape : store.records()) {
     const auto& owner = store.owners()[shape.owner_index];
-    if (owner.type == OwnerType::kInstancePinPortShape || owner.type == OwnerType::kObs)
+    if (owner.type == OwnerType::kInstancePinPortShape || owner.type == OwnerType::kObs || owner.type == OwnerType::kInstanceBBox)
       continue;
+    OwnerType via_parent{};
+    if (owner.type == OwnerType::kVia) {
+      // GeometryBuilder encodes the parent owner type in the high byte.
+      via_parent = static_cast<OwnerType>(owner.owner_id >> 56U);
+      // Skip PDN (special-net) via arrays to avoid flooding replay frames with millions of power via cuts.
+      if (via_parent == OwnerType::kSpecialWireSegment)
+        continue;
+    }
     const auto name = names[{owner.type, owner.owner_id}];
     auto kind = std::string(owner_type_label(owner.type));
-    if (owner.type == OwnerType::kInstanceBBox)
-      continue;
     if (owner.type == OwnerType::kInstanceHalo)
       kind = "halo";
     if (owner.type == OwnerType::kIoPinPortShape || owner.type == OwnerType::kPinPortShape)
@@ -140,9 +150,7 @@ Json geometry(idb::IdbDesign& design, idb::IdbLayout& layout)
                    {"bbox", {b.lx, b.ly, b.hx, b.hy}},
                    {"layer", layers.count(shape.layer_id) ? layers.at(shape.layer_id) : std::to_string(shape.layer_id)}};
     if (owner.type == OwnerType::kVia) {
-      // GeometryBuilder encodes the parent owner type in the high byte.
-      const auto parent = static_cast<OwnerType>(owner.owner_id >> 56U);
-      object["net_kind"] = parent == OwnerType::kNetWireSegment ? "signal" : parent == OwnerType::kSpecialWireSegment ? "power" : "pin";
+      object["net_kind"] = via_parent == OwnerType::kNetWireSegment ? "signal" : "pin";
     }
     if (shape.kind == ShapeKind::kLine && shape.payload_size == sizeof(LinePayload)) {
       LinePayload line;
@@ -172,6 +180,10 @@ void sample(const std::string& phase, const std::string& subflow, Json objects, 
   try {
     auto& state = captureState();
     std::lock_guard lock(state.mutex);
+    if (isReplayDisabled()) {
+      state.clear();
+      return;
+    }
     const auto* path_setting = std::getenv("ECC_REPLAY_CAPTURE_DIR");
     if (!path_setting || !*path_setting) {
       state.clear();

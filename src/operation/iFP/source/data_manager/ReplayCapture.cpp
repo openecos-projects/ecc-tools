@@ -63,6 +63,8 @@ void beginReplayCapture() noexcept
 {
   std::lock_guard lock(capture_mutex);
   clearCapture();
+  if (ecc::replay::isReplayDisabled())
+    return;
   const auto* path = std::getenv("ECC_REPLAY_CAPTURE_DIR");
   if (!path || !*path)
     return;
@@ -80,6 +82,10 @@ void beginReplayCapture() noexcept
 void captureReplay(std::string_view phase, std::string_view subflow, std::string_view domain)
 {
   std::lock_guard lock(capture_mutex);
+  if (ecc::replay::isReplayDisabled()) {
+    clearCapture();
+    return;
+  }
   const auto* path = std::getenv("ECC_REPLAY_CAPTURE_DIR");
   if (!path || !*path) {
     clearCapture();

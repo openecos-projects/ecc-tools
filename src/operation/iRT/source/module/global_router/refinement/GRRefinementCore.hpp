@@ -71,6 +71,14 @@ inline constexpr size_t grScaledCleanupMaxNetNum(size_t total_net_num, int32_t f
 
 inline constexpr size_t kGRInvalidEdgeIndex = std::numeric_limits<size_t>::max();
 inline constexpr size_t kGRMegaNetThreshold = 200000;
+inline constexpr size_t kGRMegaGridCellThreshold = 250000;
+
+inline bool grIsMegaScale(size_t net_count, const GRGridGraph& grid)
+{
+  const size_t x = grid.getXSize() > 0 ? static_cast<size_t>(grid.getXSize()) : 0;
+  const size_t y = grid.getYSize() > 0 ? static_cast<size_t>(grid.getYSize()) : 0;
+  return net_count > kGRMegaNetThreshold || x * y > kGRMegaGridCellThreshold;
+}
 
 inline int32_t grActiveLayer(int32_t layer, int32_t bottom, int32_t top)
 {

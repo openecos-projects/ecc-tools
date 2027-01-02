@@ -207,12 +207,12 @@ bool placeTimingActive()
   return place_timing_active;
 }
 
-python_interface::PlaceDBTiming buildPlaceDBTiming(const python_interface::PlaceDB& geometry, bool model_only)
+python_interface::PlaceDBTiming buildPlaceDBTiming(const python_interface::PlaceDB& geometry, bool model_only, bool include_min)
 {
   if (!place_timing_active) {
     throw std::runtime_error("placement timing export requires an active timing session");
   }
-  const auto snapshot = model_only ? STAI.exportTimingModel() : STAI.exportTimingData();
+  const auto snapshot = model_only ? STAI.exportTimingModel(include_min) : STAI.exportTimingData();
   return python_interface::PlaceDBTiming::build(snapshot, geometry, dmInst);
 }
 

@@ -385,6 +385,13 @@ void testBaseGlobalRouterThreadParity()
   GRMazeWorkspace maze;
   maze.init(grid.getXSize(), grid.getYSize());
   mega_nets.resize(kGRMegaNetThreshold + 1);
+  assert(grIsMegaScale(mega_nets.size(), grid));
+  assert(!grIsMegaScale(2, grid));
+  {
+    GRGridGraph large_grid;
+    large_grid.init(GRGridShape{501, 500, 2, 0, 1, {true, false}});
+    assert(grIsMegaScale(2, large_grid));
+  }
   refineGR(grid, mega_nets, params, cost_context, maze);
   for (size_t i = 0; i < 2; ++i) {
     assert(grTreeConnected(mega_nets[i].get_pin_list(), mega_nets[i].get_tree()));

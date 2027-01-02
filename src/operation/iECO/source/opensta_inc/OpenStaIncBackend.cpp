@@ -2815,8 +2815,8 @@ float OpenStaIncBackend::readPinSlewDirect(PinId pin, CornerMode mode, RiseFall 
 }
 
 bool OpenStaIncBackend::readRegClkQDelay(sta::Vertex* dv,
-                                         std::array<std::array<float, 2>, 2>& out_d) const {
-  out_d = {{{kNegInf, kNegInf}, {kPosInf, kPosInf}}};
+                                         std::vector<RegLaunchEdgeSnap>& out_edges) const {
+  out_edges.clear();
   if (!sta_ || !dv || !late_scene_) return false;
   sta::Graph* graph = sta_->graph();
   sta::Search* search = sta_->search();
@@ -2845,11 +2845,18 @@ bool OpenStaIncBackend::readRegClkQDelay(sta::Vertex* dv,
         !ep || (ep->searchFrom(from_v, mode_early) && ep->searchThru(ie, mode_early) &&
                 ep->searchTo(dv, mode_early));
     if (!late_active && !early_active) continue;
-    if (role->genericRole() != sta::TimingRole::regClkToQ()) return false;
+    const sta::TimingRole* grole = role->genericRole();
+    const bool is_reg_clk = (grole == sta::TimingRole::regClkToQ());
+    const bool is_set_clr = (grole == sta::TimingRole::regSetClr());
+    if (!is_reg_clk && !is_set_clr) return false;
     const sta::LibertyPort* lp = concrete_net_->libertyPort(from_v->pin());
     if (!lp || !lp->libertyCell()) return false;
     const sta::TimingArcSet* aset = ie->timingArcSet();
     if (!aset) continue;
+    RegLaunchEdgeSnap snap;
+    snap.from_v = from_v;
+    snap.is_set_clr = is_set_clr;
+    bool edge_has_finite = false;
     for (const sta::TimingArc* arc : aset->arcs()) {
       if (!arc || !arc->fromEdge() || !arc->toEdge()) continue;
       const sta::RiseFall* trf = arc->toEdge()->asRiseFall();
@@ -2859,17 +2866,32 @@ bool OpenStaIncBackend::readRegClkQDelay(sta::Vertex* dv,
         const float d_late = static_cast<float>(search->deratedDelay(
             from_v, arc, ie, /*is_clk=*/false, sta::MinMax::max(), ap_late, sdc_late));
         if (isStaFinite(d_late)) {
-          out_d[0][ti] = std::max(out_d[0][ti], d_late);
-          has_reg_clk = true;
+          snap.delay[0][ti] = std::max(snap.delay[0][ti], d_late);
+          edge_has_finite = true;
         }
       }
       if (early_active) {
         const float d_early = static_cast<float>(search->deratedDelay(
             from_v, arc, ie, /*is_clk=*/false, sta::MinMax::min(), ap_early, sdc_early));
         if (isStaFinite(d_early)) {
-          out_d[1][ti] = std::min(out_d[1][ti], d_early);
-          has_reg_clk = true;
+          snap.delay[1][ti] = std::min(snap.delay[1][ti], d_early);
+          edge_has_finite = true;
         }
+      }
+    }
+    if (edge_has_finite) {
+      if (is_reg_clk) has_reg_clk = true;
+      auto existing = std::find_if(
+          out_edges.begin(), out_edges.end(), [&](const RegLaunchEdgeSnap& e) {
+            return e.from_v == snap.from_v && e.is_set_clr == snap.is_set_clr;
+          });
+      if (existing != out_edges.end()) {
+        for (int r = 0; r < 2; ++r) {
+          existing->delay[0][r] = std::max(existing->delay[0][r], snap.delay[0][r]);
+          existing->delay[1][r] = std::min(existing->delay[1][r], snap.delay[1][r]);
+        }
+      } else {
+        out_edges.push_back(snap);
       }
     }
   }
@@ -2974,9 +2996,9 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
       if (pid == kInvalidId || !design_.isPinAlive(pid) || design_.pinIsIoPort(pid)) return;
       if (sta::Vertex* dv = pinVertex(pid)) {
         if (frame.saved_reg_clk_q_delay.find(dv) == frame.saved_reg_clk_q_delay.end()) {
-          std::array<std::array<float, 2>, 2> old_d{};
+          std::vector<RegLaunchEdgeSnap> old_d;
           if (readRegClkQDelay(dv, old_d)) {
-            frame.saved_reg_clk_q_delay.emplace(dv, old_d);
+            frame.saved_reg_clk_q_delay.emplace(dv, std::move(old_d));
           }
         }
       }
@@ -3408,20 +3430,106 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
   };
 
   // 4. Read baseline arrivals/requireds & propagate exact local forward arrivals
-  auto trySeqLaunchDelta = [&](sta::Vertex* v, CornerRf& out_delta) -> bool {
+  auto isAsyncPinLocallyMutated = [&](sta::Vertex* from_v, bool check_local_arr,
+                                      size_t cur_idx) -> bool {
+    if (!from_v || !from_v->pin()) return true;
+    const PinId fpid = lookupPinId(from_v->pin());
+    if (fpid == kInvalidId || fpid >= frame.orig_pin_slots || !design_.isPinAlive(fpid)) {
+      return true;
+    }
+    const NetId fnid = design_.pinNet(fpid);
+    if (fnid == kInvalidId || fnid >= frame.orig_net_slots || !design_.isNetAlive(fnid)) {
+      return true;
+    }
+    if (frame.saved_rc.count(fnid) > 0 || frame.structurally_mutated_nets.count(fnid) > 0) {
+      return true;
+    }
+    const PinId fdrv = design_.netDriverPin(fnid);
+    if (fdrv != kInvalidId) {
+      if (fdrv >= frame.orig_pin_slots) return true;
+      if (!design_.pinIsIoPort(fdrv)) {
+        const InstId fdrv_inst = design_.pinInst(fdrv);
+        if (fdrv_inst == kInvalidId || fdrv_inst >= frame.orig_inst_slots ||
+            frame.touched_insts.count(fdrv_inst) > 0) {
+          return true;
+        }
+        sta::Vertex* fdv = pinVertex(fdrv);
+        const InstId ff_inst = design_.pinIsIoPort(fpid) ? kInvalidId : design_.pinInst(fpid);
+        if (ff_inst != kInvalidId && fdv &&
+            (seen_drvr.count(fdv) > 0 || phase2_set.count(fdv) > 0)) {
+          if (frame.soft_replaced_insts.count(ff_inst) > 0) return true;
+          for (const auto& sw : frame.fast_equiv_swaps) {
+            if (sw.iid == ff_inst) return true;
+          }
+        }
+      }
+    }
+    if (check_local_arr) {
+      auto fit = v_to_idx.find(from_v);
+      if (fit != v_to_idx.end()) {
+        if (fit->second >= cur_idx) return true;
+        for (int c = 0; c < 2; ++c) {
+          for (int r = 0; r < 2; ++r) {
+            const float na = new_arr[fit->second][c][r];
+            const float ba = base_arr[fit->second][c][r];
+            if (std::isfinite(na) != std::isfinite(ba) ||
+                (std::isfinite(na) && std::abs(na - ba) > 1e-15f)) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+    return false;
+  };
+  auto trySeqLaunchDelta = [&](sta::Vertex* v, CornerRf& out_delta, bool check_local_arr,
+                               size_t cur_idx) -> bool {
     if (frame.had_structural_mutation && !frame.allow_seq_launch_delta) return false;
     auto it = frame.saved_reg_clk_q_delay.find(v);
     if (it == frame.saved_reg_clk_q_delay.end()) return false;
-    CornerRf cur_d{};
-    if (!readRegClkQDelay(v, cur_d)) return false;
-    const CornerRf& old_d = it->second;
+    std::vector<RegLaunchEdgeSnap> cur_edges;
+    if (!readRegClkQDelay(v, cur_edges)) return false;
+    const auto& old_edges = it->second;
+    if (cur_edges.size() != old_edges.size()) return false;
+    CornerRf comb = {{{kNegInf, kNegInf}, {kPosInf, kPosInf}}};
+    bool any_edge_delta[2][2] = {{false, false}, {false, false}};
+    for (const auto& cur_e : cur_edges) {
+      auto old_it = std::find_if(old_edges.begin(), old_edges.end(),
+                                 [&](const RegLaunchEdgeSnap& e) {
+                                   return e.from_v == cur_e.from_v &&
+                                          e.is_set_clr == cur_e.is_set_clr;
+                                 });
+      if (old_it == old_edges.end()) return false;
+      bool include_corner[2] = {true, true};
+      if (cur_e.is_set_clr) {
+        if (isAsyncPinLocallyMutated(cur_e.from_v, check_local_arr, cur_idx)) return false;
+        float lr = kNegInf, lf = kNegInf, er = kPosInf, ef = kPosInf;
+        readSearchVertexArrivals(cur_e.from_v, CornerMode::kLate, lr, lf);
+        readSearchVertexArrivals(cur_e.from_v, CornerMode::kEarly, er, ef);
+        include_corner[0] = std::isfinite(lr) || std::isfinite(lf);
+        include_corner[1] = std::isfinite(er) || std::isfinite(ef);
+      }
+      for (int c = 0; c < 2; ++c) {
+        if (!include_corner[c]) continue;
+        for (int r = 0; r < 2; ++r) {
+          const float cd = cur_e.delay[c][r];
+          const float od = old_it->delay[c][r];
+          if (std::isfinite(cd) != std::isfinite(od)) return false;
+          if (std::isfinite(cd) && std::isfinite(od)) {
+            const float delta = cd - od;
+            if (c == 0) {
+              comb[0][r] = any_edge_delta[0][r] ? std::max(comb[0][r], delta) : delta;
+            } else {
+              comb[1][r] = any_edge_delta[1][r] ? std::min(comb[1][r], delta) : delta;
+            }
+            any_edge_delta[c][r] = true;
+          }
+        }
+      }
+    }
     for (int c = 0; c < 2; ++c) {
       for (int r = 0; r < 2; ++r) {
-        if (std::isfinite(cur_d[c][r]) && std::isfinite(old_d[c][r])) {
-          out_delta[c][r] = cur_d[c][r] - old_d[c][r];
-        } else {
-          out_delta[c][r] = 0.0f;
-        }
+        out_delta[c][r] = any_edge_delta[c][r] ? comb[c][r] : 0.0f;
       }
     }
     return true;
@@ -3521,7 +3629,7 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
     CornerRf cur = {{{kNegInf, kNegInf}, {kPosInf, kPosInf}}};
     bool any_in = false;
     CornerRf seq_delta{};
-    if (trySeqLaunchDelta(v, seq_delta)) {
+    if (trySeqLaunchDelta(v, seq_delta, /*check_local_arr=*/true, i)) {
       any_single_seq_delta = true;
       seq_reach[i] = 1;
       min_single_early_delta =
@@ -3664,7 +3772,7 @@ bool OpenStaIncBackend::evaluateTrialLocal(TrialFrame& frame, TimingMetrics& out
       if (v->isRoot() || concrete_net_->isTopLevelPort(vpin) || sdc_late->hasInputDelay(vpin) ||
           sdc_late->isLeafPinClock(vpin) || v->isRegClk()) {
         is_start[i] = 1;
-      } else if (trySeqLaunchDelta(v, seq_deltas[i])) {
+      } else if (trySeqLaunchDelta(v, seq_deltas[i], /*check_local_arr=*/false, i)) {
         is_seq_delta[i] = 1;
         is_start[i] = 1;
       } else {
@@ -4366,12 +4474,12 @@ uint64_t OpenStaIncBackend::beginTrialScope(std::span<const InstId> seed_insts) 
             (!isClockNetEffective(nid) || design_.pinDir(pid) == PinDir::kOutput)) {
           frame.touched_nets.insert(nid);
         }
-        // Snapshot exact untouched pre-trial CK->Q arc delays BEFORE any mutation or findDelays!
+        // Snapshot exact untouched pre-trial CK->Q / async launch arc delays BEFORE any mutation!
         if (design_.pinDir(pid) == PinDir::kOutput) {
           if (sta::Vertex* dv = pinVertex(pid)) {
-            std::array<std::array<float, 2>, 2> old_d{};
+            std::vector<RegLaunchEdgeSnap> old_d;
             if (readRegClkQDelay(dv, old_d)) {
-              frame.saved_reg_clk_q_delay.emplace(dv, old_d);
+              frame.saved_reg_clk_q_delay.emplace(dv, std::move(old_d));
             }
           }
         }
@@ -4384,9 +4492,9 @@ uint64_t OpenStaIncBackend::beginTrialScope(std::span<const InstId> seed_insts) 
     if (dp == kInvalidId || design_.pinIsIoPort(dp)) continue;
     if (sta::Vertex* dv = pinVertex(dp)) {
       if (frame.saved_reg_clk_q_delay.find(dv) == frame.saved_reg_clk_q_delay.end()) {
-        std::array<std::array<float, 2>, 2> old_d{};
+        std::vector<RegLaunchEdgeSnap> old_d;
         if (readRegClkQDelay(dv, old_d)) {
-          frame.saved_reg_clk_q_delay.emplace(dv, old_d);
+          frame.saved_reg_clk_q_delay.emplace(dv, std::move(old_d));
         }
       }
     }
@@ -4411,6 +4519,9 @@ TrialTimingResult OpenStaIncBackend::evaluateTrialScopeDetailed(uint64_t scope_i
     return out;
   }
   auto& frame = trial_stack_.back();
+  if (accuracy == TrialAccuracy::kLocalProjection) {
+    frame.allow_seq_launch_delta = true;
+  }
   frame.sta_mutated_in_trial = true;
   if (!frame.any_design_mutated_in_trial) {
     for (const auto& sp : frame.seed_poses) {

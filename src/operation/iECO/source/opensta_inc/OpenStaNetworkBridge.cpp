@@ -599,8 +599,11 @@ void OpenStaIncBackend::syncDesignDeltaToSta(const std::unordered_set<InstId>& e
       if (shouldInvalidateTopoNet(old_nid, pid)) topo_changed_nets.insert(old_nid);
       if (shouldInvalidateTopoNet(new_nid, pid)) topo_changed_nets.insert(new_nid);
       if (record_in_trial && !trial_stack_.empty()) {
-        trial_stack_.back().had_structural_mutation = true;
-        trial_stack_.back().structural_preamble_dirty = true;
+        auto& tf = trial_stack_.back();
+        tf.structurally_mutated_nets.insert(old_nid);
+        if (new_nid != kInvalidId) tf.structurally_mutated_nets.insert(new_nid);
+        tf.had_structural_mutation = true;
+        tf.structural_preamble_dirty = true;
       }
     }
   }
@@ -707,8 +710,9 @@ void OpenStaIncBackend::syncDesignDeltaToSta(const std::unordered_set<InstId>& e
       fo_viol_nets_.erase(nid);
       topo_changed_nets.erase(nid);
       if (record_in_trial && !trial_stack_.empty()) {
+        trial_stack_.back().structurally_mutated_nets.insert(nid);
         trial_stack_.back().had_structural_mutation = true;
-      trial_stack_.back().structural_preamble_dirty = true;
+        trial_stack_.back().structural_preamble_dirty = true;
       }
     }
   }
@@ -728,6 +732,7 @@ void OpenStaIncBackend::syncDesignDeltaToSta(const std::unordered_set<InstId>& e
     topo_changed_nets.insert(nid);
     newly_created_nets.insert(nid);
     if (record_in_trial && !trial_stack_.empty()) {
+      trial_stack_.back().structurally_mutated_nets.insert(nid);
       trial_stack_.back().had_structural_mutation = true;
       trial_stack_.back().structural_preamble_dirty = true;
     }
@@ -1481,6 +1486,7 @@ void OpenStaIncBackend::onNetCreated(NetId net) {
   dirty_nets_.insert(net);
   for (auto& frame : trial_stack_) {
     frame.touched_nets.insert(net);
+    frame.structurally_mutated_nets.insert(net);
     frame.had_structural_mutation = true;
     frame.structural_preamble_dirty = true;
   }
@@ -1494,6 +1500,7 @@ void OpenStaIncBackend::onNetDestroyed(NetId net) {
   dirty_nets_.insert(net);
   for (auto& frame : trial_stack_) {
     frame.touched_nets.insert(net);
+    frame.structurally_mutated_nets.insert(net);
     frame.had_structural_mutation = true;
     frame.structural_preamble_dirty = true;
   }
@@ -1508,6 +1515,7 @@ void OpenStaIncBackend::onPinConnected(PinId pin, NetId net) {
   dirty_nets_.insert(net);
   for (auto& frame : trial_stack_) {
     frame.touched_nets.insert(net);
+    frame.structurally_mutated_nets.insert(net);
     frame.had_structural_mutation = true;
     frame.structural_preamble_dirty = true;
   }
@@ -1527,6 +1535,7 @@ void OpenStaIncBackend::onPinDisconnected(PinId pin, NetId net) {
   if (trial_stack_.empty()) dirty_pins_.insert(pin);
   for (auto& frame : trial_stack_) {
     frame.touched_nets.insert(net);
+    frame.structurally_mutated_nets.insert(net);
     frame.had_structural_mutation = true;
     frame.structural_preamble_dirty = true;
   }

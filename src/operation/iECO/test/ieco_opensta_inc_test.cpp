@@ -782,8 +782,9 @@ int main() {
       tv.updateIncremental();
     }
 
-    // A structural edit to a sequential launch net must use clock-aware STA
-    // even if the caller requests the local projection.
+    // A structural edit to a sequential launch net evaluated with kLocalProjection
+    // uses the exact sequential launch delta path (no fb_seq_macro fallback) and
+    // agrees with explicit kFullIncremental under both ideal and propagated clocks.
     {
       const auto qnet = dv.findNet("u_core/n1");
       const auto load = dv.findInstPin(u_b1, "A");
@@ -796,6 +797,7 @@ int main() {
         const auto baseline_arrival =
             tv.pinArrival(ff2_d, ieco::CornerMode::kLate, ieco::RiseFall::kRise);
         {
+          const uint64_t fb_seq_before = tv.trialEvalStats().fb_seq_macro;
           ieco::ScopedCallbackPause pause(sess_opensta.eventBus());
           ieco::EcoTransaction tx(dv);
           const auto ff1 = dv.findInst("u_core/u_ff1");
@@ -805,13 +807,16 @@ int main() {
           tv.markDirtyNet(qnet);
           tv.markDirtyNet(ins.output_net);
           const auto normal = scope.evaluateTrialDetailed(ieco::TrialAccuracy::kLocalProjection);
-          check(normal.actual_accuracy == ieco::TrialAccuracy::kFullIncremental &&
-                    normal.valid && normal.complete_requireds && normal.complete_drv,
-                "rewiring CK-to-Q launch fanout must use complete clock-aware timing");
+          check(normal.valid && tv.trialEvalStats().fb_seq_macro == fb_seq_before,
+                "rewiring CK-to-Q launch fanout must not fall back with fb_seq_macro");
+          if (!propagate) {
+            check(normal.actual_accuracy == ieco::TrialAccuracy::kLocalProjection,
+                  "rewiring CK-to-Q launch fanout under ideal clock must stay kLocalProjection");
+          }
           const auto reference = scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
-          check(std::abs(normal.metrics.setup_wns - reference.metrics.setup_wns) < 1e-13f &&
-                    std::abs(normal.metrics.hold_wns - reference.metrics.hold_wns) < 1e-13f,
-                "automatic full fallback must agree with explicit full trial");
+          check(std::abs(normal.metrics.setup_wns - reference.metrics.setup_wns) < 3e-12f &&
+                    std::abs(normal.metrics.hold_wns - reference.metrics.hold_wns) < 3e-12f,
+                "sequential launch local projection must agree with explicit full trial");
           tx.rollback();
         }
         const auto restored = tv.globalMetricsDetailed();
@@ -5525,6 +5530,345 @@ set_output_delay -clock clk 10.0 [get_ports dout]
             sess.flushAllAndDetach();
           }
         }
+      }
+
+      // 18. Detailed kLocalProjection structural FF-launch delta (fb_seq_macro == 0) AND
+      //     async set/reset DFF (regSetClr + regClkToQ) local delta parity vs kFullIncremental.
+      {
+        const auto ar_lef = work_dir / "async_rst.lef";
+        const auto ar_lib = work_dir / "async_rst.lib";
+        const auto ar_sdc = work_dir / "async_rst.sdc";
+        const auto ar_def = work_dir / "async_rst.def";
+
+        writeText(ar_lef, R"LEF(
+VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.2 ;
+  WIDTH 0.1 ;
+END M1
+SITE CoreSite
+  CLASS CORE ;
+  SIZE 0.2 BY 1.0 ;
+END CoreSite
+MACRO BUFX1
+  CLASS CORE ; SIZE 0.4 BY 1.0 ; SITE CoreSite ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.05 0.1 0.15 0.2 ; END END A
+  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.25 0.1 0.35 0.2 ; END END Y
+END BUFX1
+MACRO BUFX2
+  CLASS CORE ; SIZE 0.6 BY 1.0 ; SITE CoreSite ;
+  PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.05 0.1 0.15 0.2 ; END END A
+  PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.45 0.1 0.55 0.2 ; END END Y
+END BUFX2
+MACRO DFFX1
+  CLASS CORE ; SIZE 0.8 BY 1.0 ; SITE CoreSite ;
+  PIN CK DIRECTION INPUT ; USE CLOCK ; PORT LAYER M1 ; RECT 0.05 0.1 0.15 0.2 ; END END CK
+  PIN D DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.25 0.1 0.35 0.2 ; END END D
+  PIN Q DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.65 0.1 0.75 0.2 ; END END Q
+END DFFX1
+MACRO DFFRSX1
+  CLASS CORE ; SIZE 1.0 BY 1.0 ; SITE CoreSite ;
+  PIN CK DIRECTION INPUT ; USE CLOCK ; PORT LAYER M1 ; RECT 0.05 0.1 0.15 0.2 ; END END CK
+  PIN D DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.25 0.1 0.35 0.2 ; END END D
+  PIN RN DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.45 0.1 0.55 0.2 ; END END RN
+  PIN SN DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.65 0.1 0.75 0.2 ; END END SN
+  PIN Q DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.85 0.1 0.95 0.2 ; END END Q
+END DFFRSX1
+END LIBRARY
+)LEF");
+
+        writeText(ar_lib, R"LIB(
+library(async_rst_lib) {
+  delay_model : table_lookup ;
+  time_unit : "1ps" ;
+  voltage_unit : "1V" ;
+  current_unit : "1mA" ;
+  capacitive_load_unit (1, pf) ;
+  pulling_resistance_unit : "1kohm" ;
+  slew_lower_threshold_pct_rise : 20.0 ;
+  slew_upper_threshold_pct_rise : 80.0 ;
+  slew_lower_threshold_pct_fall : 20.0 ;
+  slew_upper_threshold_pct_fall : 80.0 ;
+  input_threshold_pct_rise : 50.0 ;
+  input_threshold_pct_fall : 50.0 ;
+  output_threshold_pct_rise : 50.0 ;
+  output_threshold_pct_fall : 50.0 ;
+  lu_table_template(t2x2) {
+    variable_1 : input_net_transition ;
+    variable_2 : total_output_net_capacitance ;
+    index_1 ("10.0, 100.0") ;
+    index_2 ("0.005, 0.050") ;
+  }
+  lu_table_template(c2x2) {
+    variable_1 : related_pin_transition ;
+    variable_2 : constrained_pin_transition ;
+    index_1 ("10.0, 100.0") ;
+    index_2 ("10.0, 100.0") ;
+  }
+  cell(BUFX1) {
+    area : 1.0 ;
+    pin(A) { direction : input ; capacitance : 0.004 ; }
+    pin(Y) {
+      direction : output ; function : "A" ; max_capacitance : 0.200 ;
+      timing() {
+        related_pin : "A" ; timing_sense : positive_unate ;
+        cell_rise(t2x2) { values("25.0, 65.0", "35.0, 80.0") ; }
+        cell_fall(t2x2) { values("25.0, 65.0", "35.0, 80.0") ; }
+        rise_transition(t2x2) { values("15.0, 55.0", "20.0, 65.0") ; }
+        fall_transition(t2x2) { values("15.0, 55.0", "20.0, 65.0") ; }
+      }
+    }
+  }
+  cell(BUFX2) {
+    area : 2.0 ;
+    pin(A) { direction : input ; capacitance : 0.020 ; }
+    pin(Y) {
+      direction : output ; function : "A" ; max_capacitance : 0.400 ;
+      timing() {
+        related_pin : "A" ; timing_sense : positive_unate ;
+        cell_rise(t2x2) { values("15.0, 35.0", "22.0, 45.0") ; }
+        cell_fall(t2x2) { values("15.0, 35.0", "22.0, 45.0") ; }
+        rise_transition(t2x2) { values("10.0, 30.0", "14.0, 38.0") ; }
+        fall_transition(t2x2) { values("10.0, 30.0", "14.0, 38.0") ; }
+      }
+    }
+  }
+  cell(DFFX1) {
+    area : 4.0 ;
+    ff(IQ, IQN) { clocked_on : "CK" ; next_state : "D" ; }
+    pin(CK) { direction : input ; clock : true ; capacitance : 0.005 ; }
+    pin(D) {
+      direction : input ; capacitance : 0.003 ;
+      timing() {
+        related_pin : "CK" ; timing_type : setup_rising ;
+        rise_constraint(c2x2) { values("10.0, 12.0", "12.0, 15.0") ; }
+        fall_constraint(c2x2) { values("10.0, 12.0", "12.0, 15.0") ; }
+      }
+      timing() {
+        related_pin : "CK" ; timing_type : hold_rising ;
+        rise_constraint(c2x2) { values("5.0, 5.0", "5.0, 5.0") ; }
+        fall_constraint(c2x2) { values("5.0, 5.0", "5.0, 5.0") ; }
+      }
+    }
+    pin(Q) {
+      direction : output ; function : "IQ" ;
+      timing() {
+        related_pin : "CK" ; timing_type : rising_edge ;
+        cell_rise(t2x2) { values("40.0, 90.0", "50.0, 105.0") ; }
+        cell_fall(t2x2) { values("40.0, 90.0", "50.0, 105.0") ; }
+        rise_transition(t2x2) { values("18.0, 50.0", "24.0, 60.0") ; }
+        fall_transition(t2x2) { values("18.0, 50.0", "24.0, 60.0") ; }
+      }
+    }
+  }
+  cell(DFFRSX1) {
+    area : 5.0 ;
+    ff(IQ, IQN) { clocked_on : "CK" ; next_state : "D" ; clear : "!RN" ; preset : "!SN" ; }
+    pin(CK) { direction : input ; clock : true ; capacitance : 0.005 ; }
+    pin(D) {
+      direction : input ; capacitance : 0.003 ;
+      timing() {
+        related_pin : "CK" ; timing_type : setup_rising ;
+        rise_constraint(c2x2) { values("10.0, 12.0", "12.0, 15.0") ; }
+        fall_constraint(c2x2) { values("10.0, 12.0", "12.0, 15.0") ; }
+      }
+      timing() {
+        related_pin : "CK" ; timing_type : hold_rising ;
+        rise_constraint(c2x2) { values("5.0, 5.0", "5.0, 5.0") ; }
+        fall_constraint(c2x2) { values("5.0, 5.0", "5.0, 5.0") ; }
+      }
+    }
+    pin(RN) { direction : input ; capacitance : 0.004 ; }
+    pin(SN) { direction : input ; capacitance : 0.004 ; }
+    pin(Q) {
+      direction : output ; function : "IQ" ;
+      timing() {
+        related_pin : "CK" ; timing_type : rising_edge ;
+        cell_rise(t2x2) { values("45.0, 95.0", "55.0, 110.0") ; }
+        cell_fall(t2x2) { values("45.0, 95.0", "55.0, 110.0") ; }
+        rise_transition(t2x2) { values("18.0, 50.0", "24.0, 60.0") ; }
+        fall_transition(t2x2) { values("18.0, 50.0", "24.0, 60.0") ; }
+      }
+      timing() {
+        related_pin : "RN" ; timing_type : clear ; timing_sense : positive_unate ;
+        cell_fall(t2x2) { values("42.0, 92.0", "52.0, 107.0") ; }
+        fall_transition(t2x2) { values("18.0, 50.0", "24.0, 60.0") ; }
+      }
+      timing() {
+        related_pin : "SN" ; timing_type : preset ; timing_sense : negative_unate ;
+        cell_rise(t2x2) { values("42.0, 92.0", "52.0, 107.0") ; }
+        rise_transition(t2x2) { values("18.0, 50.0", "24.0, 60.0") ; }
+      }
+    }
+  }
+}
+)LIB");
+
+        writeText(ar_sdc, R"SDC(
+sta::set_preset_clr_arcs_enabled 1
+create_clock -name clk -period 150.0 [get_ports clk]
+set_input_delay -clock clk 10.0 [get_ports din]
+set_input_delay -clock clk 5.0 [get_ports rst_n]
+set_input_delay -clock clk 5.0 [get_ports set_n]
+set_output_delay -clock clk 10.0 [get_ports dout]
+)SDC");
+
+        writeText(ar_def, R"DEF(
+VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN async_rst_top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 20000 10000 ) ;
+ROW r0 CoreSite 0 0 N DO 80 BY 1 STEP 200 0 ;
+ROW r1 CoreSite 0 2000 N DO 80 BY 1 STEP 200 0 ;
+COMPONENTS 7 ;
+  - u_ff_plain DFFX1 + PLACED ( 1000 0 ) N ;
+  - u_bp1 BUFX2 + PLACED ( 3000 0 ) N ;
+  - u_ff_cap1 DFFX1 + PLACED ( 6000 0 ) N ;
+  - u_ff_ar DFFRSX1 + PLACED ( 1000 2000 ) N ;
+  - u_ba1 BUFX2 + PLACED ( 3000 2000 ) N ;
+  - u_ba2 BUFX2 + PLACED ( 5000 2000 ) N ;
+  - u_ff_cap2 DFFX1 + PLACED ( 7000 2000 ) N ;
+END COMPONENTS
+PINS 5 ;
+  - clk + NET clk + DIRECTION INPUT + USE CLOCK + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 0 ) N ;
+  - din + NET din + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 2000 ) N ;
+  - rst_n + NET rst_n + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 4000 ) N ;
+  - set_n + NET set_n + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 0 6000 ) N ;
+  - dout + NET dout + DIRECTION OUTPUT + USE SIGNAL + LAYER M1 ( 0 0 ) ( 100 100 ) + FIXED ( 12000 2000 ) N ;
+END PINS
+NETS 10 ;
+  - clk ( PIN clk ) ( u_ff_plain CK ) ( u_ff_cap1 CK ) ( u_ff_ar CK ) ( u_ff_cap2 CK ) + USE CLOCK ;
+  - din ( PIN din ) ( u_ff_plain D ) ( u_ff_ar D ) + USE SIGNAL ;
+  - rst_n ( PIN rst_n ) ( u_ff_ar RN ) + USE SIGNAL ;
+  - set_n ( PIN set_n ) ( u_ff_ar SN ) + USE SIGNAL ;
+  - n_pq ( u_ff_plain Q ) ( u_bp1 A ) + USE SIGNAL ;
+  - n_bp1 ( u_bp1 Y ) ( u_ff_cap1 D ) + USE SIGNAL ;
+  - n_aq ( u_ff_ar Q ) ( u_ba1 A ) + USE SIGNAL ;
+  - n_ba1 ( u_ba1 Y ) ( u_ba2 A ) + USE SIGNAL ;
+  - n_ba2 ( u_ba2 Y ) ( u_ff_cap2 D ) + USE SIGNAL ;
+  - dout ( u_ff_cap2 Q ) ( PIN dout ) + USE SIGNAL ;
+END NETS
+END DESIGN
+)DEF");
+
+        idb::IdbBuilder ar_builder;
+        std::vector<std::string> ar_lefs{ar_lef.string()};
+        ar_builder.buildLef(ar_lefs);
+        ar_builder.buildDef(ar_def.string());
+        ieco::EcoSession sess_ar;
+        auto& adv = sess_ar.design();
+        auto& atv = sess_ar.timing();
+        check(adv.attach(ar_builder.get_def_service()->get_design(),
+                         ar_builder.get_def_service()->get_layout()),
+              "async_rst test attach failed");
+        ieco::OpenStaAttachConfig ar_cfg;
+        ar_cfg.max_lib_paths = {ar_lib.string()};
+        ar_cfg.sdc_path = ar_sdc.string();
+        check(atv.attachFromOpenSta(ar_cfg), "async_rst attachFromOpenSta failed");
+        atv.updateIncremental();
+
+        const ieco::InstId u_ff_plain = adv.findInst("u_ff_plain");
+        const ieco::InstId u_bp1 = adv.findInst("u_bp1");
+        const ieco::InstId u_ff_ar = adv.findInst("u_ff_ar");
+        const ieco::InstId u_ba1 = adv.findInst("u_ba1");
+        const ieco::MasterId mb1 = adv.findMaster("BUFX1");
+        const ieco::NetId n_pq = adv.findNet("n_pq");
+        const ieco::NetId n_aq = adv.findNet("n_aq");
+        const ieco::NetId n_rst = adv.findNet("rst_n");
+        const ieco::PinId ubp1_a = adv.findInstPin(u_bp1, "A");
+        const ieco::PinId uba1_a = adv.findInstPin(u_ba1, "A");
+        const ieco::PinId uff_ar_rn = adv.findInstPin(u_ff_ar, "RN");
+
+        // 18a. evaluateTrialDetailed(kLocalProjection) on structural mutation with FF PI stays
+        //      kLocalProjection with fb_seq_macro == 0 and agrees with kFullIncremental.
+        {
+          const uint64_t fb_before = atv.trialEvalStats().fb_seq_macro;
+          ieco::ScopedCallbackPause pause(sess_ar.eventBus());
+          ieco::EcoTransaction tx(adv);
+          ieco::TimingView::TrialScope scope(atv, std::span<const ieco::InstId>(&u_ff_plain, 1));
+          const auto ins = adv.insertBuffer(n_pq, std::span<const ieco::PinId>(&ubp1_a, 1), mb1);
+          check(ins.ok(), "18a insertBuffer failed");
+          atv.markDirtyNet(n_pq);
+          atv.markDirtyNet(ins.output_net);
+          const auto local_r = scope.evaluateTrialDetailed(ieco::TrialAccuracy::kLocalProjection);
+          const uint64_t fb_after = atv.trialEvalStats().fb_seq_macro;
+          check(local_r.valid && local_r.actual_accuracy == ieco::TrialAccuracy::kLocalProjection,
+                "18a evaluateTrialDetailed(kLocalProjection) on FF PI structural edit must stay kLocalProjection");
+          check(fb_after == fb_before,
+                "18a evaluateTrialDetailed(kLocalProjection) must not increment fb_seq_macro");
+          const auto full_r = scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
+          check(std::abs(local_r.metrics.setup_wns - full_r.metrics.setup_wns) < 3e-12f &&
+                    std::abs(local_r.metrics.hold_wns - full_r.metrics.hold_wns) < 3e-12f,
+                "18a FF PI structural kLocalProjection must match kFullIncremental");
+          tx.rollback();
+        }
+
+        // 18b. Async-set/reset DFF (regSetClr + regClkToQ active) structural mutation on Q stays
+        //      kLocalProjection (fb_seq_macro == 0) with accurate delta parity vs kFullIncremental.
+        {
+          const uint64_t fb_before = atv.trialEvalStats().fb_seq_macro;
+          ieco::ScopedCallbackPause pause(sess_ar.eventBus());
+          ieco::EcoTransaction tx(adv);
+          ieco::TimingView::TrialScope scope(atv, std::span<const ieco::InstId>(&u_ff_ar, 1));
+          const auto ins = adv.insertBuffer(n_aq, std::span<const ieco::PinId>(&uba1_a, 1), mb1);
+          check(ins.ok(), "18b insertBuffer failed");
+          atv.markDirtyNet(n_aq);
+          atv.markDirtyNet(ins.output_net);
+          const auto local_r = scope.evaluateTrialDetailed(ieco::TrialAccuracy::kLocalProjection);
+          const uint64_t fb_after = atv.trialEvalStats().fb_seq_macro;
+          check(local_r.valid && local_r.actual_accuracy == ieco::TrialAccuracy::kLocalProjection,
+                "18b async-set/reset DFF structural edit on Q must stay kLocalProjection");
+          check(fb_after == fb_before,
+                "18b async-set/reset DFF structural edit on Q must have fb_seq_macro == 0");
+          const auto full_r = scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
+          check(std::abs(local_r.metrics.setup_wns - full_r.metrics.setup_wns) < 3e-12f &&
+                    std::abs(local_r.metrics.hold_wns - full_r.metrics.hold_wns) < 3e-12f,
+                "18b async-set/reset DFF kLocalProjection must match kFullIncremental");
+          tx.rollback();
+        }
+
+        // 18c. Async-set/reset DFF non-structural downstream resize stays kLocalProjection.
+        {
+          const uint64_t fb_before = atv.trialEvalStats().fb_seq_macro;
+          ieco::EcoTransaction tx(adv);
+          ieco::TimingView::TrialScope scope(atv, std::span<const ieco::InstId>(&u_ba1, 1));
+          check(adv.replaceMaster(u_ba1, mb1), "18c replaceMaster failed");
+          const auto local_r = scope.evaluateTrialDetailed(ieco::TrialAccuracy::kLocalProjection);
+          const uint64_t fb_after = atv.trialEvalStats().fb_seq_macro;
+          check(local_r.valid && local_r.actual_accuracy == ieco::TrialAccuracy::kLocalProjection &&
+                    fb_after == fb_before,
+                "18c async-set/reset DFF downstream resize must stay kLocalProjection");
+          const auto full_r = scope.evaluateTrialDetailed(ieco::TrialAccuracy::kFullIncremental);
+          check(std::abs(local_r.metrics.setup_wns - full_r.metrics.setup_wns) < 3e-12f &&
+                    std::abs(local_r.metrics.hold_wns - full_r.metrics.hold_wns) < 3e-12f,
+                "18c async-set/reset DFF downstream resize parity failed");
+          tx.rollback();
+        }
+
+        // 18d. Mutating the async reset pin (RN) itself must NOT use stale seq-launch delta.
+        {
+          ieco::ScopedCallbackPause pause(sess_ar.eventBus());
+          ieco::EcoTransaction tx(adv);
+          ieco::TimingView::TrialScope scope(atv, std::span<const ieco::InstId>(&u_ff_ar, 1));
+          const auto ins = adv.insertBuffer(n_rst, std::span<const ieco::PinId>(&uff_ar_rn, 1), mb1);
+          check(ins.ok(), "18d insertBuffer on rst_n failed");
+          atv.markDirtyNet(n_rst);
+          atv.markDirtyNet(ins.output_net);
+          const auto local_r = scope.evaluateTrialDetailed(ieco::TrialAccuracy::kLocalProjection);
+          check(local_r.valid && local_r.actual_accuracy == ieco::TrialAccuracy::kFullIncremental,
+                "18d locally mutating async reset pin RN must fall back to kFullIncremental");
+          tx.rollback();
+        }
+        sess_ar.flushAllAndDetach();
       }
     }
 

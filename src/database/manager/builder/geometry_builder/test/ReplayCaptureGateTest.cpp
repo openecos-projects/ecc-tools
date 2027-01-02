@@ -141,6 +141,25 @@ int main()
   assert(runs.at("continued").at("sequence") == 1 && runs.at("continued").at("scope") == "patch");
   assert(runs.at("offset-change").at("elapsed_ns") == INT64_MAX);
   ecc::replay::reset();
+  // ECC_DISABLE_REPLAY truthy values force immediate no-op even when ECC_REPLAY_CAPTURE_DIR is set.
+  {
+    const auto disabled_dir = std::filesystem::path(name) / "disabled-check";
+    setenv("ECC_REPLAY_CAPTURE_DIR", disabled_dir.c_str(), 1);
+    for (const char* truthy : {"1", "true", "TRUE", "yes", "On", " 1 "}) {
+      setenv("ECC_DISABLE_REPLAY", truthy, 1);
+      assert(!ecc::replay::enabled());
+      size_t disabled_calls = 0;
+      ecc::replay::guarded([&] { ++disabled_calls; });
+      assert(disabled_calls == 0);
+      ecc::replay::sample("must_not_write", "route", first, "routing");
+      assert(!std::filesystem::exists(disabled_dir));
+    }
+    for (const char* falsy : {"", "0", "false", "no", "off"}) {
+      setenv("ECC_DISABLE_REPLAY", falsy, 1);
+      assert(ecc::replay::enabled());
+    }
+    unsetenv("ECC_DISABLE_REPLAY");
+  }
   unsetenv("ECC_REPLAY_OFFSET_NS");
   unsetenv("ECC_REPLAY_CAPTURE_DIR");
   std::filesystem::remove_all(name);
